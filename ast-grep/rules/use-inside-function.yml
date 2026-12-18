@@ -1,0 +1,18 @@
+id: use-inside-function
+language: Rust
+severity: error
+# Vendored crates keep their upstream style.
+ignores:
+  - crates/sat/**
+message: Put the import at the top of the file or module, not inside a function.
+note: Only a `#[cfg(...)]`-gated import belongs inside a function.
+rule:
+  kind: use_declaration
+  inside:
+    kind: function_item
+    stopBy: end
+  not:
+    follows:
+      kind: attribute_item
+      regex: '^#\[cfg'
+      stopBy: neighbor

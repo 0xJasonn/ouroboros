@@ -1,0 +1,8 @@
+id: use-after-item
+valid:
+  - "mod a;\nuse a::B;\npub use a::C;\nfn f() {}"
+  - "use x::Y;\nconst N: u8 = 1;"
+invalid:
+  - "fn f() {}\nuse x::Y;"
+  - "const N: u8 = 1;\npub(crate) use x::Y;"
+  - "enum Item { A }\nuse Item::A;"

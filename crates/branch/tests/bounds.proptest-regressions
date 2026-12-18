@@ -1,0 +1,11 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 88e998f912adafa57076276e2ad1216f59121321c066c5c32f700c92d9da6001 # shrinks to path = [(2, None, 0, None, true)]
+cc 6191d56d3cfaa2710a6a41dbbd24bf21cf2c6dd66460a6823470fc7310271cfe # shrinks to path = [(1, None, 0, None, false), (0, None, 1, None, true)]
+cc c1ae323621418d377400371a8a0afcffd1d6903febf7988d3f3a527859065263 # shrinks to path = [((0, 2, 1), 0, false, false)]
+cc 4614486b282236b85459b86d1b866e74cb72befec642cb08fd956636c0a9c1e7 # shrinks to path = [((0, 2, 7), 9, false, false)]
+cc d12c1a375005d6093d506bb52fc32368b002c25dfe55b8dcc67132cfbe0c1a90 # shrinks to path = [(1, (0, 0, 0), Some(0), (0, 0, 0), None, false)]

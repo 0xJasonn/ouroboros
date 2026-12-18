@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc f05a0bb12b1501568fcf78d1db59ca2cfee6e2c576c9d7bb17b935281fde1426 # shrinks to limbs = [0, 0, 1, 0], length = 3, low = 0, divisor = 2267742732288, width = 28, high = None
+cc de39b72ae03f7e9177816548f981a2a22a65af3b3d34386df6fda38dc41d5ea4 # shrinks to limbs = [134217728, 0, 0, 0], length = 1, low = 0, divisor = 536870912, width = 35, high = None
+cc 30f9196a125209fb87202024e5cd67c5966322709d7254697e2433c682510c05 # shrinks to limbs = [1787198206400, 0, 0, 0], length = 1, low = 0, divisor = 67108864, width = 38, high = Some(1)
+cc 3dcfa44a9d5cae34d7e75ed04add9df2ff778a71f7a480a4d6380bc78a9f1520 # shrinks to limbs = [0, 0, 0, 0], length = 0, low = 0, divisor = 0, width = 1, high = None

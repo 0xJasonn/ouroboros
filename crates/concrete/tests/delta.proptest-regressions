@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc bcd8d9730d352f6d5d58418f1dfd72a3a2c2f13a4e69a899aa11ad1f0b48e159 # shrinks to steps = [(Step { parent: 0, tx: Tx { caller: 0x00000000000000000000000000000000000000aa, origin: 0x00000000000000000000000000000000000000aa, to: Call(0x00000000000000000000000000000000000000bb), value: 0, input: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], gas_price: 0, gas_limit: 1000000 } }, 0, true)], order = [2692882794741134690, 2630927240818738969]

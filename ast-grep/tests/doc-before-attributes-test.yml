@@ -1,0 +1,8 @@
+id: doc-before-attributes
+valid:
+  - "/// Doc.\n#[test]\nfn t() {}"
+  - "#[derive(Debug)]\nstruct A;\n/// Doc.\nfn f() {}"
+  - "#[test]\n// A plain comment.\nfn t() {}"
+invalid:
+  - "#[test]\n/// Doc.\nfn t() {}"
+  - "struct S {\n    #[allow(dead_code)]\n    /// Doc.\n    x: u8,\n}"

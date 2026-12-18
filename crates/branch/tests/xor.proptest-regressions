@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc f552faeb8ef4ec1f526c77839026806765bff819c05dbca445d2555cfe12d2c0 # shrinks to (bits, vars, rels, start, opaque) = (4, 4, [Rel { items: [Var(0), Var(2)], not: false, constant: 0, equal: true }, Rel { items: [Var(0)], not: true, constant: 0, equal: false }, Rel { items: [Var(1)], not: false, constant: 22798563323636594, equal: true }], [0, 37781327464418131, 0, 0], false)
+cc 827e0ef91d1a5272d5f202ec34e6358c10aa91a641f8db08fd0e7abc4ce5cd4c # shrinks to (vars, rels, hidden, broken) = (6, [Rel { items: [Var(2)], not: true, constant: 0, equal: false }, Rel { items: [Masked(1, 7)], not: false, constant: 0, equal: true }, Rel { items: [Var(0), Var(2)], not: false, constant: 0, equal: true }], [[0, 0, 0, 369608543], [5699851793636339409, 9431106970766928532, 17026430435261139681, 3389870676993857058], [12618774556785516670, 14644414805330528622, 13651025022535921181, 9526081835041873496], [18029286013139182144, 5234751803165585118, 11185932519183629334, 795100896983031021], [12426566549360610109, 7194297302978880551, 13101452614655198279, 8837994348090798690], [7837279554707208627, 6434909889256080780, 12020155686444399049, 10477714286908000277]], None)
+cc d14ca3c8357c770ee8c128d418868bb9d7bf54b8d5588ec07960fc67dc08e910 # shrinks to (bits, vars, rels, start, opaque) = (4, 4, [Rel { items: [Var(1), Var(2)], not: false, constant: 0, equal: false }, Rel { items: [Var(2), Var(1)], not: false, constant: 0, equal: true }], [0, 0, 0, 0], false)

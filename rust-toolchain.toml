@@ -1,0 +1,5 @@
+# The toolchain every build here uses, the crates under fuzz/ included: the latest stable
+# release, so builds, lints and benchmarks don't move with whatever `stable` a machine has.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]

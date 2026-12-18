@@ -1,0 +1,7 @@
+# A project with no libraries, so the only accounts a run reaches are the sender, the test
+# contract and the fork's: fixture.rs lists them all on an offline fork.
+[profile.default]
+src = "test"
+test = "test"
+out = "out"
+libs = []

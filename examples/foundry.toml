@@ -1,0 +1,17 @@
+# The ouroboros examples: one Foundry project. Install its libraries once with
+#   forge install --no-git foundry-rs/forge-std@v1.18.0 OpenZeppelin/openzeppelin-contracts@v4.4.2
+[profile.default]
+src = "src"
+test = "test"
+out = "out"
+libs = ["lib"]
+# Pinned so the verdicts in expected.tsv don't move with the newest installed solc.
+solc_version = "0.8.28"
+evm_version = "cancun"
+remappings = [
+    "forge-std/=lib/forge-std/src/",
+    "@openzeppelin/contracts/=lib/openzeppelin-contracts/contracts/",
+]
+
+[lint]
+lint_on_build = false

@@ -1,0 +1,236 @@
+{
+ "storage": [
+  {
+   "astId": 20,
+   "contract": "src/Shapes.sol:Shapes",
+   "label": "total",
+   "offset": 0,
+   "slot": "0",
+   "type": "t_uint256"
+  },
+  {
+   "astId": 22,
+   "contract": "src/Shapes.sol:Shapes",
+   "label": "low",
+   "offset": 0,
+   "slot": "1",
+   "type": "t_uint128"
+  },
+  {
+   "astId": 24,
+   "contract": "src/Shapes.sol:Shapes",
+   "label": "signedPart",
+   "offset": 16,
+   "slot": "1",
+   "type": "t_int64"
+  },
+  {
+   "astId": 26,
+   "contract": "src/Shapes.sol:Shapes",
+   "label": "flag",
+   "offset": 24,
+   "slot": "1",
+   "type": "t_bool"
+  },
+  {
+   "astId": 28,
+   "contract": "src/Shapes.sol:Shapes",
+   "label": "owner",
+   "offset": 0,
+   "slot": "2",
+   "type": "t_address"
+  },
+  {
+   "astId": 33,
+   "contract": "src/Shapes.sol:Shapes",
+   "label": "positions",
+   "offset": 0,
+   "slot": "3",
+   "type": "t_mapping(t_address,t_struct(Position)13_storage)"
+  },
+  {
+   "astId": 39,
+   "contract": "src/Shapes.sol:Shapes",
+   "label": "nested",
+   "offset": 0,
+   "slot": "4",
+   "type": "t_mapping(t_uint256,t_mapping(t_address,t_uint96))"
+  },
+  {
+   "astId": 42,
+   "contract": "src/Shapes.sol:Shapes",
+   "label": "list",
+   "offset": 0,
+   "slot": "5",
+   "type": "t_array(t_uint256)dyn_storage"
+  },
+  {
+   "astId": 46,
+   "contract": "src/Shapes.sol:Shapes",
+   "label": "fixedList",
+   "offset": 0,
+   "slot": "6",
+   "type": "t_array(t_uint8)3_storage"
+  },
+  {
+   "astId": 48,
+   "contract": "src/Shapes.sol:Shapes",
+   "label": "name",
+   "offset": 0,
+   "slot": "7",
+   "type": "t_string_storage"
+  },
+  {
+   "astId": 51,
+   "contract": "src/Shapes.sol:Shapes",
+   "label": "pair",
+   "offset": 0,
+   "slot": "8",
+   "type": "t_struct(Pair)18_storage"
+  }
+ ],
+ "types": {
+  "t_address": {
+   "encoding": "inplace",
+   "label": "address",
+   "numberOfBytes": "20"
+  },
+  "t_array(t_uint256)dyn_storage": {
+   "encoding": "dynamic_array",
+   "label": "uint256[]",
+   "numberOfBytes": "32",
+   "base": "t_uint256"
+  },
+  "t_array(t_uint8)3_storage": {
+   "encoding": "inplace",
+   "label": "uint8[3]",
+   "numberOfBytes": "32",
+   "base": "t_uint8"
+  },
+  "t_bool": {
+   "encoding": "inplace",
+   "label": "bool",
+   "numberOfBytes": "1"
+  },
+  "t_int64": {
+   "encoding": "inplace",
+   "label": "int64",
+   "numberOfBytes": "8"
+  },
+  "t_mapping(t_address,t_struct(Position)13_storage)": {
+   "encoding": "mapping",
+   "key": "t_address",
+   "label": "mapping(address => struct Shapes.Position)",
+   "numberOfBytes": "32",
+   "value": "t_struct(Position)13_storage"
+  },
+  "t_mapping(t_address,t_uint96)": {
+   "encoding": "mapping",
+   "key": "t_address",
+   "label": "mapping(address => uint96)",
+   "numberOfBytes": "32",
+   "value": "t_uint96"
+  },
+  "t_mapping(t_uint256,t_mapping(t_address,t_uint96))": {
+   "encoding": "mapping",
+   "key": "t_uint256",
+   "label": "mapping(uint256 => mapping(address => uint96))",
+   "numberOfBytes": "32",
+   "value": "t_mapping(t_address,t_uint96)"
+  },
+  "t_mapping(t_uint256,t_struct(Position)13_storage)": {
+   "encoding": "mapping",
+   "key": "t_uint256",
+   "label": "mapping(uint256 => struct Shapes.Position)",
+   "numberOfBytes": "32",
+   "value": "t_struct(Position)13_storage"
+  },
+  "t_string_storage": {
+   "encoding": "bytes",
+   "label": "string",
+   "numberOfBytes": "32"
+  },
+  "t_struct(Pair)18_storage": {
+   "encoding": "inplace",
+   "label": "struct Shapes.Pair",
+   "numberOfBytes": "64",
+   "members": [
+    {
+     "astId": 15,
+     "contract": "src/Shapes.sol:Shapes",
+     "label": "first",
+     "offset": 0,
+     "slot": "0",
+     "type": "t_uint128"
+    },
+    {
+     "astId": 17,
+     "contract": "src/Shapes.sol:Shapes",
+     "label": "second",
+     "offset": 0,
+     "slot": "1",
+     "type": "t_uint256"
+    }
+   ]
+  },
+  "t_struct(Position)13_storage": {
+   "encoding": "inplace",
+   "label": "struct Shapes.Position",
+   "numberOfBytes": "64",
+   "members": [
+    {
+     "astId": 3,
+     "contract": "src/Shapes.sol:Shapes",
+     "label": "debt",
+     "offset": 0,
+     "slot": "0",
+     "type": "t_uint128"
+    },
+    {
+     "astId": 5,
+     "contract": "src/Shapes.sol:Shapes",
+     "label": "health",
+     "offset": 16,
+     "slot": "0",
+     "type": "t_int64"
+    },
+    {
+     "astId": 7,
+     "contract": "src/Shapes.sol:Shapes",
+     "label": "open",
+     "offset": 24,
+     "slot": "0",
+     "type": "t_bool"
+    },
+    {
+     "astId": 12,
+     "contract": "src/Shapes.sol:Shapes",
+     "label": "children",
+     "offset": 0,
+     "slot": "1",
+     "type": "t_mapping(t_uint256,t_struct(Position)13_storage)"
+    }
+   ]
+  },
+  "t_uint128": {
+   "encoding": "inplace",
+   "label": "uint128",
+   "numberOfBytes": "16"
+  },
+  "t_uint256": {
+   "encoding": "inplace",
+   "label": "uint256",
+   "numberOfBytes": "32"
+  },
+  "t_uint8": {
+   "encoding": "inplace",
+   "label": "uint8",
+   "numberOfBytes": "1"
+  },
+  "t_uint96": {
+   "encoding": "inplace",
+   "label": "uint96",
+   "numberOfBytes": "12"
+  }
+ }
+}

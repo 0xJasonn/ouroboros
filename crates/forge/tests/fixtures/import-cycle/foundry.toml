@@ -1,0 +1,13 @@
+# Built by ouroboros itself, with forge's defaults (dynamic test linking on). Its import
+# cycle, with a name re-exported through it, fails to compile when forge links tests
+# dynamically and emits the AST or the full build info: forge then selects its generated
+# `foundry-pp/` helper, which solc reaches before `src/Receiver.sol` and resolves the cycle
+# from the wrong end (argotorg/solidity#13985, solc 0.8.37).
+[profile.default]
+# The tests' expected states and gas follow the bytecode, which changes with each solc
+# release: unpinned, forge would build with the newest installed.
+solc_version = "0.8.37"
+src = "src"
+test = "test"
+out = "out"
+libs = []

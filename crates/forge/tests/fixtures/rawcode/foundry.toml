@@ -1,0 +1,9 @@
+# A project for the fuzzer's tests whose target runs code no artifact describes: a contract
+# compiled elsewhere and etched, as a fork's contracts are.
+[profile.default]
+src = "src"
+test = "test"
+out = "out"
+libs = []
+solc_version = "0.8.28"
+evm_version = "cancun"

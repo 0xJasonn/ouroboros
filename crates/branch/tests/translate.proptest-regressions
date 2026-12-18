@@ -1,0 +1,11 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc b0fdd26c2511b51f32aae21dfdf747be3968a39aa4f086ea2eac57203aab15e4 # shrinks to a = 0, b = 1, n = 0, slice = (0, 0)
+cc 2b0a599a35746399fea4dd40d0eadd9d1ea8c1360a9bb8f92e256cd5b0ea0818 # shrinks to a = 1, b = 57896044618658097711785492504343953926634992332820282019728792003956564819968, n = 0, slice = (0, 0)
+cc 97cbfe8d23712fbaf5ed2eb7d6cf669647a1933e0f850d0c62a2a2e34febecef # shrinks to a = 0, b = 0, n = 0, slice = (0, 0)
+cc 402353e598d26d47e1d68d436d54910f77a7914ee235ce4c05bfe3f15d303ce2 # shrinks to op = Mul, a = 120742673976385662194569548, b = 10
+cc f9cf0bcbad79829b9f6038c409cd1458f11b3147223e29b9ab601bab5eac9a52 # shrinks to a = 0, b = 1, n = 2, constant = true

@@ -1,0 +1,11 @@
+# forge's default `isolate = true`, spelled out: the concrete interpreter's gas under it is
+# checked against forge's own run of this project (`concrete_isolate.rs`).
+[profile.default]
+# The tests' expected states and gas follow the bytecode, which changes with each solc
+# release: unpinned, forge would build with the newest installed.
+solc_version = "0.8.37"
+src = "test"
+test = "test"
+out = "out"
+libs = []
+isolate = true

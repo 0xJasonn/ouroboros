@@ -1,0 +1,20 @@
+[package]
+name = "ouroboros-fork"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+alloy-primitives = { version = "1.8.1", default-features = false }
+# Already in the lockfile through forge and concrete; the JSON-RPC requests, replies and the disk cache.
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+# Blocking HTTP with rustls (already in the lockfile through z3's build-time download): the engine is
+# synchronous and single-threaded, so an async client would only add a runtime.
+ureq = "3.6.0"
+
+[lints]
+workspace = true
+
+[dev-dependencies]

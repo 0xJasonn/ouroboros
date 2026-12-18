@@ -1,0 +1,194 @@
+[workspace]
+resolver = "3"
+members = ["crates/arith", "crates/branch", "crates/concrete", "crates/evm", "crates/expr", "crates/fork", "crates/forge", "crates/smt", "fuzz/evm2-bench"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+# The tests spend their time in engine code: the workspace's take 88 s unoptimized and 16 s at
+# opt-level 1, while a rebuild after an engine edit goes from 1 s to 2 s (measured
+# 2026-10-20). Debug assertions and overflow checks stay on.
+[profile.dev]
+opt-level = 1
+# Line tables keep backtraces' files and lines at a fraction of full debug info's size and
+# link time; unpacked, the debug info stays in the object files instead of each binary.
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+
+# Build scripts and proc macros at the same level, so selecting other packages reuses them.
+[profile.dev.build-override]
+debug = "line-tables-only"
+
+# Dependencies the tests spend time in, at full optimization: they build once, not on every
+# engine edit.
+[profile.dev.package]
+# Build artifacts and the Solidity front end.
+serde.opt-level = 3
+serde_core.opt-level = 3
+serde_json.opt-level = 3
+solar-ast.opt-level = 3
+solar-data-structures.opt-level = 3
+solar-interface.opt-level = 3
+solar-parse.opt-level = 3
+solar-sema.opt-level = 3
+# EVM values, ABI and hashing.
+alloy-dyn-abi.opt-level = 3
+alloy-json-abi.opt-level = 3
+alloy-primitives.opt-level = 3
+alloy-sol-type-parser.opt-level = 3
+alloy-sol-types.opt-level = 3
+keccak.opt-level = 3
+ruint.opt-level = 3
+sha2.opt-level = 3
+sha3.opt-level = 3
+# The reference interpreters of the differential tests, and their precompiles.
+evm2.opt-level = 3
+evm2-eest.opt-level = 3
+revm.opt-level = 3
+revm-bytecode.opt-level = 3
+revm-context.opt-level = 3
+revm-handler.opt-level = 3
+revm-interpreter.opt-level = 3
+revm-precompile.opt-level = 3
+revm-primitives.opt-level = 3
+ark-bn254.opt-level = 3
+ark-ec.opt-level = 3
+ark-ff.opt-level = 3
+blst.opt-level = 3
+c-kzg.opt-level = 3
+k256.opt-level = 3
+secp256k1-sys.opt-level = 3
+# Property tests.
+proptest.opt-level = 3
+rand.opt-level = 3
+rand_chacha.opt-level = 3
+rand_core.opt-level = 3
+# Containers, the SAT solver and the rest.
+foldhash.opt-level = 3
+hashbrown.opt-level = 3
+imbl.opt-level = 3
+memchr.opt-level = 3
+num-bigint.opt-level = 3
+platsat.opt-level = 3
+regex.opt-level = 3
+regex-automata.opt-level = 3
+regex-syntax.opt-level = 3
+smallvec.opt-level = 3
+
+# Thin LTO in 16 units builds far faster than fat LTO in one. Keep panic = "unwind" (the
+# default): a solver run's panic is isolated with catch_unwind.
+[profile.release]
+lto = "thin"
+codegen-units = 16
+strip = "debuginfo"
+
+# Off the engine's path: flamegraph output, config files and the test-name filter.
+[profile.release.package]
+dotenvy.opt-level = "s"
+inferno.opt-level = "s"
+libyaml-safer.opt-level = "s"
+quick-xml.opt-level = "s"
+regex.opt-level = "s"
+regex-automata.opt-level = "s"
+regex-syntax.opt-level = "s"
+str_stack.opt-level = "s"
+
+# What ships and what `scripts/bench.py` measures: fat LTO in one unit, 2.7% fewer
+# instructions than `release` over the benchmark cases (up to 5.5% on the slowest).
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+
+# For `cargo flamegraph --profile profiling`: release code with line tables, so samples
+# resolve to functions and lines, inlined ones included.
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
+strip = "none"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+rust_2018_idioms = { level = "deny", priority = -1 }
+unreachable_pub = "warn"                  # pub inside a private module reads as API; say pub(crate)
+unexpected_cfgs = "warn"
+redundant_imports = "warn"
+redundant_lifetimes = "warn"
+unused_must_use = "deny"
+
+[workspace.lints.rustdoc]
+all = "warn"
+
+[workspace.lints.clippy]
+# Priority -1 so individual lint settings below override the group
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+wildcard_enum_match_arm = "deny"         # new fork opcodes must be compile errors at every match
+
+# --- Nursery relaxations: style churn, conflicts, or false positives here ---
+use_self = "allow"                        # naming the type is clearer than Self in long impls
+missing_const_for_fn = "allow"            # const fn is API surface to keep; not worth it per helper
+redundant_pub_crate = "allow"             # contradicts unreachable_pub, which we keep
+too_long_first_doc_paragraph = "allow"    # first paragraphs state the contract, not a tagline
+option_if_let_else = "allow"              # map_or_else closures read worse than if let / else
+significant_drop_tightening = "allow"     # flags guards a line before scope end; fixes add noise or don't compile
+collection_is_never_read = "allow"        # false positives: buffers read through closures and Hash
+tuple_array_conversions = "allow"         # [a, b] from a zipped pair is clearer than <[_; 2]>::from
+suspicious_operation_groupings = "allow"  # matches on names; its only finding is a correct condition
+
+# --- Pedantic relaxations: noise in any codebase ---
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+doc_markdown = "allow"
+module_name_repetitions = "allow"
+similar_names = "allow"
+too_many_lines = "allow"
+items_after_statements = "allow"
+struct_excessive_bools = "allow"
+fn_params_excessive_bools = "allow"
+return_self_not_must_use = "allow"        # builder pattern
+default_trait_access = "allow"
+redundant_closure_for_method_calls = "allow"
+result_large_err = "allow"                # rich error context beats small Err
+
+# --- Kept on deliberately (the source config allowed them) ---
+# cast_possible_truncation / cast_sign_loss / cast_possible_wrap /
+# cast_precision_loss: pedantic warns. Use try_from, or
+# #[expect(clippy::cast_possible_truncation, reason = "...")] where the range is proven.
+# manual_let_else: pedantic warns. let...else keeps the happy path unindented.
+
+# --- Panic prevention: malformed bytecode must not crash the engine ---
+unwrap_used = "deny"
+expect_used = "warn"                      # .expect("why it can't fail") documents invariants
+panic = "deny"
+panic_in_result_fn = "deny"
+unimplemented = "deny"
+todo = "deny"
+indexing_slicing = "warn"                 # code[pc] past the end; use .get()
+
+# --- No cheating: #[expect] instead of #[allow]; crate-level #![allow] still works ---
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+
+# --- Hygiene ---
+dbg_macro = "deny"
+if_then_some_else_none = "warn"
+mutex_integer = "warn"
+string_lit_chars_any = "warn"
+unnecessary_self_imports = "warn"
+print_stdout = "deny"                     # bin crates: #![allow(clippy::print_stdout)] in main.rs
+print_stderr = "deny"
+exit = "deny"
+mem_forget = "deny"
+
+# --- unsafe (solver FFI) ---
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+
+# --- Async, if any ---
+await_holding_lock = "deny"
+large_futures = "deny"

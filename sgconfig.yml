@@ -1,0 +1,6 @@
+# Structural style rules that clippy and rustfmt can't express. Run with `ast-grep scan`;
+# `ast-grep test` checks each rule against its examples in ast-grep/tests.
+ruleDirs:
+  - ast-grep/rules
+testConfigs:
+  - testDir: ast-grep/tests

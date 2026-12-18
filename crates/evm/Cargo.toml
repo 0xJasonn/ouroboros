@@ -1,0 +1,36 @@
+[package]
+name = "ouroboros-evm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# `abi::Type::of` parses the same `Param`s forge does; already in the workspace through forge.
+alloy-json-abi = "1.8.1"
+alloy-primitives = { version = "1.8.1", default-features = false, features = ["rlp"] }
+imbl = "7.1.0"
+ouroboros-branch = { path = "../branch" }
+ouroboros-expr = { path = "../expr" }
+# Interning lists into one arena: `HashTable` holds ids and compares against the arena, so
+# no list is allocated as a key. Already in the workspace through indexmap.
+hashbrown = { version = "0.17.2", default-features = false }
+ouroboros-fork = { path = "../fork" }
+rustc-hash = "2.1.5"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+alloy-consensus = { version = "2.9.0", default-features = false, features = ["std"] }
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
+# The reference the differential tests run against: the interpreter forge runs.
+evm2 = { version = "1.0.0", default-features = false, features = ["std"] }
+ouroboros-smt = { path = "../smt" }
+proptest = "1.12.0"
+# The benchmark compares the engine's concrete speed with revm's (`benches/concrete.rs`).
+revm = "43.0.3"
+
+[[bench]]
+name = "concrete"
+harness = false

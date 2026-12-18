@@ -1,0 +1,27 @@
+id: use-after-item
+language: Rust
+severity: error
+# Vendored crates keep their upstream style.
+ignores:
+  - crates/sat/**
+message: Move the import above the file's or module's other items.
+note: "`mod` declarations may come first; every other item comes after the imports."
+rule:
+  kind: use_declaration
+  not:
+    inside:
+      kind: function_item
+      stopBy: end
+  follows:
+    stopBy: end
+    any:
+      - kind: function_item
+      - kind: impl_item
+      - kind: struct_item
+      - kind: enum_item
+      - kind: union_item
+      - kind: const_item
+      - kind: static_item
+      - kind: trait_item
+      - kind: type_item
+      - kind: macro_definition

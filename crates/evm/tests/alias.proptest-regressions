@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 8e4144fc68b75cf674bd2f4b83a817811afe8ddccf4703136ef2cd9ff74f0530 # shrinks to a = Array { base: 0, index_bits: 8, scale: 1, offset: 18446744073709551611 }, b = Mapping { key: 0, base: 0, offset: 0, nested: false }
+cc c805c4e4c48f9b00a1f0fdce4790bc98c4c3f927bbcc3942ff13241e73f55623 # shrinks to a = Mapping { key: 1, base: 0, offset: 3, nested: true }, b = Mapping { key: 1, base: 2, offset: 1, nested: true }
+cc 0154888e5dc67896b6e2310f6a984fb124b9c2ef24690e08e447e96cc4c01c34 # shrinks to a = Mapping { key: 0, base: 0, offset: 3, nested: true }, b = Mapping { key: 0, base: 1, offset: 3, nested: true }
+cc e75084c4e63cf6db012fa63ad8bc66c368999315d6794c14a2306190721e9b88 # shrinks to a = Array { base: 0, index_bits: 64, bound: None, scale: 2, offset: 0 }, b = Mapping { key: 0, base: 0, offset: 0, nested: false }

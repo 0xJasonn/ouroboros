@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 7e2a06cc4191486ebefaa923ba9f1729eb316625cd8f989517df3ce2f142c1ad # shrinks to built = [(true, 8, 29), (false, 11, 42), (false, 22, 3), (true, 18, 0), (false, 33, 16), (false, 23, 46), (true, 11, 61), (false, 6, 28), (false, 29, 14), (false, 0, 1), (false, 0, 0), (false, 0, 10), (false, 0, 0), (false, 0, 0), (false, 4, 35), (false, 0, 0), (false, 0, 0), (false, 0, 0), (false, 0, 7), (false, 0, 52), (false, 0, 0), (false, 0, 0), (false, 0, 0), (false, 0, 0), (false, 0, 0), (false, 0, 0), (false, 0, 0), (true, 36, 63)], equated = [(63, 0), (51, 1), (40, 17), (46, 29), (5, 3)]
+cc b712b9071dc5861d2d10eeb68555d8e7c5a0032ccd520e800f36cdcdb6400654 # shrinks to built = [(true, 0, 0), (false, 2, 3), (false, 13, 19), (false, 11, 34), (true, 0, 1), (false, 1, 2), (false, 0, 0), (true, 32, 0), (false, 0, 1), (false, 50, 14), (false, 0, 0), (false, 24, 29), (false, 0, 0), (false, 39, 0), (false, 29, 16), (false, 0, 0), (false, 0, 0), (false, 0, 0), (false, 7, 16), (false, 0, 0), (false, 0, 1), (false, 0, 0), (false, 0, 0), (false, 0, 0), (false, 16, 13), (false, 0, 0), (false, 0, 0), (false, 0, 0), (false, 0, 0), (false, 0, 0), (false, 0, 0), (false, 0, 0), (false, 0, 0), (false, 0, 0), (false, 0, 0)], equated = [(20, 21), (26, 38), (0, 15)]

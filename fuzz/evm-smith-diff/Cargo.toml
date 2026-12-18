@@ -1,0 +1,42 @@
+# The evm2 differential over programs from evm-smith. evm-smith is AGPL-3.0, so this crate
+# stays outside the workspace: ouroboros builds without it, and its Cargo.lock never
+# lists it. It needs a local fork of R9295/evm-smith next to the checkout, at
+# ~/ouroboros-evm-smith, of which it uses the generator, not its runner. Tested against
+# its commit 0ac0235 (branch `evm2`), where that runner moved from revm to evm2.
+#
+# Cargo.lock must never take ruint 1.21.0, which computes MULMOD wrong (fixed in 1.21.1):
+# evm2 and the engine share it, so this comparison couldn't see it. The test
+# `ruint_computes_mulmod_right` fails if an update brings it back.
+[package]
+name = "evm-smith-diff"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dev-dependencies]
+alloy-consensus = { version = "2.9.0", default-features = false, features = ["std"] }
+alloy-primitives = { version = "1.8.1", default-features = false }
+evm-smith = { path = "../../../ouroboros-evm-smith", features = ["rng"] }
+# The features evm2-bench gives it, so evm2 and the engine hash alike.
+evm2 = { version = "1.0.0", default-features = false, features = ["std", "map-foldhash", "asm-keccak"] }
+fastrand = "2.5.0"
+ouroboros-concrete = { path = "../../crates/concrete" }
+ouroboros-evm = { path = "../../crates/evm" }
+ouroboros-expr = { path = "../../crates/expr" }
+ouroboros-smt = { path = "../../crates/smt" }
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+too_many_lines = "allow"
+wildcard_enum_match_arm = "deny"
+unwrap_used = "deny"
+panic = "deny"
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+
+# Exploring contracts with symbolic calldata takes minutes unoptimized; debug assertions
+# stay on.
+[profile.dev]
+opt-level = 3

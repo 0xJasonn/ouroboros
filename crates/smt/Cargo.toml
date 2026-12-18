@@ -1,0 +1,19 @@
+[package]
+name = "ouroboros-smt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+alloy-primitives = { version = "1.8.1", default-features = false }
+# setrlimit for rival solvers, which have no memory option of their own.
+libc = "0.2.191"
+ouroboros-expr = { path = "../expr" }
+thiserror = "2.0.21"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+proptest = "1.12.0"

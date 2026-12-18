@@ -1,0 +1,25 @@
+# Copy to the workspace root. Lets tests use unwrap/expect/panic/indexing/print/dbg
+# while the deny lints in Cargo.toml still apply to library and binary code.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-print-in-tests = true
+allow-dbg-in-tests = true
+
+# Exploration order must be reproducible across runs: same paths, same solver queries.
+# These maps are randomly seeded per process. alloy's default (foldhash RandomState)
+# is too, despite its docs implying a fixed seed without the "rand" feature.
+# Allowed: FxIndexMap (indexmap + rustc_hash::FxBuildHasher), FxHashMap, BTreeMap, imbl::OrdMap.
+# `allow-invalid` keeps an entry quiet when the type isn't compiled in (alloy's `map`
+# module needs a feature only some crates enable); the ban still applies wherever it is.
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "randomly seeded; use FxIndexMap, FxHashMap (lookup only) or BTreeMap" },
+    { path = "std::collections::HashSet", reason = "randomly seeded; use FxIndexSet, FxHashSet (lookup only) or BTreeSet" },
+    { path = "alloy_primitives::map::HashMap", allow-invalid = true, reason = "randomly seeded (foldhash RandomState); use FxIndexMap or FxHashMap" },
+    { path = "alloy_primitives::map::HashSet", allow-invalid = true, reason = "randomly seeded (foldhash RandomState); use FxIndexSet or FxHashSet" },
+    { path = "hashbrown::HashMap", reason = "randomly seeded by default; use FxIndexMap or FxHashMap" },
+    { path = "hashbrown::HashSet", reason = "randomly seeded by default; use FxIndexSet or FxHashSet" },
+    { path = "imbl::HashMap", reason = "randomly seeded; use imbl::OrdMap" },
+    { path = "imbl::HashSet", reason = "randomly seeded; use imbl::OrdSet" },
+]

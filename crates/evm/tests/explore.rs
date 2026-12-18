@@ -1,0 +1,417 @@
+//! Forking at symbolic `JUMPI`s: which sides are explored, what each path records, and
+//! the limits on how many paths run.
+
+#![allow(
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    reason = "test helpers outside #[test] functions; clippy.toml relaxes these only inside them"
+)]
+
+use ouroboros_branch::{Budget, Stage2};
+use ouroboros_evm::ReturnData;
+use ouroboros_evm::{
+    Branches, Config, Env, Exploration, Halt, NoArtifacts, Outcome, Path, Program, State, Stuck,
+    StuckReason, TxInput, explore, explore_tx_until,
+};
+use ouroboros_expr::{Evaluator, ExprPool, Value};
+
+fn explore_with(pool: &mut ExprPool, code: &[u8], config: &Config) -> Exploration {
+    let exploration = explore(pool, &Program::decode(code), &Env::default(), config);
+    for path in &exploration.paths {
+        assert_witness_holds(pool, path);
+    }
+    exploration
+}
+
+fn explored(code: &[u8]) -> (ExprPool, Exploration) {
+    let mut pool = ExprPool::new();
+    let exploration = explore_with(&mut pool, code, &Config::default());
+    (pool, exploration)
+}
+
+fn assert_witness_holds(pool: &ExprPool, path: &Path) {
+    let Some(witness) = path.state.witness() else {
+        return;
+    };
+    let mut evaluator = Evaluator::new(pool, witness);
+    for &constraint in path.state.constraints() {
+        assert_eq!(
+            evaluator.eval(constraint),
+            Value::Bool(true),
+            "the witness of {path:?} breaks a constraint"
+        );
+    }
+}
+
+fn outcomes(exploration: &Exploration) -> Vec<Outcome> {
+    exploration
+        .paths
+        .iter()
+        .map(|path| path.outcome.clone())
+        .collect()
+}
+
+fn pc_of(code: &[u8], index: usize) -> ouroboros_evm::Pc {
+    Program::decode(code).instrs()[index].pc
+}
+
+#[test]
+fn a_symbolic_condition_forks_into_both_sides() {
+    // CALLVALUE PUSH1 7 JUMPI PUSH0 PUSH0 REVERT JUMPDEST STOP
+    let code = [0x34, 0x60, 0x07, 0x57, 0x5f, 0x5f, 0xfd, 0x5b, 0x00];
+    let (_, exploration) = explored(&code);
+    // The side that falls through runs first.
+    assert_eq!(
+        outcomes(&exploration),
+        [
+            Outcome::Halted(Halt::Revert(ReturnData::empty())),
+            Outcome::Halted(Halt::Stop)
+        ]
+    );
+    for path in &exploration.paths {
+        // The calldata bound, then the side taken.
+        assert_eq!(path.state.constraints().len(), 2, "{path:?}");
+        assert!(path.state.witness().is_some(), "{path:?}");
+    }
+    assert_eq!(
+        exploration.branches,
+        Branches {
+            feasible: 2,
+            infeasible: 0,
+            inconclusive: 0,
+            stage2: Stage2::default(),
+        }
+    );
+}
+
+#[test]
+fn exploration_stops_once_told_to() {
+    // CALLVALUE PUSH1 7 JUMPI PUSH0 PUSH0 REVERT JUMPDEST STOP
+    let code = [0x34, 0x60, 0x07, 0x57, 0x5f, 0x5f, 0xfd, 0x5b, 0x00];
+    let (_, all) = explored(&code);
+    assert_eq!(all.paths.len(), 2);
+    let mut pool = ExprPool::new();
+    let env = Env::default();
+    let state = State::new(&mut pool, &Program::decode(&code), &env);
+    let mut handed = Vec::new();
+    let stopped = explore_tx_until(
+        &mut pool,
+        &state,
+        &TxInput::new(&env),
+        &Config::default(),
+        &NoArtifacts,
+        &mut |_, paths| {
+            handed = paths.iter().map(|path| path.outcome.clone()).collect();
+            !paths.is_empty()
+        },
+    );
+    // The first path to end stops it, so the other side is never followed.
+    assert_eq!(handed, outcomes(&stopped));
+    assert_eq!(outcomes(&stopped), outcomes(&all)[..1]);
+}
+
+/// `stop` is asked before each machine is followed, not only once a path has ended: told
+/// to stop at the first fork, the exploration ends before any path does.
+#[test]
+fn exploration_stops_at_a_fork_before_any_path_ends() {
+    // CALLVALUE PUSH1 7 JUMPI PUSH0 PUSH0 REVERT JUMPDEST STOP
+    let code = [0x34, 0x60, 0x07, 0x57, 0x5f, 0x5f, 0xfd, 0x5b, 0x00];
+    let mut pool = ExprPool::new();
+    let env = Env::default();
+    let state = State::new(&mut pool, &Program::decode(&code), &env);
+    let mut asked = 0;
+    let stopped = explore_tx_until(
+        &mut pool,
+        &state,
+        &TxInput::new(&env),
+        &Config::default(),
+        &NoArtifacts,
+        &mut |_, paths| {
+            asked += 1;
+            assert_eq!(paths.len(), 0);
+            asked == 2
+        },
+    );
+    assert_eq!(asked, 2);
+    assert_eq!(stopped.paths.len(), 0);
+}
+
+#[test]
+fn a_selector_branch_gets_a_witness() {
+    // PUSH0 CALLDATALOAD PUSH1 0xe0 SHR PUSH4 0xa9059cbb EQ PUSH1 15 JUMPI STOP, and at 15:
+    // JUMPDEST STOP. Calldata starts at its maximum size, so repair can change the
+    // selector's bytes.
+    let code = [
+        0x5f, 0x35, 0x60, 0xe0, 0x1c, 0x63, 0xa9, 0x05, 0x9c, 0xbb, 0x14, 0x60, 0x0f, 0x57, 0x00,
+        0x5b, 0x00,
+    ];
+    let (_, exploration) = explored(&code);
+    assert_eq!(exploration.paths.len(), 2);
+    for path in &exploration.paths {
+        assert!(path.state.witness().is_some(), "{path:?}");
+    }
+    assert_eq!(exploration.branches.feasible, 2);
+}
+
+#[test]
+fn a_side_the_path_rules_out_is_dropped() {
+    // CALLVALUE PUSH1 6 JUMPI STOP, and at 6: JUMPDEST CALLVALUE ISZERO PUSH1 13 JUMPI STOP,
+    // then at 13: JUMPDEST INVALID. Having jumped, CALLVALUE is nonzero, so ISZERO can't
+    // jump to INVALID.
+    let code = [
+        0x34, 0x60, 0x06, 0x57, 0x00, 0x00, 0x5b, 0x34, 0x15, 0x60, 0x0d, 0x57, 0x00, 0x5b, 0xfe,
+    ];
+    let (_, exploration) = explored(&code);
+    assert_eq!(
+        outcomes(&exploration),
+        [Outcome::Halted(Halt::Stop), Outcome::Halted(Halt::Stop)]
+    );
+    assert_eq!(exploration.branches.infeasible, 1);
+}
+
+/// CALLVALUE DUP1 MUL PUSH1 2 EQ PUSH1 11 JUMPI STOP ... JUMPDEST INVALID at 11.
+const NO_SQUARE_IS_TWO: [u8; 13] = [
+    0x34, 0x80, 0x02, 0x60, 0x02, 0x14, 0x60, 0x0b, 0x57, 0x00, 0x00, 0x5b, 0xfe,
+];
+
+#[test]
+fn stage_2b_drops_a_side_with_a_product_that_stage_1_cannot() {
+    let (_, exploration) = explored(&NO_SQUARE_IS_TWO);
+    assert_eq!(outcomes(&exploration), [Outcome::Halted(Halt::Stop)]);
+    assert_eq!(exploration.branches.infeasible, 1);
+}
+
+#[test]
+fn a_side_the_checker_cant_decide_is_explored_without_a_witness() {
+    // No square is 2 mod 2^256, but stage 1 can't prove that, and stage 2B is off.
+    let config = Config {
+        branch_budget: Budget {
+            exact: false,
+            ..Budget::default()
+        },
+        ..Config::default()
+    };
+    let exploration = explore_with(&mut ExprPool::new(), &NO_SQUARE_IS_TWO, &config);
+    let [fell_through, jumped] = exploration.paths.as_slice() else {
+        panic!("expected two paths, got {:?}", exploration.paths);
+    };
+    assert_eq!(fell_through.outcome, Outcome::Halted(Halt::Stop));
+    assert!(fell_through.state.witness().is_some());
+    assert_eq!(jumped.outcome, Outcome::Halted(Halt::InvalidOpcode(0xfe)));
+    assert_eq!(jumped.state.witness(), None);
+    assert_eq!(exploration.branches.inconclusive, 1);
+}
+
+/// With recording on, the undecided side is kept with its fork's place: the account the
+/// code runs as and the `JUMPI`'s pc, after the path's constraints and its condition.
+#[test]
+fn an_undecided_side_is_recorded_with_its_fork() {
+    let config = Config {
+        branch_budget: Budget {
+            exact: false,
+            ..Budget::default()
+        },
+        record_inconclusive: true,
+        ..Config::default()
+    };
+    let exploration = explore_with(&mut ExprPool::new(), &NO_SQUARE_IS_TWO, &config);
+    let [side] = exploration.inconclusive.as_slice() else {
+        panic!("expected one side, got {:?}", exploration.inconclusive);
+    };
+    assert_eq!(side.pc.get(), 8, "the JUMPI");
+    assert_eq!(side.account, Env::default().address);
+    let jumped = exploration
+        .paths
+        .iter()
+        .find(|path| path.outcome == Outcome::Halted(Halt::InvalidOpcode(0xfe)))
+        .unwrap();
+    assert_eq!(side.side.as_slice(), jumped.state.constraints());
+}
+
+#[test]
+fn the_taken_side_resolves_its_target() {
+    // CALLVALUE CALLER JUMPI STOP: a symbolic target on the side that jumps, in code with
+    // no JUMPDEST, so that side's jump is invalid.
+    let (_, exploration) = explored(&[0x34, 0x33, 0x57, 0x00]);
+    assert_eq!(
+        outcomes(&exploration),
+        [
+            Outcome::Halted(Halt::Stop),
+            Outcome::Halted(Halt::InvalidJump)
+        ]
+    );
+    // CALLVALUE CALLER JUMPI STOP JUMPDEST STOP: or jumps to 4.
+    let (_, exploration) = explored(&[0x34, 0x33, 0x57, 0x00, 0x5b, 0x00]);
+    assert_eq!(
+        outcomes(&exploration),
+        [
+            Outcome::Halted(Halt::Stop),
+            Outcome::Halted(Halt::InvalidJump),
+            Outcome::Halted(Halt::Stop)
+        ]
+    );
+    // CALLVALUE PUSH0 JUMPI STOP: pc 0 is no JUMPDEST.
+    let (_, exploration) = explored(&[0x34, 0x5f, 0x57, 0x00]);
+    assert_eq!(
+        outcomes(&exploration),
+        [
+            Outcome::Halted(Halt::InvalidJump),
+            Outcome::Halted(Halt::Stop)
+        ]
+    );
+}
+
+/// `n` forks one after another, each on its own calldata word and each rejoining the
+/// next, so there are 2^n paths: `PUSH1 32i CALLDATALOAD PUSH1 next JUMPI JUMPDEST`.
+fn independent_forks(n: u8) -> Vec<u8> {
+    let mut code = Vec::new();
+    for i in 0..n {
+        let next = u8::try_from(code.len() + 6).unwrap();
+        code.extend_from_slice(&[0x60, 32 * i, 0x35, 0x60, next, 0x57, 0x5b]);
+    }
+    code.push(0x00);
+    code
+}
+
+#[test]
+fn independent_forks_give_every_combination() {
+    let (_, exploration) = explored(&independent_forks(3));
+    assert_eq!(outcomes(&exploration), vec![Outcome::Halted(Halt::Stop); 8]);
+    let mut constraints: Vec<_> = exploration
+        .paths
+        .iter()
+        .map(|path| path.state.constraints().to_vec())
+        .collect();
+    constraints.sort();
+    constraints.dedup();
+    assert_eq!(constraints.len(), 8, "every path took different sides");
+}
+
+#[test]
+fn the_path_limit_reports_the_sides_it_cuts() {
+    let code = independent_forks(3);
+    let config = Config {
+        path_limit: 2,
+        ..Config::default()
+    };
+    let exploration = explore_with(&mut ExprPool::new(), &code, &config);
+    // Fork `i`'s JUMPI is instruction 5i + 3. The first fork starts the second path;
+    // after that, every fork follows only its fall-through side and reports the jump as
+    // cut. Each cut stands for the paths behind it, so 6 paths cover all 8 combinations.
+    let cut = |fork: usize| {
+        Outcome::Stuck(Stuck {
+            pc: pc_of(&code, 5 * fork + 3),
+            reason: StuckReason::PathLimit,
+        })
+    };
+    let stop = Outcome::Halted(Halt::Stop);
+    assert_eq!(
+        outcomes(&exploration),
+        [cut(1), cut(2), stop.clone(), cut(1), cut(2), stop]
+    );
+}
+
+#[test]
+fn the_path_limit_bounds_paths_in_total_not_just_live_ones() {
+    // Depth-first search never has more than 5 paths pending over 4 forks, but there are
+    // 16 combinations: a limit of 5 must cut some of them.
+    let config = Config {
+        path_limit: 5,
+        ..Config::default()
+    };
+    let exploration = explore_with(&mut ExprPool::new(), &independent_forks(4), &config);
+    let (cut, finished): (Vec<_>, Vec<_>) = exploration.paths.iter().partition(|path| {
+        matches!(
+            path.outcome,
+            Outcome::Stuck(Stuck {
+                reason: StuckReason::PathLimit,
+                ..
+            })
+        )
+    });
+    assert_eq!(finished.len(), 5);
+    assert_ne!(cut.len(), 0);
+}
+
+#[test]
+fn exploration_is_deterministic() {
+    let code = independent_forks(4);
+    let (_, first) = explored(&code);
+    let (_, second) = explored(&code);
+    assert_eq!(first, second);
+}
+
+/// `for (i = 0x1000; n > i; i++) {}` with `n` from calldata: a fork at every visit to the
+/// loop head. `i` starts above the code so it is never a jump destination.
+fn symbolic_loop() -> Vec<u8> {
+    vec![
+        0x61, 0x10, 0x00, // PUSH2 0x1000
+        0x5b, // 3: JUMPDEST, the loop head
+        0x80, 0x5f, 0x35, 0x11, // DUP1 PUSH0 CALLDATALOAD GT
+        0x60, 0x0c, 0x57, // PUSH1 12 JUMPI
+        0x00, // STOP
+        0x5b, 0x60, 0x01, 0x01, // 12: JUMPDEST PUSH1 1 ADD
+        0x60, 0x03, 0x56, // PUSH1 3 JUMP
+    ]
+}
+
+#[test]
+fn the_loop_bound_cuts_the_side_followed_too_often_and_keeps_every_exit() {
+    let code = symbolic_loop();
+    let config = Config {
+        loop_bound: Some(2),
+        ..Config::default()
+    };
+    let exploration = explore_with(&mut ExprPool::new(), &code, &config);
+    // Each path counts only the sides it took: the loop exits after 0, 1 and 2 iterations,
+    // and the third iteration is cut and reported.
+    let stop = Outcome::Halted(Halt::Stop);
+    let cut = Outcome::Stuck(Stuck {
+        pc: pc_of(&code, 7),
+        reason: StuckReason::LoopBound,
+    });
+    assert_eq!(
+        outcomes(&exploration),
+        [stop.clone(), stop.clone(), cut, stop]
+    );
+}
+
+#[test]
+fn a_loop_bound_of_zero_follows_no_side_of_a_fork() {
+    let code = symbolic_loop();
+    let config = Config {
+        loop_bound: Some(0),
+        ..Config::default()
+    };
+    let exploration = explore_with(&mut ExprPool::new(), &code, &config);
+    let cut = Outcome::Stuck(Stuck {
+        pc: pc_of(&code, 7),
+        reason: StuckReason::LoopBound,
+    });
+    assert_eq!(outcomes(&exploration), [cut.clone(), cut]);
+}
+
+#[test]
+fn without_a_loop_bound_the_path_limit_ends_a_symbolic_loop() {
+    let config = Config {
+        path_limit: 5,
+        ..Config::default()
+    };
+    let exploration = explore_with(&mut ExprPool::new(), &symbolic_loop(), &config);
+    assert!(exploration.paths.iter().all(|path| !matches!(
+        path.outcome,
+        Outcome::Stuck(Stuck {
+            reason: StuckReason::LoopBound,
+            ..
+        })
+    )));
+    assert_eq!(
+        exploration
+            .paths
+            .iter()
+            .filter(|path| path.outcome == Outcome::Halted(Halt::Stop))
+            .count(),
+        5
+    );
+}

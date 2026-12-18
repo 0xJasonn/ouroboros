@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc e215130c498c9603e04e14aaaf322b7939c8f0e7b47ce4f97da803f463e2579a # shrinks to chain = [Shr(116), Add(2290206627826778380747499755561812764764036959087875850240), And(1922329606478882150591100478994617126797323566886733430294526717512229322752)], v = 70080221977369836048591912069467120011781321285674550354935388368070470795264, start = 12184177358711738336806419565123166085146328952854268335206596364113905975296
+cc 666d5ed2febe427672c4d4365b62421fae223c24b358fe98a41d9d3b9d7e1b56 # shrinks to case = Case { steps: [Bin(Add, 0, 0), Bin(Add, 0, 0)], path: [], pins: [0], cond: NegatePath(0), witness: [0, 0, 0, 0] }

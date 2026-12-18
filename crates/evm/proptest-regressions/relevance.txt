@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 6734901fa7ab587f5ca5ec933fadb56a7b72969da05b51a444bfc9c7c9f9388d # shrinks to (succ, recursive) = ([[Node(1), Node(0)], []], []), targets = [false, false, false, false, false, false, false, false, false, false]
+cc 364668cd3b0d9b5f09a0454fd1ea93c23a8ffbbac4c44efa4fad1623696799c9 # shrinks to (succ, recursive) = ([[Leaf(Guard), Leaf(Exit)], [], [], [], [], [], []], []), targets = [false, false, false, false, false, false, false, false, false, false]
+cc f6ee1bcae8229a0836ff52a70fc570934a17af89bdc8610c7faf3d95865d7963 # shrinks to (succ, recursive) = ([[Node(0), Node(0)]], []), targets = [false, false, false, false, false, false, false, false, false, false]

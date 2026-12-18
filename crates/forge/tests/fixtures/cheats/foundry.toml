@@ -1,0 +1,14 @@
+# Cheats the concrete interpreter runs, each test checking its own results: they pass under
+# forge 1.10.1, and the concrete interpreter must pass them too and pay the gas forge reports
+# (`setup_equality.rs`). Two keep forge 1.9.0's behaviour, which 1.10.1 changed by accident:
+# `test_mocks` (a `mockFunction` redirect warms the code it runs; fails with isolate off) and
+# `test_clone_and_copy` (`copyStorage` in an isolated call sees the test's slots; fails with
+# isolate on).
+[profile.default]
+# The tests' expected states and gas follow the bytecode, which changes with each solc
+# release: unpinned, forge would build with the newest installed.
+solc_version = "0.8.37"
+src = "test"
+test = "test"
+out = "out"
+libs = []

@@ -1,0 +1,293 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Path report</title>
+<style>
+:root{--bg:#fff;--fg:#1b1b1b;--muted:#6b6b6b;--line:#e3e3e3;--reached:#2f8f46;--near:#d08a1f;
+--far:#e05a4f;--revert:#cfcfcf;--sel:#3b6fd6;--witnessed:#1f8a8a;--symbolic:#7a52c7}
+@media (prefers-color-scheme:dark){:root{--bg:#161616;--fg:#e6e6e6;--muted:#9a9a9a;--line:#2c2c2c;
+--reached:#5cc47a;--near:#e3a64a;--far:#e8766d;--revert:#3d3d3d;--sel:#7aa2f0;--witnessed:#4cc0c0;
+--symbolic:#a98be8}}
+body{background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,sans-serif;margin:0;padding:16px}
+h1{margin:0 0 4px}h2{font-size:15px;margin:0 0 8px}.muted{color:var(--muted)}
+main{display:grid;grid-template-columns:minmax(260px,1fr) minmax(300px,2fr) minmax(240px,1fr);gap:20px;
+margin-top:16px}
+ul{list-style:none;margin:0;padding-left:12px}nav>ul{padding-left:0}li{margin:2px 0}
+.fn{cursor:pointer;padding:2px 4px;border-radius:3px;display:block;width:100%;text-align:left;
+background:none;border:0;color:inherit;font:inherit}
+.fn:hover{background:var(--line)}.fn.sel{outline:2px solid var(--sel)}
+.fn small{color:var(--muted);font-variant-numeric:tabular-nums;margin-left:6px}
+.bar{display:flex;height:6px;background:var(--line);margin-top:2px}.bar i{display:block;height:100%}
+.tiles{display:flex;flex-wrap:wrap;gap:2px}
+.tiles b{width:12px;height:12px;border-radius:2px;display:block}
+.reached{background:var(--reached)}.near{background:var(--near)}.far{background:var(--far)}
+.revert{background:var(--revert)}.witnessed{background:var(--witnessed)}.symbolic{background:var(--symbolic)}
+.both{background:linear-gradient(135deg,var(--reached) 50%,var(--symbolic) 50%)}
+.refuted{background:repeating-linear-gradient(45deg,var(--revert) 0 2px,var(--muted) 2px 4px)}
+.tiles b.near,.tiles b.far,.tiles b.witnessed,.tiles b.refuted,.tiles b.listed{cursor:pointer}
+.tiles b.sel{outline:2px solid var(--sel);outline-offset:1px}
+.legend{display:flex;gap:12px;flex-wrap:wrap;margin:8px 0}.legend span{display:flex;gap:4px;align-items:center}
+.legend i{width:10px;height:10px;border-radius:2px;display:inline-block}
+table{border-collapse:collapse}td{padding:2px 8px 2px 0}td.num{text-align:right;font-variant-numeric:tabular-nums}
+code{font-size:13px}
+pre{font:12px/1.4 ui-monospace,monospace;overflow:auto;border:1px solid var(--line);padding:4px 0;margin:4px 0 12px}
+pre span{display:block;padding:0 8px;white-space:pre}pre span.on{background:color-mix(in srgb,var(--reached) 22%,transparent)}
+pre span.flip{background:color-mix(in srgb,var(--near) 40%,transparent)}pre em{color:var(--muted);font-style:normal;
+display:inline-block;width:4ch;text-align:right;margin-right:1ch;user-select:none}
+</style></head><body>
+<h1>Path report</h1>
+<p id="headline"></p>
+<p class="muted">Per function, its path ids: relevant once branches that change no state are merged;
+reverting ids (ending at a guard) leave the count. A solc cleanup check that can't fail still counts
+as non-reverting. Reached ids come from the calls of states the campaign still held at its end.
+A reached id's tile shows the shortest sequence the campaign kept that ran it, from setUp's
+state, and the sources of the calls that ran it: green if only the fuzzer's own calls ran it,
+purple if only a concrete run of an answer of the engine's did (the symbolic worker's call, or
+under --domains a witness's replay), both colours if both did. Nothing the engine explored that
+no concrete run ran is marked. In the source, an unreached id's lines are shaded and its flip
+point's line marked. Under
+--domains, an unreached id is witnessed if a domain's witness ran it, refuted if it is an exit
+no witness ran and every request for its function, from every state the campaign asked in,
+explored it completely, and unknown otherwise: refuted holds only for those states, the
+campaign's senders and the value it sends.</p>
+<main><nav id="tree" aria-label="Functions"></nav><section id="grid"></section><aside id="detail"></aside></main>
+<script id="sources" type="application/json">/*SOURCES*/</script>
+<script id="data" type="application/json">/*DATA*/</script>
+<script>
+"use strict";
+const data = JSON.parse(document.getElementById("data").textContent);
+const sources = JSON.parse(document.getElementById("sources").textContent);
+const $ = (id) => document.getElementById(id);
+function el(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else e.setAttribute(k, v);
+  }
+  e.append(...kids);
+  return e;
+}
+const pct = (n, d) => (d ? ((100 * n) / d).toFixed(1) + "%" : "-");
+const name = (f) => f.signature || f.entry;
+const reverting = (f) => f.relevant - f.non_reverting;
+
+$("headline").textContent =
+  `${data.reached_non_reverting} of ${data.non_reverting} non-reverting paths reached ` +
+  `(${pct(data.reached_non_reverting, data.non_reverting)}), over ${data.functions.length} function${data.functions.length === 1 ? "" : "s"}; ` +
+  `${data.relevant} relevant of ${data.enumerated} enumerated, ${data.relevant - data.non_reverting} reverting.` +
+  (data.stages ? ` From ${data.stages.asked} domain request${data.stages.asked === 1 ? "" : "s"} (${data.stages.complete} complete): ` +
+    `${data.stages.witnessed} witnessed, ${data.stages.refuted} refuted, ${data.stages.unknown} unknown.` : "") +
+  (data.by_source ? ` Reached by the fuzzer alone ${data.by_source.fuzzer}, by the engine's answers alone ` +
+    `${data.by_source.symbolic}, by both ${data.by_source.both}.` : "");
+
+function bar(f) {
+  const b = el("span", { class: "bar" });
+  const part = (n, cls) => {
+    if (n > 0) b.append(el("i", { class: cls, style: `width:${(100 * n) / f.relevant}%` }));
+  };
+  const open = f.non_reverting - f.reached_non_reverting;
+  if (f.by_source) {
+    const split = f.by_source.symbolic + f.by_source.both;
+    part(f.reached_non_reverting - split, "reached");
+    part(f.by_source.both, "both");
+    part(f.by_source.symbolic, "symbolic");
+  } else {
+    part(f.reached_non_reverting, "reached");
+  }
+  if (f.stages) {
+    part(open - f.stages.refuted - f.stages.unknown, "witnessed");
+    part(f.stages.refuted, "refuted");
+    part(f.stages.unknown, "near");
+  } else {
+    part(open, "near");
+  }
+  part(reverting(f), "revert");
+  return b;
+}
+
+let selected = null;
+const buttons = new Map();
+function tree() {
+  const campaigns = new Map();
+  for (const f of data.functions) {
+    const contract = f.contract || `code ${f.code}`;
+    if (!campaigns.has(f.campaign)) campaigns.set(f.campaign, new Map());
+    const contracts = campaigns.get(f.campaign);
+    if (!contracts.has(contract)) contracts.set(contract, []);
+    contracts.get(contract).push(f);
+  }
+  const root = el("ul");
+  for (const [campaign, contracts] of campaigns) {
+    const inner = el("ul");
+    for (const [contract, functions] of contracts) {
+      const list = el("ul");
+      for (const f of functions) {
+        const button = el("button", { class: "fn", type: "button", onclick: () => select(f) },
+          name(f), el("small", {}, `${f.reached_non_reverting}/${f.non_reverting}`), bar(f));
+        buttons.set(f, button);
+        list.append(el("li", {}, button));
+      }
+      inner.append(el("li", {}, el("strong", {}, contract), list));
+    }
+    root.append(el("li", {}, el("span", { class: "muted" }, campaign), inner));
+  }
+  $("tree").replaceChildren(el("h2", {}, "Functions"), root);
+}
+
+function counts(f) {
+  const rows = [["enumerated", f.enumerated], ["relevant", f.relevant], ["non-reverting", f.non_reverting],
+    ["reached", f.reached], ["reached non-reverting", f.reached_non_reverting]];
+  if (f.stages) {
+    rows.push(["domain requests", f.stages.asked], ["complete", f.stages.complete], ["witnessed", f.stages.witnessed],
+      ["refuted", f.stages.refuted], ["unknown", f.stages.unknown]);
+  }
+  if (f.by_source) {
+    rows.push(["reached by the fuzzer alone", f.by_source.fuzzer], ["by the engine's answers alone", f.by_source.symbolic],
+      ["by both", f.by_source.both]);
+  }
+  return el("table", {}, ...rows.map(([k, v]) => el("tr", {}, el("td", {}, k), el("td", { class: "num" }, String(v)))));
+}
+
+function select(f) {
+  if (selected) buttons.get(selected).classList.remove("sel");
+  selected = f;
+  buttons.get(f).classList.add("sel");
+  const legend = el("div", { class: "legend" },
+    ...[["reached", f.by_source ? "reached by the fuzzer" : "reached"],
+      ...(f.by_source ? [["symbolic", "reached by the engine's answers"], ["both", "reached by both"]] : []),
+      ...(f.stages ? [["witnessed", "witnessed"], ["refuted", "refuted"]] : []),
+      ["near", "unreached, with a flip point"], ["far", "unreached, no flip point"],
+      ["revert", "reverting"]].map(([cls, text]) => el("span", {}, el("i", { class: cls }), text)));
+  const grid = $("grid");
+  grid.replaceChildren(el("h2", {}, name(f)), legend);
+  if (!f.unreached) {
+    grid.append(el("p", { class: "muted" },
+      `${f.relevant} relevant ids, more than are listed: counted, not drawn.`), bar(f));
+  } else {
+    const tiles = el("div", { class: "tiles" });
+    const tile = (cls, title, show) => {
+      const t = el("b", { class: cls, title });
+      t.addEventListener("click", () => {
+        for (const s of tiles.querySelectorAll(".sel")) s.classList.remove("sel");
+        t.classList.add("sel");
+        show();
+      });
+      tiles.append(t);
+    };
+    const reached = (f.reached_ids || []).filter((r) => r.end !== "guard");
+    if (reached.length) {
+      for (const r of reached) {
+        const cls = r.side === "symbolic" || r.side === "both" ? r.side : "reached";
+        tile(`${cls} listed`, `id ${r.id}, reached${r.side ? " by " + r.side : ""}`, () => reachedDetail(r));
+      }
+    } else {
+      for (let i = 0; i < f.reached_non_reverting; i++) tiles.append(el("b", { class: "reached", title: "reached" }));
+    }
+    for (const u of f.unreached) {
+      const cls = u.stage === "witnessed" || u.stage === "refuted" ? u.stage : u.flip ? "near" : "far";
+      tile(cls, `id ${u.id}${u.stage ? ", " + u.stage : ""}`, () => detail(f, u));
+    }
+    for (let i = 0; i < reverting(f); i++) tiles.append(el("b", { class: "revert", title: "reverting" }));
+    grid.append(tiles);
+  }
+  detail(f, null);
+}
+
+function detail(f, u) {
+  const aside = $("detail");
+  if (!u) {
+    aside.replaceChildren(el("h2", {}, "Funnel"), counts(f),
+      el("p", { class: "muted" }, `campaign ${f.campaign}, ${f.contract || "unnamed code"} (code ${f.code}), entry ${f.entry}`));
+    return;
+  }
+  const parts = [el("h2", {}, `Path id ${u.id}`), el("p", {}, `Ends: ${u.end || "id did not decode"}`)];
+  if (u.stage) parts.push(el("p", {}, `Input domains: ${u.stage}.`));
+  if (u.lines.length) {
+    parts.push(el("p", {}, "Source lines its blocks map to:"),
+      el("ul", {}, ...u.lines.map((range) => el("li", {}, el("code", {}, range)))));
+  }
+  if (u.flip) {
+    parts.push(el("p", {}, "The closest call ran id ", el("code", {}, String(u.flip.from)),
+      ", which leaves this path at the JUMPI at pc ", el("code", {}, `${u.flip.pc} (0x${u.flip.pc.toString(16)})`),
+      `; this path needs its ${u.flip.side} side.`));
+    if (u.flip.line) parts.push(el("p", {}, "That JUMPI is at ", el("code", {}, u.flip.line), "."));
+  } else {
+    parts.push(el("p", {}, "No call ran a path to compare it with, so it has no flip point."));
+  }
+  parts.push(...source(u));
+  aside.replaceChildren(...parts);
+}
+
+// The calls of the sequence whose last call is at `last` in the report's calls, in order.
+function sequence(last) {
+  const calls = [];
+  for (let at = last; at !== null && at !== undefined; at = data.calls[at].parent) calls.push(data.calls[at].call);
+  return calls.reverse();
+}
+
+// A reached id: how it ends and the shortest kept sequence that ran it.
+function reachedDetail(r) {
+  const parts = [el("h2", {}, `Path id ${r.id}`), el("p", {}, `Ends: ${r.end || "id did not decode"}`)];
+  if (r.sources) {
+    parts.push(el("p", {}, `Run by calls from: ${r.sources.join(", ") || "no source recorded"}; side: ${r.side}.`));
+  }
+  if (r.sequence !== undefined) {
+    const n = r.length;
+    parts.push(el("p", {}, `The shortest kept sequence that ran it: ${n} call${n === 1 ? "" : "s"} from setUp's state, the last the one that ran it.`),
+      el("ol", {}, ...sequence(r.sequence).map((c) => el("li", {}, el("code", {}, shown(c))))));
+  } else {
+    parts.push(el("p", {}, "The campaign let go of every state a call that ran it ran from, so it has no sequence."));
+  }
+  $("detail").replaceChildren(...parts);
+}
+
+// A Medusa call sequence element as one line.
+function shown(c) {
+  const abi = c.call.dataAbiValues;
+  const what = abi ? `${abi.methodSignature.split("(")[0]}(${abi.inputValues.join(", ")})` : c.call.data;
+  const extra = [];
+  if (c.call.value !== "0") extra.push(`value ${c.call.value}`);
+  if (c.blockTimestampDelay || c.blockNumberDelay) extra.push(`after ${c.blockTimestampDelay} s and ${c.blockNumberDelay} blocks`);
+  if (c.reverts) extra.push("reverted");
+  return `${what} from ${c.call.from}` + (extra.length ? ` (${extra.join("; ")})` : "");
+}
+
+// "path:first-last" or "path:line", split at the last colon: a path may hold one.
+function place(text) {
+  const at = text.lastIndexOf(":");
+  const [first, last] = text.slice(at + 1).split("-").map(Number);
+  return { path: text.slice(0, at), first, last: last || first };
+}
+
+// Each file an unreached id's lines are in, the lines around them, its lines and its flip
+// point's line marked.
+function source(u) {
+  const files = new Map();
+  for (const range of u.lines.map(place)) {
+    if (!files.has(range.path)) files.set(range.path, new Set());
+    for (let line = range.first; line <= range.last; line++) files.get(range.path).add(line);
+  }
+  const flip = u.flip && u.flip.line ? place(u.flip.line) : null;
+  if (flip && !files.has(flip.path)) files.set(flip.path, new Set());
+  const out = [];
+  for (const [path, on] of files) {
+    const text = sources[path];
+    if (text === undefined) continue;
+    const lines = text.split("\n");
+    const marked = [...on, ...(flip && flip.path === path ? [flip.first] : [])];
+    const from = Math.max(1, Math.min(...marked) - 3), to = Math.min(lines.length, Math.max(...marked) + 3);
+    const pre = el("pre");
+    for (let line = from; line <= to; line++) {
+      const cls = flip && flip.path === path && flip.first === line ? "flip" : on.has(line) ? "on" : "";
+      pre.append(el("span", cls ? { class: cls } : {}, el("em", {}, String(line)), lines[line - 1]));
+    }
+    out.push(el("p", {}, el("code", {}, path)), pre);
+  }
+  return out;
+}
+
+tree();
+if (data.functions.length) select(data.functions[0]);
+else $("grid").textContent = "No function was entered.";
+</script>
+</body></html>

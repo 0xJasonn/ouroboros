@@ -1,0 +1,11 @@
+# The fuzzer's coverage report (`tests/fuzz.rs`), apart from `basic`: forge deploys every
+# library a project links before each test, so `Book` here would change every basic test's
+# starting state.
+[profile.default]
+# The tests' expected states and gas follow the bytecode, which changes with each solc
+# release: unpinned, forge would build with the newest installed.
+solc_version = "0.8.37"
+src = "src"
+test = "test"
+out = "out"
+libs = []

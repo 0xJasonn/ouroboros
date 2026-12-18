@@ -1,0 +1,28 @@
+[package]
+name = "ouroboros-arith"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+fixedbitset = "0.5.9"
+# The big-number tier. Both are already in the build through evm2's precompiles; dashu-ratio is
+# the alternative to benchmark against on the branch corpus.
+num-bigint = "0.4.8"
+num-integer = "0.1.47"
+num-rational = { version = "0.4.2", default-features = false, features = ["num-bigint", "std"] }
+num-traits = "0.2.19"
+# A fork of platsat, stress-tested 2026-10-29, vendored in crates/sat.
+platsat = { path = "../sat" }
+rustc-hash = "2.1.5"
+# The simplex's column lists; the same version ouroboros-branch uses.
+smallvec = "1.16.5"
+# The fixed-width integer tier. Already in the build through alloy-primitives, at this version.
+ruint = { version = "1.21.1", default-features = false }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+proptest = "1.12.0"

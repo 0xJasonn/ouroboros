@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc c5dea7cdd76c8e9107cec841e1c6ce149e04893d00e1a0c2015f04da82f4a4bf # shrinks to bytes = [91, 91, 48], fork = Berlin, cut = false
+cc ba703f39dd0acd628ad61b50af4efa2fdcc50a152d16ebb5612ed3fccabde798 # shrinks to bytes = [97, 0, 0, 86], fork = Berlin, cut = false
+cc 38e1bab47f8ff89ec26efebff9b3ce1308cdd30b319fb2726fd5e76db82bb15c # shrinks to bytes = [119, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 128, 1, 1, 128, 96, 92, 86, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], fork = Berlin, cut = true

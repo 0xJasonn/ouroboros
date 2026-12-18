@@ -1,0 +1,68 @@
+[package]
+name = "ouroboros-forge"
+description = "Runs a Foundry project's check_ and invariant_ tests on the ouroboros engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ouroboros"
+path = "src/main.rs"
+
+[dependencies]
+alloy-dyn-abi = "1.8.1"
+alloy-json-abi = "1.8.1"
+alloy-primitives = { version = "1.8.1", default-features = false, features = ["rlp"] }
+# The command line: help grouped by heading, --version, and suggestions for a mistyped flag, as
+# forge's. Already in the lockfile through libtest-mimic.
+clap = { version = "4.6.10", features = ["derive"] }
+dotenvy = "0.15.7"
+# Recovers a callable ABI (selectors, argument types, mutability) from a contract's bytecode for
+# a `--target` run against an unverified contract, where Etherscan has no source. Depends only on
+# the alloy 1.x already in the lockfile.
+evmole = { version = "0.10.2", default-features = false }
+fixedbitset = "0.5.9"
+inferno = { version = "0.12.8", default-features = false }
+# libyaml, ported to safe Rust: Echidna reads `echidna.yaml` with libyaml (Haskell's `yaml`), which
+# accepts files stricter parsers reject, such as Centrifuge's flow list closed at column 1.
+libyaml-safer = "0.3.0"
+# Finds an artifact's AST to cut it out before parsing; already built for serde_json and regex.
+memchr = "2.8.4"
+ouroboros-branch = { path = "../branch" }
+# Counterexamples are replayed on the concrete interpreter.
+ouroboros-concrete = { path = "../concrete" }
+ouroboros-evm = { path = "../evm" }
+ouroboros-expr = { path = "../expr" }
+ouroboros-fork = { path = "../fork" }
+ouroboros-smt = { path = "../smt" }
+regex = "1.13.2"
+# The map `ExprPool::substitute` takes; the version the engine crates use.
+rustc-hash = "2.1.5"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+# Parses the sources for what the build no longer carries without its AST: string literals,
+# doc-comment tags and function spans.
+solar-parse = "0.3.1"
+# Solar's name resolution and constant evaluator, for the fuzzer's magic values: the constants
+# in the code a deployed contract can reach, folded (`reach`). Same release as solar-parse.
+solar-sema = "0.3.1"
+thiserror = "2.0.21"
+# The `--target` run path fetches a verified ABI from Etherscan over HTTP; same client the fork
+# crate uses for JSON-RPC, already in the lockfile.
+ureq = "3.6.0"
+
+# jemalloc, as forge and Reth ship: the invariant search ran 19% faster than with the system
+# allocator and peaked 23% lower (A/B, 2026-11-07). The crate doesn't build for MSVC, so Unix only.
+[target.'cfg(unix)'.dependencies]
+tikv-jemallocator = "0.8.0"
+
+[dev-dependencies]
+# The fixture tests replay every counterexample on evm2, the interpreter forge runs, beside the
+# concrete interpreter.
+alloy-consensus = { version = "2.9.0", default-features = false, features = ["std"] }
+evm2 = { version = "1.0.0", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true
+

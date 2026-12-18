@@ -1,0 +1,9 @@
+id: test-module-imports-parent
+valid:
+  - "#[cfg(test)]\nmod tests {\n    use super::*;\n}"
+  - "#[cfg(test)]\nmod tests {\n    use std::rc::Rc;\n\n    use super::*;\n}"
+  - "#[cfg(test)]\nmod tests;"
+  - "mod helpers {\n    use super::f;\n}"
+invalid:
+  - "#[cfg(test)]\nmod tests {\n    use super::f;\n}"
+  - "#[cfg(test)]\n#[expect(clippy::unwrap_used, reason = \"tests\")]\nmod tests {\n    use crate::x;\n}"

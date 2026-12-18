@@ -1,0 +1,54 @@
+[package]
+name = "ouroboros-concrete"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+alloy-primitives = { version = "1.8.1", default-features = false }
+# The blocks a fuzz campaign's calls ran, for its line coverage (`cover.rs`); already in the
+# lockfile through ouroboros-forge.
+fixedbitset = "0.5.9"
+# The World's maps: insertion-ordered, with a fixed hasher, so runs repeat (`clippy.toml`).
+indexmap = "2.15.0"
+ouroboros-evm = { path = "../evm" }
+ouroboros-fork = { path = "../fork" }
+ouroboros-expr = { path = "../expr" }
+rustc-hash = "2.1.5"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+# Decodes and re-encodes the fuzzer's calls to check them canonical (`tests/input.rs`); already in the
+# lockfile through ouroboros-forge.
+alloy-dyn-abi = "1.8.1"
+# Transactions for evm2, the reference the differential tests compare with; both in the
+# lockfile through evm2.
+alloy-consensus = { version = "2.9.0", default-features = false, features = ["std"] }
+alloy-eips = { version = "2.9.0", default-features = false, features = ["std"] }
+alloy-json-abi = "1.8.1"
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
+# The interpreter forge runs, which the differential tests compare with (the features
+# evm2-bench gives it, so it and the interpreter hash alike).
+evm2 = { version = "1.0.0", default-features = false, features = ["std", "map-foldhash", "asm-keccak"] }
+# `vm.addr` in the fuzz-corpus replay (`tests/cfg_contexts.rs`); already in the lockfile through revm.
+k256 = { version = "0.13.4", default-features = false, features = ["ecdsa"] }
+proptest = "1.12.0"
+# `optional_eip3607`: the fuzz-corpus replay deploys from an address that has code, as hevm allows.
+revm = { version = "43.0.3", features = ["optional_eip3607"] }
+# Reads the JSON geth's and evmone's t8n tools write (`tests/t8n.rs`); already in the lockfile through revm.
+serde_json = "1.0.157"
+
+[[bench]]
+name = "fuzz_exec"
+harness = false
+
+[[bench]]
+name = "real_exec"
+harness = false
+
+# The allocator the `ouroboros` binary ships with, so bench numbers match it.
+[target.'cfg(unix)'.dev-dependencies]
+tikv-jemallocator = "0.8.0"

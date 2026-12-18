@@ -1,0 +1,10 @@
+# The constants the fuzzer's dictionary takes from what a deployed contract can reach
+# (`reach::constants`), with a remapped import as forge projects use them.
+[profile.default]
+# The tests' expected states and gas follow the bytecode, which changes with each solc
+# release: unpinned, forge would build with the newest installed.
+solc_version = "0.8.37"
+src = "src"
+out = "out"
+libs = []
+remappings = ["fees/=src/fees/"]

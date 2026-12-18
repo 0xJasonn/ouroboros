@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 42222172bd87aa96d64db7f519d39167df9016536aa3b784596b7fc4c77a3439 # shrinks to (succ, recursive) = ([[Node(1)], [Node(0), Node(0)]], []), cap = 1

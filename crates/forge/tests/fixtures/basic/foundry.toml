@@ -1,0 +1,14 @@
+# A project of our own for the runner's tests, built with forge's defaults (dynamic test
+# linking on), so `new` in tests compiles to `vm.deployCode`.
+[profile.default]
+# The tests' expected states and gas follow the bytecode, which changes with each solc
+# release: unpinned, forge would build with the newest installed.
+solc_version = "0.8.37"
+src = "src"
+test = "test"
+out = "out"
+libs = []
+
+# A second profile, which `InlineIsolateTest`'s inline config names: forge refuses a
+# profile foundry.toml doesn't have.
+[profile.other]

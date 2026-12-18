@@ -1,0 +1,10 @@
+# A project for the fuzzer's tests of value invariants: solmate's ERC4626 (eaa7041, MIT, copied
+# into src/solmate) under the inflation attack.
+[profile.default]
+src = "src"
+test = "test"
+out = "out"
+libs = []
+solc_version = "0.8.28"
+evm_version = "cancun"
+dynamic_test_linking = false

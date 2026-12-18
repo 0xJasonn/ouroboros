@@ -1,0 +1,7 @@
+id: use-inside-function
+valid:
+  - "use std::io::Write;\nfn f() {}"
+  - "fn f() {\n    #[cfg(unix)]\n    use std::os::unix::fs::PermissionsExt;\n}"
+invalid:
+  - "fn f() {\n    use std::io::Write;\n}"
+  - "mod tests {\n    fn t() {\n        use super::Thing;\n    }\n}"

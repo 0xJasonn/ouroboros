@@ -1,0 +1,14 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc c205f321817d67a12c40a591770ecd152a9892a2434c5e46a9c86d6bec928ab5 # shrinks to set = Berlin, (address, input) = (5, [1]), gas = 200
+cc 87da1b932a1b4580c53ca2ffd9482d501e244d7231a2958f19b607f03fc736ee # shrinks to set = Osaka, (address, input) = (5, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), gas = 200
+cc 34661431ef521da14c04b1e80fc9d95af1fc57a9f51aa38a4dfdba3ccbd9a4f6 # shrinks to set = Berlin, (address, input) = (8, []), gas = 1073741824
+cc 5d881e5c78adc6eb0e9cfd606cc732f6cceaed38bc67db492e57d16c717b6a2e # shrinks to set = Cancun, (address, input) = (10, []), gas = 0
+cc f0f452d02fe8b0398ae3d3fac2d47fe732b42b6bb1728ece1ffca0bdfde1706f # shrinks to set = Berlin, (address, input) = (17, []), gas = 364002993
+cc 632466105ab6a1eaa41c7544dad21fe1016cdcf36558be1357c927ea06a98fe3 # shrinks to set = Prague, (address, input) = (256, []), gas = 1073741824
+cc e8a95407a271997c1a348216608d35da76d9c4298e18c20cecedc81f6d586c85 # shrinks to set = Berlin, (address, input) = (5, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 3, 255, 255, 127, 255, 255, 255]), gas = 18446744073709551614
+cc 22438f697d99e7eeb10bb180c65f3d5bf85edc15a5ac17a0b922169b8320f1b6 # shrinks to set = Berlin, (address, input) = (6, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]), gas = 150

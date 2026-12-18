@@ -1,0 +1,32 @@
+# The concrete interpreter's speed against revm and alloy-rs/evm2, the interpreter Foundry 1.10
+# and Reth 2.9 run. The differential tests against evm2 are crates/concrete's.
+[package]
+name = "evm2-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# The engine's allocator, so these numbers match the shipped binary.
+tikv-jemallocator = "0.8.0"
+
+[dev-dependencies]
+alloy-consensus = { version = "2.9.0", default-features = false, features = ["std"] }
+alloy-primitives = { version = "1.8.1", default-features = false }
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
+# evm2's `asm-keccak` turns on alloy-primitives' for every crate here, so all three hash alike.
+evm2 = { version = "1.0.0", default-features = false, features = ["std", "map-foldhash", "asm-keccak"] }
+# evm2's own reader of the state-test fixtures its benchmarks run (`examples/evm2_fixtures.rs`).
+evm2-eest = "1.0.0"
+serde_json = "1.0.157"
+ouroboros-concrete = { path = "../../crates/concrete" }
+ouroboros-evm = { path = "../../crates/evm" }
+revm = "43.0.3"
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "vs_evm2"
+harness = false

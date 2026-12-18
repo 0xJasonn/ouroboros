@@ -1,0 +1,13 @@
+id: doc-before-attributes
+language: Rust
+severity: error
+# Vendored crates keep their upstream style.
+ignores:
+  - crates/sat/**
+message: Put the doc comment before the item's attributes.
+rule:
+  kind: line_comment
+  regex: '^///'
+  follows:
+    kind: attribute_item
+    stopBy: neighbor

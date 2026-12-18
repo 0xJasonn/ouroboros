@@ -1,0 +1,22 @@
+id: test-module-imports-parent
+language: Rust
+severity: error
+# Vendored crates keep their upstream style.
+ignores:
+  - crates/sat/**
+message: Start the test module with `use super::*;`.
+rule:
+  kind: mod_item
+  follows:
+    kind: attribute_item
+    regex: '^#\[cfg\(test\)\]'
+    stopBy:
+      not:
+        kind: attribute_item
+  has:
+    kind: declaration_list
+  not:
+    has:
+      kind: declaration_list
+      has:
+        pattern: use super::*;

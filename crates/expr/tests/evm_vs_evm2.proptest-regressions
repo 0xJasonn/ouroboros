@@ -1,0 +1,11 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 1e2904af3df3344b7d3cbd85a74db4429e3c0be8a5a4986688f0b106dd7da137 # shrinks to op = SignExtend, a = 0, b = 1
+cc 66ee4691f3a692f57838a857d4e275513ecfd625141d7d9bf2a4602fc351ca18 # shrinks to op = Mod, a = 1, b = 57896044618658097711785492504343953926634992332820282019728792003956564819968
+cc 126fa674d7aa21a75ec5667510522f5bcd1fc3baae31777416c11035f0a11e68 # shrinks to op = Div, a = 1, b = 1
+cc 2c8251e38567980d5779b9ea3cc82396d0e874a321b314b0a29edda82adf1f72 # shrinks to op = Sar, a = 1, b = 28948022309329048855892746252171976963317496166410141009864396001978282409984
+cc 7c0a3306dbbdb00e153484bf484b62c10954b2ae6d4b49ced680967d2fb2c58d # shrinks to op = SignExtend, a = 0, b = 0

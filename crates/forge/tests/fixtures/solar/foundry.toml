@@ -1,0 +1,10 @@
+# Built with `forge build --use solar`, which places an address immutable in a `PUSH20` and
+# patches it with a read-modify-write of the 32-byte word at its operand, rewriting the 12
+# code bytes after it (halmos#608).
+[profile.default]
+src = "src"
+test = "test"
+out = "out"
+libs = []
+evm_version = "cancun"
+dynamic_test_linking = false

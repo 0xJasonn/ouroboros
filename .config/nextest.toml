@@ -1,0 +1,45 @@
+# A hang fails at 5 min instead of holding the run.
+[profile.default]
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+# Tests otherwise start in name order, which left the slowest running alone at the end:
+# started first, they run alongside the rest, and the suite takes about 135 s instead of 210.
+[[profile.default.overrides]]
+filter = 'test(six_steps_from_below_the_root_need_tight_bounds) | test(racing_changes_no_result_and_bitwuzla_agrees_with_every_rival_unsat) | test(stage_2_decides_at_least_what_stage_1_does) | test(a_seed_far_above_small_roots_needs_wide_slack) | test(precision_on_a_fixed_sample) | test(six_newton_steps_from_twice_the_root_are_proved_exact) | test(infeasible_means_unsat_and_models_replay) | test(solving_ahead_changes_no_result) | test(five_newton_steps_are_not_proved) | test(early_exit_reports_the_first_failure_in_search_order_whichever_is_solved_first)'
+priority = 100
+
+# The slowest, a Newton-iteration proof in the branch checker, takes 85 s or 175 s alone with
+# the same queries: z3's nonlinear search shifts with the process's heap layout (its step
+# counts differ by about 200 in 12 million). Loaded by the rest of the suite it can pass
+# 300 s, so it fails at 10 min.
+[[profile.default.overrides]]
+filter = 'test(six_steps_from_below_the_root_need_tight_bounds)'
+slow-timeout = { period = "60s", terminate-after = 10 }
+
+# The racer's tests time solver stand-ins against each other, with margins of half a
+# second to a few seconds, and count this process's children: they run one at a time so
+# other tests' load can't push them past a margin.
+[test-groups]
+solver-timing = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'package(ouroboros-smt) & (binary(race) | binary(race_discard) | binary(workers))'
+test-group = 'solver-timing'
+# One at a time they take about 110 s, so they start just after the slowest tests rather
+# than last.
+priority = 90
+# The slowest takes about 23 s alone and over 60 s with the machine loaded; a hang fails at
+# 120 s, as the tests' own watchdogs do, instead of holding the run.
+slow-timeout = { period = "30s", terminate-after = 4 }
+
+# The ignored snapshot loop runs each harness for `LOOP_SECONDS` (600 s for the recorded
+# comparison), three in a row, so it ends on its own clock.
+[[profile.default.overrides]]
+filter = 'test(snapshot_loop_against_echidna)'
+slow-timeout = { period = "60s", terminate-after = 45 }
+
+# The ignored interpreter-against-revm walk comparison replays 45,547 transactions through
+# both and takes about 290 s alone.
+[[profile.default.overrides]]
+filter = 'test(interpreter_traces_walk_as_revm_traces_do)'
+slow-timeout = { period = "60s", terminate-after = 15 }

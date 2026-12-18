@@ -1,0 +1,11 @@
+# A project on Cancun rather than forge's default, Osaka: no BLS12-381 precompiles and no
+# CLZ.
+[profile.default]
+# The tests' expected states and gas follow the bytecode, which changes with each solc
+# release: unpinned, forge would build with the newest installed.
+solc_version = "0.8.37"
+src = "test"
+test = "test"
+out = "out"
+libs = []
+evm_version = "cancun"

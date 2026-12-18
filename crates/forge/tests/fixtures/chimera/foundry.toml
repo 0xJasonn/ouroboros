@@ -1,0 +1,9 @@
+# A Chimera suite of our own: a tester that isn't a forge test, run with the settings in
+# echidna.yaml, as Echidna and Medusa run Recon's.
+[profile.default]
+# The tests' expected states and gas follow the bytecode, which changes with each solc
+# release: unpinned, forge would build with the newest installed.
+solc_version = "0.8.37"
+src = "src"
+out = "out"
+libs = []

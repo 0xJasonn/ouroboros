@@ -245,6 +245,11 @@ pub enum StuckReason {
     SymbolicRevertReason,
     /// A cheat argument that must be concrete is symbolic.
     SymbolicCheatArgument,
+    /// A call to a symbolic address that may be the test contract, on the side where it is
+    /// and its selector is one of the test's own tests or setup hooks ([`Host::harness`]):
+    /// the test re-entering itself, which no deployed protocol does. The path is cut there,
+    /// as at a loop bound, and the verdict is bounded by it.
+    HarnessReentry,
     /// A cheat argument out of the range the cheat takes, or arguments that aren't valid
     /// ABI encoding.
     InvalidCheatArgument,
@@ -1077,6 +1082,12 @@ enum Next {
     Restrict {
         cond: ExprId,
     },
+    /// Nowhere yet: the instruction runs again under `cond`, and the side where `cond`
+    /// fails ends there, stuck for `reason`, before anything on it runs.
+    Cut {
+        cond: ExprId,
+        reason: StuckReason,
+    },
     /// On to the next instruction under `cond`: with `own`, a `vm.assume` or a Kontrol
     /// cheat's assumption, whose paths are counted when `cond` can't hold; without, a
     /// cheat's constraint on what it returned, which never rules a path out by itself.
@@ -1119,6 +1130,13 @@ enum Pause {
         pc: Pc,
         cond: ExprId,
         own: bool,
+    },
+    /// The frame's index is still at `pc`, to run again under `cond`; the side where it
+    /// fails ends stuck for `reason`.
+    Cut {
+        pc: Pc,
+        cond: ExprId,
+        reason: StuckReason,
     },
     /// The frame's index is past a `vm.assert*` at `pc` of `cond`.
     Assert {
@@ -1179,6 +1197,13 @@ pub trait Host {
     /// zeroed, so that the engine can take a symbolic one; `None` for any other cheat. It
     /// must say nothing about the variable's value.
     fn env_or(&self, _selector: [u8; 4], _args: &[u8]) -> Option<EnvOr> {
+        None
+    }
+
+    /// The test contract and the selectors of its tests and setup hooks, which a call to a
+    /// symbolic address is taken not to re-enter: the address may be the test contract, but
+    /// a deployed protocol never calls a test.
+    fn harness(&self) -> Option<(Address, &[[u8; 4]])> {
         None
     }
 
@@ -1352,6 +1377,20 @@ pub fn explore_tx_until(
                     Some(side) => pending.push(side),
                     None if own => assumed_away += 1,
                     None => {}
+                }
+                continue;
+            }
+            Pause::Cut { pc, cond, reason } => {
+                let fails = well_sorted(pool.not(cond));
+                if let Some(cut) =
+                    machine.side(pool, config, pc, fails, &mut branches, &mut recorded)
+                {
+                    paths.push(cut.finish(Outcome::Stuck(Stuck { pc, reason })));
+                }
+                if let Some(side) =
+                    machine.side(pool, config, pc, cond, &mut branches, &mut recorded)
+                {
+                    pending.push(side);
                 }
                 continue;
             }
@@ -1556,6 +1595,7 @@ fn start(
             blob_hashes: state.blob_hashes.clone(),
             enables: 0,
             reentries: 0,
+            harness_split: false,
             steps: 0,
             gas_reads: 0,
             constraints,
@@ -2931,6 +2971,11 @@ struct Machine {
     enables: u32,
     /// The `executeFromHere` calls running, inside one another.
     reentries: u32,
+    /// Whether the call about to run again split on its symbolic target being the test
+    /// contract: on that side it runs with the address concrete, and still mustn't enter
+    /// the test's own functions ([`Host::harness`]). A split runs the same instruction
+    /// again at once, and every call takes the mark, so it never outlives it.
+    harness_split: bool,
     /// Instructions executed, in every frame.
     steps: u64,
     /// The `GAS` instructions executed, in every frame: the `n`th pushes `gas.n#i`, so a
@@ -3119,6 +3164,13 @@ impl Machine {
                         pc: instr.pc,
                         cond,
                         own: false,
+                    };
+                }
+                Ok(Next::Cut { cond, reason }) => {
+                    return Pause::Cut {
+                        pc: instr.pc,
+                        cond,
+                        reason,
                     };
                 }
                 Ok(Next::Assert { cond }) => {
@@ -3348,6 +3400,7 @@ impl Machine {
             | Next::Split { .. }
             | Next::Assume { .. }
             | Next::Restrict { .. }
+            | Next::Cut { .. }
             | Next::Assert { .. }
             | Next::Choose { .. } => return None,
         }
@@ -4312,6 +4365,69 @@ impl Machine {
         Ok(self.frame.memory.read(pool, region.offset(), size, facts))
     }
 
+    /// Where a call to `to` goes first if `to` may be the test contract while the program
+    /// chose it symbolically, and its input starts with a selector: a deployed protocol never
+    /// calls the test's own tests and setup hooks ([`Host::harness`]). A symbolic `to` splits
+    /// on being the test, marking the call; on the side where it is, the address is concrete
+    /// as a test's own `this.f()` is, and the mark has the call cut where its selector is one
+    /// of them. A side where `to` is another account carries no condition. `None` to go on.
+    fn harness_reentry(
+        &mut self,
+        pool: &mut ExprPool,
+        host: &dyn Host,
+        pays: bool,
+        to: Word,
+    ) -> Result<Option<Next>, Exit> {
+        let marked = std::mem::take(&mut self.harness_split);
+        let Some((test, entries)) = host.harness() else {
+            return Ok(None);
+        };
+        let key = account_key(pool, to);
+        let test_word = self.world.account_word(test);
+        let at_test = match (key, test_word) {
+            (Word::Symbolic(_), _) | (_, Word::Symbolic(_)) => {
+                let (key, test_word) = (key.expr(pool), test_word.expr(pool));
+                let same = well_sorted(pool.eq(key, test_word));
+                let Some(at_test) = self.decided(pool, same) else {
+                    self.harness_split = true;
+                    return Ok(Some(Next::Split { cond: same }));
+                };
+                at_test
+            }
+            (Word::Concrete(key), Word::Concrete(test_word)) => marked && key == test_word,
+        };
+        if !at_test {
+            return Ok(None);
+        }
+        let (Some(in_offset), Some(in_size)) = (
+            self.peek(2 + usize::from(pays)),
+            self.peek(3 + usize::from(pays))
+                .and_then(|size| size.concrete()),
+        ) else {
+            return Ok(None);
+        };
+        if in_size < U256::from(4u8) {
+            return Ok(None);
+        }
+        let selector = self
+            .frame
+            .memory
+            .view(pool, in_offset, Word::Concrete(U256::from(4u8)));
+        let facts = &mut alias::PathFacts::shared(&self.constraints, &self.bounds);
+        let head = selector.bytes(pool, U256::ZERO, 4, facts);
+        let Some(entered) = harness_entry(pool, &head, entries) else {
+            return Ok(None);
+        };
+        match self.decided(pool, entered) {
+            Some(false) => Ok(None),
+            Some(true) => Err(Exit::Stuck(StuckReason::HarnessReentry)),
+            None => Ok(Some(Next::Cut {
+                cond: well_sorted(pool.not(entered)),
+                reason: StuckReason::HarnessReentry,
+            })),
+        }
+    }
+
     /// A call's input: its bytes, or, where the path leaves its size symbolic, a view of
     /// the frame's memory that the callee reads as zero past the size. Nothing is copied
     /// up front, so the size needs no bound: the memory limit already caps it, and a read
@@ -4483,6 +4599,9 @@ impl Machine {
             }
         }
         let to = self.peek(1).ok_or(Exit::Halt(Halt::StackUnderflow))?;
+        if let Some(next) = self.harness_reentry(pool, host, pays, to)? {
+            return Ok(next);
+        }
         let target = match self.resolve(pool, to, Lookup::Call)? {
             Ok(target) => target,
             Err(cond) => return Ok(Next::Split { cond }),
@@ -5997,6 +6116,26 @@ fn argument_of(pool: &ExprPool, id: ExprId) -> Option<ExprId> {
     pool.is_argument(inner).then_some(inner)
 }
 
+/// Whether `input` starts with one of `selectors`, as a Bool; `None` if it is too short to
+/// hold one. The selector is read as a dispatcher reads it, `CALLDATALOAD(0) >> 224`, so the
+/// callee's comparisons with each selector are the same atoms as these.
+fn harness_entry(pool: &mut ExprPool, input: &[Byte], selectors: &[[u8; 4]]) -> Option<ExprId> {
+    let head = input.get(..4)?;
+    let mut first = [Byte::Concrete(0); 32];
+    first[..4].copy_from_slice(head);
+    let word = word::from_bytes(pool, &first);
+    let selector = word::bin(pool, BinOp::Shr, Word::Concrete(U256::from(224u16)), word);
+    let selector = selector.expr(pool);
+    let mut any = pool.bool_const(false);
+    for expected in selectors {
+        let expected = pool.word(U256::from(u32::from_be_bytes(*expected)));
+        // As `EQ` tests it, for the same atom.
+        let same = well_sorted(pool.eq_tested(selector, expected));
+        any = well_sorted(pool.or(any, same));
+    }
+    Some(any)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6263,5 +6402,31 @@ mod tests {
             Word::Symbolic(step),
             Word::Symbolic(price)
         ));
+    }
+
+    #[test]
+    fn a_selector_enters_only_when_all_four_bytes_match() {
+        let mut pool = ExprPool::new();
+        let selectors = [[0xb6, 0x01, 0x50, 0x11], [0x0a, 0x92, 0x54, 0xe4]];
+        let mut enters = |input: &[u8]| {
+            let input: Vec<Byte> = input.iter().copied().map(Byte::Concrete).collect();
+            let entered = harness_entry(&mut pool, &input, &selectors)?;
+            pool.bool_value(entered)
+        };
+        assert_eq!(enters(&[0xb6, 0x01, 0x50, 0x11, 0x00]), Some(true));
+        assert_eq!(enters(&[0x0a, 0x92, 0x54, 0xe4]), Some(true));
+        // One byte off of either selector, and too short to hold one.
+        assert_eq!(enters(&[0xb6, 0x01, 0x50, 0x12]), Some(false));
+        assert_eq!(enters(&[0x0b, 0x92, 0x54, 0xe4]), Some(false));
+        assert_eq!(enters(&[0xb6, 0x01, 0x50]), None);
+        let byte = pool.var("b", Sort::BitVec(Width::BYTE)).unwrap();
+        let input = [
+            Byte::Symbolic(byte),
+            Byte::Concrete(0x01),
+            Byte::Concrete(0x50),
+            Byte::Concrete(0x11),
+        ];
+        let entered = harness_entry(&mut pool, &input, &selectors).unwrap();
+        assert_eq!(pool.bool_value(entered), None);
     }
 }

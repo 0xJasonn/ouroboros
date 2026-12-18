@@ -359,6 +359,7 @@ fn limits_text(limits: &[Limit]) -> String {
     let mut loops = Vec::new();
     let mut gas = Vec::new();
     let mut preimages = Vec::new();
+    let mut harness = Vec::new();
     let mut lengths = Vec::new();
     let mut parts = Vec::new();
     for limit in limits {
@@ -366,6 +367,7 @@ fn limits_text(limits: &[Limit]) -> String {
             Limit::Loop(pc) => loops.push(pc.get().to_string()),
             Limit::CallGas(pc) => gas.push(pc.get().to_string()),
             Limit::Preimage(pc) => preimages.push(pc.get().to_string()),
+            Limit::HarnessReentry(pc) => harness.push(pc.get().to_string()),
             Limit::Lengths(name, candidates) => {
                 let candidates: Vec<String> = candidates.iter().map(ToString::to_string).collect();
                 lengths.push(format!("{name} in {{{}}}", candidates.join(",")));
@@ -381,6 +383,16 @@ fn limits_text(limits: &[Limit]) -> String {
     }
     if !lengths.is_empty() {
         parts.insert(0, format!("only lengths {}", lengths.join(", ")));
+    }
+    if !harness.is_empty() {
+        parts.insert(
+            0,
+            format!(
+                "assumed the call at pc {} to a symbolic address didn't re-enter the test's \
+                 own tests or setup hooks",
+                harness.join(", ")
+            ),
+        );
     }
     if !preimages.is_empty() {
         parts.insert(
@@ -537,6 +549,10 @@ pub enum Limit {
     /// constant no input the run knew hashes to: an input that does wasn't searched for
     /// (`--allow-chosen-preimages` lets the solver choose one).
     Preimage(Pc),
+    /// The call here went to a symbolic address that may be the test contract, and its
+    /// calldata was taken as calling none of the test's tests and setup hooks: a deployed
+    /// protocol never calls them, and re-entering the test itself wasn't explored.
+    HarnessReentry(Pc),
     /// An invariant search over a fork dropped states that only storage the fork doesn't
     /// hold reaches: their inputs, run on the fork's real slots, don't satisfy their
     /// constraints. A state that some other input reaches through the chain's storage
@@ -556,6 +572,7 @@ pub(crate) fn ordered(limits: impl IntoIterator<Item = Limit>) -> Vec<Limit> {
         None,
         None,
     );
+    let mut harness = BTreeSet::new();
     let mut fork_storage = false;
     for limit in limits {
         match limit {
@@ -567,6 +584,9 @@ pub(crate) fn ordered(limits: impl IntoIterator<Item = Limit>) -> Vec<Limit> {
             }
             Limit::Preimage(pc) => {
                 preimages.insert(pc);
+            }
+            Limit::HarnessReentry(pc) => {
+                harness.insert(pc);
             }
             Limit::Lengths(name, candidates) => {
                 if !lengths.iter().any(|(seen, _)| *seen == name) {
@@ -583,6 +603,7 @@ pub(crate) fn ordered(limits: impl IntoIterator<Item = Limit>) -> Vec<Limit> {
         .map(Limit::Loop)
         .chain(gas.into_iter().map(Limit::CallGas))
         .chain(preimages.into_iter().map(Limit::Preimage))
+        .chain(harness.into_iter().map(Limit::HarnessReentry))
         .chain(
             lengths
                 .into_iter()
@@ -647,6 +668,8 @@ struct Artifacts<'a> {
     senders: RefCell<Option<Vec<Address>>>,
     /// [`ouroboros_evm::Host::fork`].
     fork: Option<&'a Arc<ouroboros_fork::Fork>>,
+    /// [`ouroboros_evm::Host::harness`]: the test contract and its reserved selectors.
+    harness: Option<(Address, Vec<[u8; 4]>)>,
 }
 
 impl<'a> Artifacts<'a> {
@@ -659,11 +682,27 @@ impl<'a> Artifacts<'a> {
             offered: RefCell::new(Vec::new()),
             senders: RefCell::new(None),
             fork: None,
+            harness: None,
         }
     }
 
     fn with_fork(self, fork: Option<&'a Arc<ouroboros_fork::Fork>>) -> Self {
         Self { fork, ..self }
+    }
+
+    /// The test contract at `address`, whose reserved functions ([`harness::is_reserved`])
+    /// a call to a symbolic address is taken not to re-enter.
+    fn with_harness(self, address: Address, artifact: &Artifact) -> Self {
+        let reserved = artifact
+            .abi
+            .functions()
+            .filter(|function| harness::is_reserved(function))
+            .map(|function| function.selector().0)
+            .collect();
+        Self {
+            harness: Some((address, reserved)),
+            ..self
+        }
     }
 
     fn draw_addresses(&self, senders: Vec<Address>) {
@@ -678,6 +717,12 @@ impl<'a> Artifacts<'a> {
 impl ouroboros_evm::Host for Artifacts<'_> {
     fn fork(&self) -> Option<&Arc<ouroboros_fork::Fork>> {
         self.fork
+    }
+
+    fn harness(&self) -> Option<(Address, &[[u8; 4]])> {
+        self.harness
+            .as_ref()
+            .map(|(address, reserved)| (*address, reserved.as_slice()))
     }
 
     fn model(&self, pool: &mut ExprPool, constraints: &[ExprId]) -> ouroboros_evm::Solved {
@@ -1843,7 +1888,8 @@ fn run_test(
     model_from: &mut Option<SolverKind>,
 ) -> Result<Verdict, SolverError> {
     let host = &Artifacts::new(test.index, &options.solver, &options.lengths, &options.env)
-        .with_fork(options.fork.as_ref());
+        .with_fork(options.fork.as_ref())
+        .with_harness(test.address, test.artifact);
     let calls = match abi::calldata(pool, test.function, &options.lengths) {
         Ok(calls) => calls,
         Err(error) => return Ok(Verdict::Error(error.to_string())),
@@ -1852,6 +1898,7 @@ fn run_test(
     let (mut passing, mut reverting) = (Reached::default(), Reached::default());
     let mut stuck = Vec::new();
     let mut bounded = BTreeSet::new();
+    let mut reentered = BTreeSet::new();
     // Whether a path's `executeFromHere` returned at once at the reentry bound.
     let mut reentry_cut = false;
     let mut assumptions = Vec::new();
@@ -1965,6 +2012,12 @@ fn run_test(
                 }) => {
                     bounded.insert(pc);
                 }
+                Ending::Stuck(Stuck {
+                    pc,
+                    reason: StuckReason::HarnessReentry,
+                }) => {
+                    reentered.insert(pc);
+                }
                 // The branch checker explores a side it can't rule out, so a stuck path
                 // may be one no input reaches; only a reachable one leaves the test
                 // incomplete.
@@ -2017,10 +2070,10 @@ fn run_test(
     }
     // A passing path the branch checker couldn't rule out may still be one no input
     // reaches; then the verdict rests on whether any input reaches a reverting one. A cut
-    // loop bounds the verdict whatever the paths did: past the cut is behaviour no path
-    // explored, so even with every passing path unreachable the test is BOUNDED, which
-    // already says it isn't a proof, rather than VACUOUS.
-    if bounded.is_empty() {
+    // loop or harness re-entry bounds the verdict whatever the paths did: past the cut is
+    // behaviour no path explored, so even with every passing path unreachable the test is
+    // BOUNDED, which already says it isn't a proof, rather than VACUOUS.
+    if bounded.is_empty() && reentered.is_empty() {
         match passing.any(pool, options.asker())? {
             Reach::Yes => {}
             Reach::Unknown(verdict) => return Ok(verdict),
@@ -2040,6 +2093,7 @@ fn run_test(
         bounded
             .into_iter()
             .map(Limit::Loop)
+            .chain(reentered.into_iter().map(Limit::HarnessReentry))
             .chain(set_up_limits.iter().cloned())
             .chain(
                 calls
@@ -3428,7 +3482,12 @@ fn prefetch_ending(
 ) -> Option<Ticket> {
     match ending {
         Ending::Fails(condition, _) => prefetch(pool, path, *condition, solver),
-        Ending::Stuck(stuck) if stuck.reason != StuckReason::LoopBound => {
+        Ending::Stuck(stuck)
+            if !matches!(
+                stuck.reason,
+                StuckReason::LoopBound | StuckReason::HarnessReentry
+            ) =>
+        {
             let reached = pool.bool_const(true);
             prefetch(pool, path, reached, solver)
         }

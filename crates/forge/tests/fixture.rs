@@ -6501,6 +6501,51 @@ fn a_store_at_a_symbolic_address_splits_on_the_accounts() {
 }
 
 #[test]
+fn a_symbolic_call_never_reenters_the_tests() {
+    let results = run_fixture("basic", "HarnessReentryTest");
+    assert!(
+        matches!(
+            verdict(&results, "check_a_symbolic_call_skips_the_tests(bytes4)"),
+            Verdict::Bounded { limits, .. }
+                if matches!(limits.as_slice(), [Limit::HarnessReentry(_)])
+        ),
+        "{results:?}"
+    );
+    let Verdict::Fail { counterexample } =
+        verdict(&results, "check_a_symbolic_call_reaches_a_callback(bytes4)")
+    else {
+        panic!("{results:?}");
+    };
+    assert!(!counterexample.is_empty(), "{counterexample:?}");
+    assert!(
+        matches!(
+            verdict(
+                &results,
+                "check_a_symbolic_call_reaches_another_contracts_test_name(bytes4)"
+            ),
+            Verdict::Fail { .. }
+        ),
+        "{results:?}"
+    );
+    assert!(
+        matches!(
+            verdict(&results, "check_a_call_to_this_runs_the_test()"),
+            Verdict::Fail { .. }
+        ),
+        "{results:?}"
+    );
+    // The only path re-enters, and is cut: bounded, not vacuous.
+    assert!(
+        matches!(
+            verdict(&results, "check_a_call_that_must_reenter_is_cut()"),
+            Verdict::Bounded { paths: 0, limits }
+                if matches!(limits.as_slice(), [Limit::HarnessReentry(_)])
+        ),
+        "{results:?}"
+    );
+}
+
+#[test]
 fn a_hash_equals_a_constant_only_through_a_known_input() {
     let results = run_fixture("basic", "PreimageTest");
     assert!(

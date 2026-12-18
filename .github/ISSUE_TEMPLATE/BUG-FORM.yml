@@ -1,0 +1,85 @@
+name: Bug report
+description: A wrong verdict, a crash, or a test that runs far too long
+labels: ["T-bug", "T-needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please check that the bug hasn't already been filed in the issue tracker.
+
+        Thanks for taking the time to report it. A wrong `PASS` is the most useful report
+        there is: it means the model is unsound somewhere.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What went wrong?
+      options:
+        - A wrong PASS (another tool breaks the property)
+        - A MISMATCH
+        - A FAIL whose counterexample doesn't fail in forge test
+        - A crash or panic
+        - A test stuck or far slower than another tool
+        - A property found much later than another tool, or not at all
+        - Other (please describe)
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      multiple: true
+      options:
+        - Symbolic testing (ouroboros)
+        - Fuzzing (ouroboros fuzz)
+        - Live contracts (--fork-url, --target)
+        - scripts/install.sh
+        - Other (please describe)
+    validations:
+      required: true
+  - type: input
+    id: command
+    attributes:
+      label: Command
+      placeholder: "For example: ouroboros --match-test check_average -vv"
+    validations:
+      required: true
+  - type: input
+    id: commit
+    attributes:
+      label: ouroboros commit
+      placeholder: "Run git rev-parse HEAD in your ouroboros checkout and paste the output here"
+    validations:
+      required: true
+  - type: textarea
+    id: versions
+    attributes:
+      label: Tool versions
+      description: The output of `forge --version`, `bitwuzla --version`, `cvc5 --version` and `yices-smt2 --version`.
+      render: text
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Linux (x86_64)
+        - Linux (arm64)
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+  - type: textarea
+    id: output
+    attributes:
+      label: Output
+      description: The full output, with `-vv` for a failure.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Describe the bug
+      description: >-
+        What you expected and what happened. For a wrong verdict, say which tool disagrees and
+        what it reports. A minimal Foundry project that shows the problem (a repository link or
+        the test contract) helps most.
+    validations:
+      required: true

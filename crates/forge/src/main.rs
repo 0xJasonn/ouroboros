@@ -374,7 +374,9 @@ const MISSED_TIMEOUT_MS: u64 = 10_000;
 /// The solvers raced against Bitwuzla when `--solver-race` isn't given.
 const DEFAULT_RIVALS: [SolverKind; 2] = [SolverKind::Cvc5, SolverKind::Yices];
 
-/// Symbolic execution for Foundry projects: runs check, prove and invariant tests.
+/// Symbolic execution and snapshot fuzzing for EVM smart contracts.
+///
+/// Runs a Foundry project's check, prove and invariant tests; `ouroboros fuzz` fuzzes invariants.
 ///
 /// The manual, crates/forge/README.md, explains every option.
 #[derive(Parser)]

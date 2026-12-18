@@ -5788,6 +5788,7 @@ fn help_lists_the_options_by_heading() {
         (
             &["-h"],
             &[
+                "Symbolic execution and snapshot fuzzing for EVM smart contracts",
                 "Loop unrolling bound [default: 2]",
                 // Each group under its heading.
                 "Build and selection:\n      --root <DIR>",

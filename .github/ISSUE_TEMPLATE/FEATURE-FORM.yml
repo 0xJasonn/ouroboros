@@ -1,0 +1,37 @@
+name: Feature request
+description: Suggest a feature
+labels: ["T-feature", "T-needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please check that the feature hasn't already been requested in the issue tracker.
+
+        Thanks for helping improve ouroboros!
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      multiple: true
+      options:
+        - Symbolic testing (ouroboros)
+        - Fuzzing (ouroboros fuzz)
+        - Live contracts (--fork-url, --target)
+        - scripts/install.sh
+        - Other (please describe)
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Describe the feature you would like
+      description: >-
+        Also describe what it would solve. If another tool already has it (forge, halmos,
+        hevm, Echidna, Medusa), say which and how it behaves there.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: A test contract it would help with, links, or anything else.

@@ -29,6 +29,7 @@ failing call sequence out as an ordinary `forge test` file.
 - [Verdicts](#verdicts)
 - [Fuzzing](#fuzzing)
 - [Reporting problems](#reporting-problems)
+- [Contributing](#contributing)
 - [Repository layout](#repository-layout)
 - [Development](#development)
 - [Licenses](#licenses)
@@ -107,20 +108,11 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh   # Rust, from ru
 You don't need a particular Rust version: [`rust-toolchain.toml`](rust-toolchain.toml) pins
 one (1.100.1), and rustup fetches it on the first build.
 
-**2. Clone the repository.** It is private, so git has to sign in as the GitHub account it
-was shared with. Over SSH, with an SSH key added to that account:
-
-```sh
-git clone git@github.com:0xJasonn/ouroboros.git
-cd ouroboros
-```
-
-Or over HTTPS, which asks for your GitHub username and, as the password, a
-[personal access token](https://github.com/settings/tokens) (GitHub doesn't accept account
-passwords for git):
+**2. Clone the repository:**
 
 ```sh
 git clone https://github.com/0xJasonn/ouroboros.git
+cd ouroboros
 ```
 
 **3. Run the install script:**
@@ -320,7 +312,8 @@ Recon produce) run in Chimera mode: the `CryticTester` functions are the targets
 
 ## Reporting problems
 
-The most useful reports, in order:
+Open an [issue](https://github.com/0xJasonn/ouroboros/issues/new/choose) with the bug
+report form. The most useful reports, in order:
 
 1. **A wrong `PASS`.** A property ouroboros passes that forge, Echidna, Medusa, halmos or
    hevm breaks.
@@ -336,6 +329,16 @@ Please include:
 - `git rev-parse HEAD` of ouroboros;
 - `forge --version`, `bitwuzla --version`, `cvc5 --version` and `yices-smt2 --version`;
 - ideally, a minimal Foundry project that shows the problem.
+
+The form asks for each of these. Security problems in ouroboros itself go through
+[private vulnerability reporting](https://github.com/0xJasonn/ouroboros/security/advisories/new)
+instead.
+
+## Contributing
+
+Pull requests are welcome. [`CONTRIBUTING.md`](CONTRIBUTING.md) says how to propose a
+change, the checks it must pass and the tests it needs. Every pull request is reviewed
+before it is merged.
 
 ## Repository layout
 
@@ -387,6 +390,16 @@ Some parts depend on files that aren't in the repository, and don't run without 
 
 ## Licenses
 
-ouroboros itself has no license yet: it is shared privately, for testing only. Please
-don't redistribute it. The vendored [`crates/sat`](crates/sat) is MIT, as its `LICENSE`
-says.
+ouroboros is licensed under either of
+
+- Apache License, Version 2.0 ([`LICENSE-APACHE`](LICENSE-APACHE) or
+  <https://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([`LICENSE-MIT`](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
+
+at your option. The vendored [`crates/sat`](crates/sat) is MIT, as its `LICENSE` says.
+`fuzz/evm-smith-diff` builds against evm-smith, which is AGPL-3.0; it stays outside the
+workspace, so ouroboros builds without it.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for
+inclusion in ouroboros by you, as defined in the Apache-2.0 license, shall be dual licensed
+as above, without any additional terms or conditions.

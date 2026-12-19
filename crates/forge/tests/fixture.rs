@@ -6784,8 +6784,10 @@ fn value_follows_calls_that_drain_an_account_no_sender_holds() {
     assert_eq!(search("value"), [1, 9, 9, 9]);
     // Without it, the skims take nothing new past the first, so every state at depth 1 is
     // extended first, then those deeper alike, in the order of their content hashes. The
-    // test contract, one of the default senders, adds the states its own calls leave.
-    assert_eq!(search("novelty"), [1, 9, 48, 178]);
+    // test contract, one of the default senders, adds the states its own calls leave. A
+    // choice nested in an arm of a choice on the same condition folds, so states that
+    // differed only in that spelling are one: 174 at depth 3, not 178.
+    assert_eq!(search("novelty"), [1, 9, 48, 174]);
 }
 
 /// Each state `--dataflow value` scores is one a skim left below the contract's start and
@@ -7931,6 +7933,37 @@ fn checked_quotients_cancel_as_forge_symbolic() {
             ("check_an_unchecked_product_wraps_fails(uint256)", false),
             (
                 "check_a_rate_below_the_rounding_error_fails(uint256,uint256)",
+                false,
+            ),
+            (
+                "check_a_rescaled_divisor_cancels(uint256,uint256,uint256)",
+                true,
+            ),
+            (
+                "check_a_rescaled_down_divisor_cancels(uint256,uint256,uint256)",
+                true,
+            ),
+            ("check_a_product_scaled_down_divides(uint256)", true),
+            (
+                "check_an_unchecked_rescaled_product_wraps_fails(uint256)",
+                false,
+            ),
+        ],
+    );
+}
+
+/// Solar's checked `int256` product and solmate's `wadMul` test overflow dividing by different
+/// factors; the signed product law reads both as one high word test, so the guarded pair
+/// is proved equal and the unguarded one fails at `-1 * MIN`.
+#[test]
+fn signed_product_checks_by_either_factor_agree() {
+    let results = run_fixture("basic", "SignedProductCheckTest");
+    expect_verdicts(
+        &results,
+        &[
+            ("check_solar_matches_the_guarded_check(int256,int256)", true),
+            (
+                "check_solar_matches_the_unguarded_check_fails(int256,int256)",
                 false,
             ),
         ],
@@ -9597,5 +9630,109 @@ fn clamps_elsewhere_keep_their_remainders() {
     assert!(
         stdout.contains("[FAIL] check_remainder_is_the_argument(uint256)"),
         "{stdout}"
+    );
+}
+
+/// argotorg/hevm#1288: a mapping key chosen by a branch, merged into an `ite`, hashes to a
+/// slot that can't be slot 257, the one literal slot written: no false counterexample, with
+/// or without merging.
+#[test]
+fn a_merged_mapping_key_does_not_alias_a_literal_slot() {
+    let test = "check_merged_key_does_not_alias_a_literal_slot(uint256,uint256)";
+    for (merge, dir, expected) in [(false, "merged_key_forked", 4), (true, "merged_key", 1)] {
+        let mut options = Options::default();
+        options.config.merge_diamonds = merge;
+        let results = run_fixture_with("hevm", "MergedMappingKeyTest", dir, &options);
+        assert!(
+            matches!(verdict(&results, test), Verdict::Pass { paths, .. } if *paths == expected),
+            "merging {merge}: {results:?}"
+        );
+    }
+}
+
+/// argotorg/hevm#1292 and #1293: calls to symbolic addresses after assumptions that
+/// contradict each other are never explored, so each test passes on its one path; a reachable
+/// call to the deployed target fails.
+#[test]
+fn calls_to_symbolic_addresses_after_contradictory_assumptions_are_unreachable() {
+    let results = run_fixture("hevm", "SymbolicCallTargetTest");
+    for test in [
+        "check_one(bool,uint256,uint256,uint256,uint160)",
+        "check_three(bool,uint256,uint256,uint256,uint160,uint160,uint160)",
+        "check_control_literal(bool,uint256,uint256,uint256)",
+    ] {
+        assert!(
+            matches!(verdict(&results, test), Verdict::Pass { paths: 1, .. }),
+            "{test}: {results:?}"
+        );
+    }
+    assert!(
+        matches!(
+            verdict(&results, "check_control_reachable(bool,uint160)"),
+            Verdict::Fail { .. }
+        ),
+        "{results:?}"
+    );
+}
+
+/// argotorg/hevm#1295: ABDK's `pow(0, x)` loop. Merging joins the `if` in its body on every
+/// trip, so the only forks are the loop's: one path per trip count, 1 to 4. The loop bound
+/// still cuts it.
+#[test]
+fn a_bit_test_in_a_loop_body_merges_on_every_trip() {
+    let test = "check_a_nonzero_chunk_clears_the_result(uint256)";
+    let run = |bound, dir| {
+        let mut options = Options::default();
+        options.config.merge_diamonds = true;
+        options.config.loop_bound = Some(bound);
+        run_fixture_with("hevm", "BitTestsInLoopTest", dir, &options)
+    };
+    let merged = run(5, "bit_tests_in_loop");
+    assert!(
+        matches!(verdict(&merged, test), Verdict::Pass { paths: 4, .. }),
+        "{merged:?}"
+    );
+    let cut = run(2, "bit_tests_in_loop_cut");
+    assert!(
+        matches!(verdict(&cut, test), Verdict::Bounded { .. }),
+        "{cut:?}"
+    );
+}
+
+/// TickMath v4 over every tick fails only at tick -887272, and the solvers don't find it in
+/// 5 s: merging its exponent diamonds leaves one path, the branch checker's bisection narrows
+/// |tick| to 887272, and with |tick| pinned the query is easy. With the in-house stages off,
+/// the same limit leaves it unknown.
+#[test]
+fn bisection_narrows_tickmath_to_the_tick_that_fails() {
+    let index = build("tickmath", "tick_strict");
+    let artifact = index
+        .artifacts()
+        .iter()
+        .find(|artifact| artifact.name == "TickStrictTest")
+        .unwrap();
+    let signature = "check_the_price_is_above_the_minimum(int24)";
+    let run = |in_house: bool| {
+        let mut options = Options {
+            solver: ouroboros_smt::Solver::default().with_time_limit_ms(5_000),
+            ..Options::default()
+        };
+        options.config.merge_diamonds = true;
+        options.config.branch_budget.exact = in_house;
+        runner::run_contract(&mut ExprPool::new(), &index, artifact, &options).unwrap()
+    };
+    let found = run(true);
+    let Verdict::Fail { counterexample } = verdict(&found, signature) else {
+        panic!("{:?}", verdict(&found, signature));
+    };
+    assert_eq!(
+        counterexample.as_slice(),
+        [("tick".to_owned(), "-887272".to_owned())]
+    );
+    let alone = run(false);
+    assert!(
+        matches!(verdict(&alone, signature), Verdict::Unknown { .. }),
+        "{:?}",
+        verdict(&alone, signature)
     );
 }

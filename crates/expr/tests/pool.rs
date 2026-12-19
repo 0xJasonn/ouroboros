@@ -86,6 +86,36 @@ fn boolean_simplifications() {
     assert_eq!(pool.bool_value(same), Some(true));
 }
 
+/// A choice inside an arm of a choice on the same condition takes that arm's side, also
+/// when written on the negation: merging `a && b` tests `a` again inside `a`'s arm, and
+/// the folded form is what lets `ite(a, 0, ite(b, 0, 1)) != 0` become `!(a || b)`.
+#[test]
+fn a_choice_on_the_same_condition_inside_an_arm_folds() {
+    let mut pool = ExprPool::new();
+    let x = pool.var("x", WORD).unwrap();
+    let y = pool.var("y", WORD).unwrap();
+    let z = pool.var("z", WORD).unwrap();
+    let c = pool.ult(x, y).unwrap();
+    let not_c = pool.not(c).unwrap();
+    let inner = pool.ite(c, x, y).unwrap();
+    let on_negation = pool.ite(not_c, y, x).unwrap();
+    let flat = pool.ite(c, x, z).unwrap();
+    for inner in [inner, on_negation] {
+        assert_eq!(pool.ite(c, inner, z).unwrap(), flat);
+    }
+    let flat = pool.ite(c, z, y).unwrap();
+    assert_eq!(pool.ite(c, z, inner).unwrap(), flat);
+    let zero = pool.word(U256::ZERO);
+    let one = pool.word(U256::from(1u8));
+    let d = pool.ult(y, x).unwrap();
+    let then = pool.ite(c, zero, one).unwrap();
+    let other = pool.ite(d, zero, one).unwrap();
+    let merged = pool.ite(c, then, other).unwrap();
+    let holds = pool.eq(zero, merged).and_then(|e| pool.not(e)).unwrap();
+    let neither = pool.or(c, d).and_then(|e| pool.not(e)).unwrap();
+    assert_eq!(holds, neither, "{:?}", pool.node(holds));
+}
+
 #[test]
 fn select_skips_provably_different_stores() {
     let mut pool = ExprPool::new();

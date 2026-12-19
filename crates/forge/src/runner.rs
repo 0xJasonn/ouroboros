@@ -1160,6 +1160,7 @@ pub(crate) fn target_artifact(name: String, code: Vec<u8>, abi: JsonAbi) -> Arti
         source_map: None,
         functions: Vec::new(),
         literals: Vec::new(),
+        numbers: Vec::new(),
         project: Arc::new(Project::default()),
         unlinked: None,
         layout: crate::layout::Layout::default(),
@@ -3363,6 +3364,51 @@ fn in_house_unsat(pool: &ExprPool, script: &Script, conjuncts: &[ExprId]) -> boo
     unsat
 }
 
+/// A failing model found with the term bisection splits pinned to the one value it ended
+/// on ([`ouroboros_branch::bisection_candidate`]), if any. Bit tests of one input, as
+/// TickMath's twenty, leave the solvers too many combinations: TickMath v4's strict check
+/// timed out in all three at 60 s, while stage 1 alone narrows the tick to one value. A
+/// model of the pinned query is one of the query itself; its `unsat` says nothing about the
+/// other values, so anything but a failing model goes on to the solvers as before.
+fn by_candidate(
+    pool: &mut ExprPool,
+    path: &Path,
+    condition: ExprId,
+    conjuncts: &[ExprId],
+    asker: Asker<'_>,
+) -> Result<Option<Decision>, SolverError> {
+    let Some((term, value)) = ouroboros_branch::bisection_candidate(pool, conjuncts) else {
+        return Ok(None);
+    };
+    let ouroboros_expr::Sort::BitVec(width) = pool.sort(term) else {
+        return Ok(None);
+    };
+    let Ok(pin) = pool
+        .bv_const(value, width)
+        .and_then(|value| pool.eq(term, value))
+    else {
+        return Ok(None);
+    };
+    let decision = decide(pool, path, condition, Some(pin), asker)?;
+    let found = matches!(
+        decision,
+        Decision::Fails {
+            model: _,
+            abstracted: None,
+            rival: _,
+        }
+    );
+    diagnose::event(
+        "candidate",
+        &[
+            &"-",
+            &purpose(pool, condition),
+            &if found { "fails" } else { "open" },
+        ],
+    );
+    Ok(found.then_some(decision))
+}
+
 /// What a query asks, for `--diagnose`: whether the path is reached at all, or whether it
 /// fails.
 fn purpose(pool: &ExprPool, condition: ExprId) -> &'static str {
@@ -3462,7 +3508,6 @@ fn decide(
         query: script.text().to_owned(),
     };
     let query = final_query(pool, path, condition, pinned);
-    let pool: &ExprPool = pool;
     let conjuncts = conjuncts(pool, query);
     if diagnose::enabled() {
         let hash = query_hash(script.text());
@@ -3486,6 +3531,13 @@ fn decide(
         record_decision(pool, condition, decided, Some(&script));
         return Ok(Decision::Holds);
     }
+    if asker.in_house
+        && pinned.is_none()
+        && let Some(found) = by_candidate(pool, path, condition, &conjuncts, asker)?
+    {
+        return Ok(found);
+    }
+    let pool: &ExprPool = pool;
     let asked = Instant::now();
     let (checked, cut, raced) = checked_with_cuts(pool, &script, &conjuncts, asker, ahead);
     let checked = checked?;

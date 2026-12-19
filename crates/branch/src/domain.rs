@@ -184,6 +184,14 @@ impl Abs {
     }
 }
 
+/// `value` when `mask` is `2^k - 1` and `value` already fits in it, so `value & mask` is
+/// `value`: Solidity's casts to narrower types, which the general rule would leave with no
+/// lower bound.
+fn fits_mask(value: Abs, mask: Abs) -> Option<Abs> {
+    let m = mask.singleton()?;
+    (m & m.wrapping_add(U256::from(1u8)) == U256::ZERO && value.hi <= m).then_some(value)
+}
+
 /// The range and bits of `op(a, b)` at `width`, from those of `a` and `b`.
 pub(crate) fn bin(op: BinOp, a: Abs, b: Abs, width: Width) -> Abs {
     let mask = width.mask();
@@ -206,6 +214,7 @@ pub(crate) fn bin(op: BinOp, a: Abs, b: Abs, width: Width) -> Abs {
             Some(hi) if hi <= mask => ranged(a.lo * b.lo, hi),
             Some(_) | None => top,
         },
+        BinOp::And if let Some(kept) = fits_mask(a, b).or_else(|| fits_mask(b, a)) => kept,
         BinOp::And => Abs::from_bits_or_top(a.ones & b.ones, a.zeros | b.zeros, width)
             .meet(ranged(U256::ZERO, a.hi.min(b.hi)))
             .unwrap_or(top),
@@ -245,8 +254,55 @@ pub(crate) fn bin(op: BinOp, a: Abs, b: Abs, width: Width) -> Abs {
             None => top,
         },
         BinOp::Byte => ranged(U256::ZERO, U256::from(0xffu8)),
-        BinOp::Sub | BinOp::SDiv | BinOp::SMod | BinOp::Exp | BinOp::Sar | BinOp::SignExtend => top,
+        // A non-negative value shifts as `SHR` does; a negative one is `SHR` of its complement,
+        // complemented. TickMath v4's `sar(255, tick)` is 0 or all ones, which no one range
+        // and set of bits holds, but each sign alone is exact.
+        BinOp::Sar => by_sign(b, 255, width, |half, negative| {
+            if negative {
+                not(bin(BinOp::Shr, a, not(half, width), width), width)
+            } else {
+                bin(BinOp::Shr, a, half, width)
+            }
+        }),
+        // The low `byte + 1` bytes, then copies of their top bit: Solidity's casts to signed
+        // types narrower than a word, such as TickMath's `int24` tick.
+        BinOp::SignExtend
+            if let Some(byte) = a
+                .singleton()
+                .and_then(|byte| usize::try_from(byte).ok())
+                .filter(|&byte| byte < 31) =>
+        {
+            let sign_bit = 8 * byte + 7;
+            let low = U256::MAX >> (255 - sign_bit);
+            by_sign(b, sign_bit, width, |half, negative| {
+                if negative {
+                    bin(BinOp::Or, half, Abs::exact(!low, width), width)
+                } else {
+                    bin(BinOp::And, half, Abs::exact(low, width), width)
+                }
+            })
+        }
+        BinOp::Sub | BinOp::SDiv | BinOp::SMod | BinOp::Exp | BinOp::SignExtend => top,
     }
+}
+
+/// `f` of the values of `value` with bit `sign_bit` clear and of those with it set, joined.
+/// `value` is never empty, so at least one half is there.
+fn by_sign(value: Abs, sign_bit: usize, width: Width, f: impl Fn(Abs, bool) -> Abs) -> Abs {
+    let bit = U256::from(1u8) << sign_bit;
+    let halves = [
+        Abs::bits(U256::ZERO, bit, width)
+            .and_then(|half| value.meet(half))
+            .map(|half| f(half, false)),
+        Abs::bits(bit, U256::ZERO, width)
+            .and_then(|half| value.meet(half))
+            .map(|half| f(half, true)),
+    ];
+    halves
+        .into_iter()
+        .flatten()
+        .reduce(Abs::join)
+        .unwrap_or_else(|| Abs::top(width))
 }
 
 /// `ADDMOD`/`MULMOD`: the result is below a nonzero modulus, and 0 for modulus 0.

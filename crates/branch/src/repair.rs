@@ -7,8 +7,10 @@
 //! operators (a product only by an odd factor, which has an inverse); then the constants
 //! of those conjuncts (and their neighbours) for each variable; then a few standard values
 //! for each (1, 2, powers of two, the signed extremes, all ones); then flipped Bool
-//! variables. A candidate is kept if it makes more conjuncts
-//! hold, so conditions over several variables are fixed one variable at a time.
+//! variables. A candidate is kept if it makes more conjuncts hold. When none does alone,
+//! each is tried again with every equality it leaves failing solved for another variable:
+//! one level of follow-up, so `i := 30` can bring `f == i + a * t` along by changing `f`.
+//! Conditions over several variables are fixed one change at a time.
 //!
 //! Inversion keeps the model's value in bits an operator drops (outside a mask, shifted
 //! out), so it is exact only when those operators sit outside any addition: under one,
@@ -60,6 +62,7 @@ pub(crate) fn repair(
     let mut left = budget;
     while !failing.is_empty() {
         let mut improved = false;
+        let mut unhelpful = Vec::new();
         let mut evaluator = Evaluator::with_values(pool, &model, values);
         let candidates = candidates(pool, &mut evaluator, &failing);
         values = evaluator.into_values();
@@ -75,7 +78,7 @@ pub(crate) fn repair(
                 Change::Var(var, value) if unknown.is_empty() => (var, value),
                 change @ (Change::Var(_, _) | Change::Entry { .. }) => {
                     let mut next = model.clone();
-                    if change.apply(pool, &mut next).is_err()
+                    if change.clone().apply(pool, &mut next).is_err()
                         || carry(pool, &unknown, &model, &mut next).is_err()
                     {
                         continue;
@@ -90,13 +93,14 @@ pub(crate) fn repair(
                         improved = true;
                         break;
                     }
+                    unhelpful.push(change);
                     continue;
                 }
             };
             let before = model.var(var).cloned();
             #[cfg(debug_assertions)]
             let unchanged = model.clone();
-            if model.assign(pool, var, value).is_err() {
+            if model.assign(pool, var, value.clone()).is_err() {
                 continue;
             }
             let changed = readers.of(var);
@@ -133,6 +137,24 @@ pub(crate) fn repair(
                 "a rejected candidate left the model changed"
             );
             values.forget(changed);
+            unhelpful.push(Change::Var(var, value));
+        }
+        // No change helps alone: each again, with what it breaks solved for.
+        if !improved {
+            for change in unhelpful {
+                let Some(next) = followed(pool, &conjuncts, &unknown, &model, change) else {
+                    continue;
+                };
+                left = left.checked_sub(1)?;
+                if let Some(now) = improves(&mut Evaluator::new(pool, &next), &conjuncts, &holds) {
+                    model = next;
+                    values = Values::new();
+                    holds = now;
+                    failing = falsified(&conjuncts, &holds);
+                    improved = true;
+                    break;
+                }
+            }
         }
         if !improved {
             return None;
@@ -255,6 +277,61 @@ fn improves(
         }
     }
     (broken < fixed).then_some(now)
+}
+
+/// `model` with `first` applied, then each equality that fails under it solved for a
+/// variable not changed before, in conjunct order: one level of follow-up changes. `None`
+/// if none of them can be solved that way.
+fn followed(
+    pool: &ExprPool,
+    conjuncts: &[ExprId],
+    unknown: &[ExprId],
+    model: &Model,
+    first: Change,
+) -> Option<Model> {
+    let mut changed = Vec::new();
+    if let Change::Var(var, _) = &first {
+        changed.push(*var);
+    }
+    let mut model = {
+        let mut next = model.clone();
+        first.apply(pool, &mut next).ok()?;
+        carry(pool, unknown, model, &mut next).ok()?;
+        next
+    };
+    let mut followed = false;
+    for &conjunct in conjuncts {
+        let &Node::Eq(a, b) = pool.node(conjunct) else {
+            continue;
+        };
+        let mut evaluator = Evaluator::new(pool, &model);
+        if is_true(&mut evaluator, conjunct) {
+            continue;
+        }
+        // Solving for a variable already changed would undo that change.
+        let solved = [(a, b), (b, a)].into_iter().find_map(|(term, other)| {
+            let target = bv_value(&mut evaluator, other)?;
+            invert(pool, &mut evaluator, term, target)
+                .filter(|change| !matches!(change, Change::Var(var, _) if changed.contains(var)))
+        });
+        let Some(change) = solved else {
+            continue;
+        };
+        let var = match &change {
+            Change::Var(var, _) => Some(*var),
+            Change::Entry { .. } => None,
+        };
+        let mut next = model.clone();
+        if change.apply(pool, &mut next).is_err()
+            || carry(pool, unknown, &model, &mut next).is_err()
+        {
+            continue;
+        }
+        model = next;
+        changed.extend(var);
+        followed = true;
+    }
+    followed.then_some(model)
 }
 
 fn is_true(evaluator: &mut Evaluator<'_>, id: ExprId) -> bool {

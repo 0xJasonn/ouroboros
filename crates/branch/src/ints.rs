@@ -279,6 +279,8 @@ pub(crate) struct Lifter<'a, B: Backend> {
     products: usize,
     /// Each division by a variable's dividend, divisor and quotient, in the order made.
     divisions: Vec<(Lin, Lin, Lin)>,
+    /// Each division by a constant's dividend, divisor and quotient, in the order made.
+    constant_divisions: Vec<(Lin, Rat, Lin)>,
     /// The non-constant factors of each product of unknowns with their exponents, nested
     /// products multiplied out.
     monomials: FxHashMap<ExprId, BTreeMap<ExprId, U256>>,
@@ -349,6 +351,7 @@ impl<'a, B: Backend> Lifter<'a, B> {
             sums: FxHashMap::default(),
             products: 0,
             divisions: Vec::new(),
+            constant_divisions: Vec::new(),
             monomials: FxHashMap::default(),
             by_monomial: FxHashMap::default(),
         }
@@ -666,6 +669,8 @@ impl<'a, B: Backend> Lifter<'a, B> {
             .entry(key)
             .or_default()
             .push((d.clone(), q.clone(), r.clone()));
+        self.constant_divisions
+            .push((x.clone(), d.clone(), q.clone()));
         (q, r)
     }
 
@@ -762,7 +767,10 @@ impl<'a, B: Backend> Lifter<'a, B> {
 
     /// `x₁ ≥ x₂ ∧ 1 ≤ y₁ ≤ y₂ → x₁ / y₁ ≥ x₂ / y₂` for each ordered pair of the first
     /// [`PAIRED_DIVISIONS`] divisions by a variable, as axioms (Z3's `nla_divisions`). It holds
-    /// for nonnegative integers: `x₁ / y₁ ≥ x₂ / y₁ ≥ x₂ / y₂`.
+    /// for nonnegative integers: `x₁ / y₁ ≥ x₂ / y₁ ≥ x₂ / y₂`. The first [`PAIRED_DIVISIONS`]
+    /// divisions by a constant get `x₁ ≥ x₂ → x₁ / d ≥ x₂ / d` for each pair with one divisor:
+    /// spark-psm's `(p − 1) / 10^27 ≤ p / 10^27`, which bound propagation reached only by
+    /// halving a gap each round, past every lemma limit (13 queries of ProveSwapOutUsdsOriginal).
     fn pair_divisions(&mut self) {
         let made: Vec<(Lin, Lin, Lin)> = self
             .divisions
@@ -779,6 +787,23 @@ impl<'a, B: Backend> Lifter<'a, B> {
                     x1.minus(x2).against_zero(Rel::Lt),
                     y1.minus(y2).against_zero(Rel::Gt),
                     y1.against_zero(Rel::Le),
+                    q1.minus(q2).against_zero(Rel::Ge),
+                ]);
+            }
+        }
+        let made: Vec<(Lin, Rat, Lin)> = self
+            .constant_divisions
+            .iter()
+            .take(PAIRED_DIVISIONS)
+            .cloned()
+            .collect();
+        for (i, (x1, d1, q1)) in made.iter().enumerate() {
+            for (j, (x2, d2, q2)) in made.iter().enumerate() {
+                if i == j || d1 != d2 {
+                    continue;
+                }
+                self.backend.axiom(vec![
+                    x1.minus(x2).against_zero(Rel::Lt),
                     q1.minus(q2).against_zero(Rel::Ge),
                 ]);
             }

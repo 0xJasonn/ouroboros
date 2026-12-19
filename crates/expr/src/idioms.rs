@@ -31,7 +31,9 @@ impl ExprPool {
     /// - a product's quotient by a factor, `a * d / d`, by `d != 0 && mul_high(a, d) == 0 ? a :
     ///   a * d / d`;
     /// - the overflow checks `a * b / a == b` by `mul_high(a, b) == 0 && (a != 0 || b == 0)`,
-    ///   and `MAX / b < a` by `b == 0 ? a != 0 : mul_high(a, b) != 0`;
+    ///   its signed form `sdiv(a * b, a) == b` by the signed product fitting a word (through
+    ///   the magnitudes' `mul_high`) or being `-1 * MIN`, and `MAX / b < a` by `b == 0 ? a != 0
+    ///   : mul_high(a, b) != 0`;
     /// - the full-precision quotient (Remco Bloemen's `mulDiv`: the 512-bit product less
     ///   `mulmod(a, b, d)`, divided by `d`'s lowest set bit, times `d`'s odd part's inverse
     ///   by Newton's method) by `d == 0 ? q[d := 0] : mul_div(a, b, d)` ([`Node::MulDiv`]).
@@ -356,7 +358,9 @@ impl Normal<'_> {
     }
 
     /// The overflow check `a * b / a == b`, as the equation `difference == 0` with
-    /// `difference` = `±(a * b / a - b)`: `mul_high(a, b) == 0 && (a != 0 || b == 0)`.
+    /// `difference` = `±(a * b / a - b)`: `mul_high(a, b) == 0 && (a != 0 || b == 0)`. With
+    /// `SDIV`, as solmate's and Solar's checked signed products test it, the product must fit
+    /// a signed word instead, or be `-1 * MIN`.
     pub(crate) fn product_check(&mut self, difference: &Poly) -> Result<Option<ExprId>, SortError> {
         let &[first, second] = difference.terms() else {
             return Ok(None);
@@ -371,7 +375,8 @@ impl Normal<'_> {
             let Some(quotient) = self.unchosen(quotient)? else {
                 continue;
             };
-            let &Node::Bin(BinOp::Div, product, a) = self.pool.node(quotient) else {
+            let &Node::Bin(op @ (BinOp::Div | BinOp::SDiv), product, a) = self.pool.node(quotient)
+            else {
                 continue;
             };
             if coefficient != sign.wrapping_neg() || !(sign == U256::from(1u8) || sign == U256::MAX)
@@ -385,9 +390,13 @@ impl Normal<'_> {
                 continue;
             }
             let b = self.build(&b);
-            let high = self.pool.mul_high(a, b)?;
             let zero = self.pool.word(U256::ZERO);
-            let fits = self.pool.eq(high, zero)?;
+            let fits = if op == BinOp::SDiv {
+                self.signed_product_fits(a, b)?
+            } else {
+                let high = self.pool.mul_high(a, b)?;
+                self.pool.eq(high, zero)?
+            };
             let a_zero = self.pool.eq(a, zero)?;
             let a_nonzero = self.pool.not(a_zero)?;
             let b_zero = self.pool.eq(b, zero)?;
@@ -396,6 +405,40 @@ impl Normal<'_> {
             return self.run(check).map(Some);
         }
         Ok(None)
+    }
+
+    /// Whether `sdiv(a * b, a)` gives `b` back for `a != 0`: the signed product fits a word,
+    /// its magnitude below `2^255` or, negative, equal to it; or it is `-1 * MIN`, which wraps
+    /// to `MIN`, and `sdiv(MIN, -1)` is `MIN` again. A wrapped product is off from the true
+    /// one by a multiple of `2^256`, more than truncation can take back.
+    fn signed_product_fits(&mut self, a: ExprId, b: ExprId) -> Result<ExprId, SortError> {
+        let zero = self.pool.word(U256::ZERO);
+        let min = self.pool.word(U256::from(1u8) << 255usize);
+        let (a_negative, a_magnitude) = self.magnitude(a)?;
+        let (b_negative, b_magnitude) = self.magnitude(b)?;
+        let high = self.pool.mul_high(a_magnitude, b_magnitude)?;
+        let no_high = self.pool.eq(high, zero)?;
+        let low = self.pool.bin(BinOp::Mul, a_magnitude, b_magnitude)?;
+        let below = self.pool.ult(low, min)?;
+        let at = self.pool.eq(low, min)?;
+        let same_sign = self.pool.eq(a_negative, b_negative)?;
+        let negative = self.pool.not(same_sign)?;
+        let at_negative = self.pool.and(negative, at)?;
+        let low_fits = self.pool.or(below, at_negative)?;
+        let fits = self.pool.and(no_high, low_fits)?;
+        let minus_one = self.pool.word(U256::MAX);
+        let a_minus_one = self.pool.eq(a, minus_one)?;
+        let b_min = self.pool.eq(b, min)?;
+        let wraps_back = self.pool.and(a_minus_one, b_min)?;
+        self.pool.or(fits, wraps_back)
+    }
+
+    /// Whether the signed word `x` is negative, and its magnitude, `2^255` for `MIN`.
+    fn magnitude(&mut self, x: ExprId) -> Result<(ExprId, ExprId), SortError> {
+        let zero = self.pool.word(U256::ZERO);
+        let negative = self.pool.slt(x, zero)?;
+        let negated = self.pool.bin(BinOp::Sub, zero, x)?;
+        Ok((negative, self.pool.ite(negative, negated, x)?))
     }
 
     /// The quotient `id` stands for: itself, or the quotient in the other branch of the

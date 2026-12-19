@@ -59,7 +59,9 @@ pub mod xor;
 use alloy_primitives::U256;
 use fixedbitset::FixedBitSet;
 use ouroboros_arith::Limits;
-use ouroboros_expr::{Evaluator, ExprId, ExprPool, FunId, Model, Node, Positions, Sort, Value};
+use ouroboros_expr::{
+    BinOp, Evaluator, ExprId, ExprPool, FunId, Model, Node, Positions, Sort, Value,
+};
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use smallvec::{SmallVec, smallvec};
 
@@ -119,6 +121,10 @@ const EXACT_LIMITS: Limits = Limits {
 /// InvMod65537's chains of multiplications) at [`EXACT_LIMITS`]' 16.
 const CAPPED_LEMMAS: u64 = 6;
 
+/// How many of stage 1's passes [`bisect`] may run on pieces of one term's range. Uniswap
+/// TickMath's lower bound over every tick takes about 60.
+const BISECT_PASSES: usize = 256;
+
 /// The in-house solver's limits for `query` in stage 2B: `EXACT_LIMITS`, with
 /// `CAPPED_LEMMAS` rounds past Z3's caps.
 pub fn exact_limits(pool: &ExprPool, query: &[ExprId]) -> Limits {
@@ -135,6 +141,8 @@ pub fn exact_limits(pool: &ExprPool, query: &[ExprId]) -> Limits {
 /// What enumeration and stage 2B decided.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stage2 {
+    /// Sides stage 1 proved infeasible on every piece of one term's range, by bisection.
+    pub bisected: u64,
     /// Sides decided by enumeration, of the variables or of the small terms above them
     /// ([`enumerate::refuted_by_cuts`]), before stage 2B.
     pub enumerated: u64,
@@ -148,6 +156,7 @@ pub struct Stage2 {
 
 impl std::ops::AddAssign for Stage2 {
     fn add_assign(&mut self, other: Self) {
+        self.bisected += other.bisected;
         self.enumerated += other.enumerated;
         self.exact += other.exact;
         self.exact_unsat += other.exact_unsat;
@@ -279,6 +288,12 @@ fn decide(
     let (query, knowledge) = if rest_holds {
         if let Some(model) = repair::repair(pool, &slice, witness, budget.repairs) {
             return Feasibility::Feasible(model);
+        }
+        if knowledge.as_ref().is_some_and(|knowledge| {
+            matches!(bisect(pool, knowledge, BISECT_PASSES), Bisection::Refuted)
+        }) {
+            stage2.bisected += 1;
+            return Feasibility::Infeasible;
         }
         (slice, knowledge)
     } else {
@@ -738,9 +753,12 @@ enum AbsValue {
 /// `false` if the conjuncts provably can't all hold: their facts contradict (`knowledge` is
 /// `None`), or some node's computed value is incompatible with what the facts say about it.
 fn consistent(pool: &ExprPool, knowledge: Option<&Knowledge>) -> bool {
-    let Some(knowledge) = knowledge else {
-        return false;
-    };
+    knowledge.is_some_and(|knowledge| forward(pool, knowledge).is_some())
+}
+
+/// Each node's abstract value from its children's and the facts, with the node at position
+/// `narrow.0` also within `narrow.1`; `None` if some node can take no value.
+fn forward(pool: &ExprPool, knowledge: &Knowledge) -> Option<Vec<AbsValue>> {
     let ids = knowledge.nodes();
     let positions = Positions::new(pool, ids);
     // By position in `ids`, which is ascending, so children come first.
@@ -752,12 +770,207 @@ fn consistent(pool: &ExprPool, knowledge: Option<&Knowledge>) -> bool {
                 .and_then(|position| memo.get(position))
                 .copied()
         });
-        let Some(value) = refine(knowledge.known_at(position), computed) else {
-            return false;
-        };
-        memo.push(value);
+        memo.push(refine(knowledge.known_at(position), computed)?);
     }
-    true
+    Some(memo)
+}
+
+/// The positions in `knowledge`'s nodes whose values depend on the one at `at`, ascending,
+/// `at` first: what narrowing that one value can change.
+fn cone(
+    pool: &ExprPool,
+    knowledge: &Knowledge,
+    positions: &Positions<'_>,
+    at: usize,
+) -> Vec<usize> {
+    let ids = knowledge.nodes();
+    let mut inside = vec![0u64; ids.len().div_ceil(64)];
+    mark(&mut inside, at);
+    let mut cone = vec![at];
+    for (position, &id) in ids.iter().enumerate().skip(at + 1) {
+        let mut depends = false;
+        pool.for_each_child(id, |child| {
+            depends |= positions
+                .get(child)
+                .is_some_and(|child| marked(&inside, child));
+        });
+        if depends {
+            mark(&mut inside, position);
+            cone.push(position);
+        }
+    }
+    cone
+}
+
+fn mark(bits: &mut [u64], at: usize) {
+    if let Some(word) = bits.get_mut(at / 64) {
+        *word |= 1 << (at % 64);
+    }
+}
+
+fn marked(bits: &[u64], at: usize) -> bool {
+    bits.get(at / 64)
+        .is_some_and(|word| word & (1 << (at % 64)) != 0)
+}
+
+/// [`forward`]'s values, `memo`, with the one at `cone[0]` narrowed to `piece`: whether none
+/// is empty. Only the positions in `cone` ([`cone`]) can change, so only they are computed
+/// again, and `memo` gets `base`'s values back at them before this returns.
+fn narrowed(
+    pool: &ExprPool,
+    knowledge: &Knowledge,
+    positions: &Positions<'_>,
+    cone: &[usize],
+    base: &[AbsValue],
+    memo: &mut [AbsValue],
+    piece: Abs,
+) -> bool {
+    let ids = knowledge.nodes();
+    let mut consistent = true;
+    for (nth, &position) in cone.iter().enumerate() {
+        let Some(&id) = ids.get(position) else {
+            break;
+        };
+        let computed = step(pool, id, |child| {
+            positions
+                .get(child)
+                .and_then(|position| memo.get(position))
+                .copied()
+        });
+        let value = refine(knowledge.known_at(position), computed).and_then(|value| match value {
+            // `bisect` splits only a bitvector term.
+            AbsValue::Bv(abs) if nth == 0 => abs.meet(piece).map(AbsValue::Bv),
+            AbsValue::Bv(_) | AbsValue::Bool(_) | AbsValue::Array => Some(value),
+        });
+        if let (Some(value), Some(slot)) = (value, memo.get_mut(position)) {
+            *slot = value;
+        } else {
+            consistent = false;
+            break;
+        }
+    }
+    for &position in cone {
+        if let (Some(slot), Some(&value)) = (memo.get_mut(position), base.get(position)) {
+            *slot = value;
+        }
+    }
+    consistent
+}
+
+/// What [`bisect`] found for the term it split.
+enum Bisection {
+    /// Every piece contradicts the facts: the conjuncts can't all hold.
+    Refuted,
+    /// The term at this one value, in the first piece the facts don't contradict.
+    Candidate(ExprId, U256),
+    /// No term to split, or the passes ran out.
+    Open,
+}
+
+/// A value for one term at which stage 1 can't rule `conjuncts` out, when bisection gets
+/// down to one: the term most tested bit by bit, at the first such value from below. A hint
+/// for a solver, not a model: pinning the term to it may leave a query the solver finds
+/// easy where the facts alone allowed too many values, but the pinned query may be unsat.
+pub fn bisection_candidate(pool: &ExprPool, conjuncts: &[ExprId]) -> Option<(ExprId, U256)> {
+    let knowledge = Knowledge::build(pool, conjuncts, Site::Check)?;
+    match bisect(pool, &knowledge, BISECT_PASSES) {
+        Bisection::Candidate(term, value) => Some((term, value)),
+        Bisection::Refuted | Bisection::Open => None,
+    }
+}
+
+/// Splits one term's range into pieces until stage 1 rules out each: the term most often
+/// tested bit by bit (`term & 2^k`), whose bits the conjuncts relate through branches merged
+/// into `ite`s, as Uniswap TickMath's `absTick` is. A range alone loses which bits go
+/// together: `absTick <= 887272` allows every one of the low 19 bits set, but not together
+/// with bit 19. Each split at the highest bit where the piece's ends differ fixes that bit,
+/// so the bit tests above it are decided within the piece. A piece that is already every
+/// combination of its low bits splits on its lowest free bit that is tested instead: a term
+/// with two values, such as TickMath v4's first factor, `1 << 128` or a constant by bit 0,
+/// has no range or bits that keep its lower bound. At most `passes` pieces; a piece of one
+/// value stage 1 still allows ends the search with that value, which may be feasible.
+fn bisect(pool: &ExprPool, knowledge: &Knowledge, passes: usize) -> Bisection {
+    let ids = knowledge.nodes();
+    let mut tests: FxHashMap<ExprId, (usize, U256)> = FxHashMap::default();
+    for &id in ids {
+        if let Node::Bin(BinOp::And, a, b) = *pool.node(id) {
+            let (term, mask) = match (pool.const_value(a), pool.const_value(b)) {
+                (Some(mask), None) => (b, mask),
+                (None, Some(mask)) => (a, mask),
+                (Some(_), Some(_)) | (None, None) => continue,
+            };
+            if mask.count_ones() == 1 {
+                let (count, bits) = tests.entry(term).or_default();
+                *count += 1;
+                *bits |= mask;
+            }
+        }
+    }
+    // The most tests, then the smallest ID, so the same query picks the same term.
+    let Some((term, (_, tested))) = tests
+        .into_iter()
+        .filter(|&(_, (count, _))| count >= 2)
+        .min_by_key(|&(term, (count, _))| (std::cmp::Reverse(count), term))
+    else {
+        return Bisection::Open;
+    };
+    let (Ok(at), Some(width)) = (ids.binary_search(&term), width_of(pool, term)) else {
+        return Bisection::Open;
+    };
+    let Some(base) = forward(pool, knowledge) else {
+        return Bisection::Refuted;
+    };
+    let Some(AbsValue::Bv(range)) = base.get(at).copied() else {
+        return Bisection::Open;
+    };
+    // Each piece changes only the values that depend on the term: on WidthTest, computing
+    // every value again for each piece took 24 of its 28.5 s.
+    let positions = Positions::new(pool, ids);
+    let cone = cone(pool, knowledge, &positions, at);
+    let mut memo = base.clone();
+    let mut work = vec![range];
+    let mut left = passes;
+    while let Some(piece) = work.pop() {
+        let Some(next) = left.checked_sub(1) else {
+            return Bisection::Open;
+        };
+        left = next;
+        if !narrowed(pool, knowledge, &positions, &cone, &base, &mut memo, piece) {
+            continue;
+        }
+        let (lo, hi) = (piece.lo, piece.hi);
+        if lo == hi {
+            return Bisection::Candidate(term, lo);
+        }
+        // Every bit test of the term is decided in this piece and none contradicts: splitting
+        // the bits nothing tests rarely changes that, and on WidthTest's 256-bit terms it took
+        // all 256 passes on each of 12,261 checks, finding nothing.
+        if tested & !(piece.ones | piece.zeros) == U256::ZERO {
+            return Bisection::Open;
+        }
+        // `lo` has a 0 and `hi` a 1 at the highest bit where they differ.
+        let below = U256::MAX >> (lo ^ hi).leading_zeros() >> 1;
+        // Bits a split already fixed don't count against alignment, or after the first split
+        // on a tested bit every piece would be split by range.
+        let open = below & !(piece.ones | piece.zeros);
+        let free: U256 = tested & open;
+        let halves = if lo & open == U256::ZERO && hi & open == open && free != U256::ZERO {
+            let bit = free & free.wrapping_neg();
+            (
+                Abs::bits(U256::ZERO, bit, width).and_then(|half| piece.meet(half)),
+                Abs::bits(bit, U256::ZERO, width).and_then(|half| piece.meet(half)),
+            )
+        } else {
+            // The first ends with every bit below the highest differing one set.
+            let middle = lo | below;
+            (
+                Abs::range(lo, middle, width).and_then(|half| piece.meet(half)),
+                Abs::range(middle + U256::from(1u8), hi, width).and_then(|half| piece.meet(half)),
+            )
+        };
+        work.extend([halves.1, halves.0].into_iter().flatten());
+    }
+    Bisection::Refuted
 }
 
 /// Meets a node's computed value with what the facts say about its class: its truth and
@@ -851,6 +1064,17 @@ fn step(pool: &ExprPool, id: ExprId, computed: impl Fn(ExprId) -> Option<AbsValu
         },
         Node::BvNot(a) => lift(bv(*a).zip(width).map(|(x, w)| domain::not(x, w))),
         Node::Clz(a) => lift(bv(*a).map(domain::clz)),
+        // `x * y / x` is `y` when the product can't wrap and `x` isn't 0: Solidity's checked
+        // multiplication tests exactly this for overflow.
+        Node::Bin(BinOp::Div, a, b)
+            if let Node::Bin(BinOp::Mul, p, q) = *pool.node(*a)
+                && let Some(other) = (p == *b).then_some(q).or_else(|| (q == *b).then_some(p))
+                && let (Some(x), Some(y), Some(w)) = (bv(*b), bv(other), width)
+                && x.lo > U256::ZERO
+                && x.hi.checked_mul(y.hi).is_some_and(|hi| hi <= w.mask()) =>
+        {
+            AbsValue::Bv(y)
+        }
         Node::Bin(op, a, b) => lift(
             bv(*a)
                 .zip(bv(*b))

@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use alloy_primitives::{B256, keccak256};
+use alloy_primitives::{B256, U256, keccak256};
 use serde::Deserialize;
 
 use solar_parse::Parser;
@@ -24,6 +24,8 @@ pub struct Source {
     /// The bytes of each string, hex and unicode literal outside inline assembly, each once,
     /// in source order.
     pub literals: Vec<Vec<u8>>,
+    /// Each number literal outside inline assembly, once, in ascending order.
+    pub numbers: Vec<U256>,
     /// The functions with a body that its contracts define, in source order.
     pub functions: Vec<FunctionSpan>,
     /// Each contract's doc comment, and its functions' by name.
@@ -199,6 +201,7 @@ pub fn parse(name: &str, text: &str, file: u32) -> Result<Source, String> {
         let _ = literals.visit_source_unit(unit);
         let mut source = Source {
             literals: literals.found,
+            numbers: literals.numbers.into_iter().collect(),
             ..Source::default()
         };
         for item in unit.items.iter() {
@@ -290,24 +293,35 @@ fn doc_text(docs: &ast::DocComments<'_>) -> Option<String> {
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
-/// The string literals a walk of a source unit meets, outside inline assembly, which solc's
-/// AST gives as `YulLiteral`s rather than `Literal`s.
+/// The string and number literals a walk of a source unit meets, outside inline assembly,
+/// which solc's AST gives as `YulLiteral`s rather than `Literal`s.
 #[derive(Default)]
 struct Literals {
     found: Vec<Vec<u8>>,
     seen: std::collections::BTreeSet<Vec<u8>>,
+    numbers: std::collections::BTreeSet<U256>,
 }
 
 impl<'ast> Visit<'ast> for Literals {
     type BreakValue = ();
 
     fn visit_lit(&mut self, lit: &'ast ast::Lit<'_>) -> ControlFlow<()> {
-        if let LitKind::Str(_, bytes, _) = lit.kind {
-            let bytes = bytes.as_byte_str();
-            if !self.seen.contains(bytes) {
-                self.seen.insert(bytes.to_vec());
-                self.found.push(bytes.to_vec());
+        match lit.kind {
+            LitKind::Str(_, bytes, _) => {
+                let bytes = bytes.as_byte_str();
+                if !self.seen.contains(bytes) {
+                    self.seen.insert(bytes.to_vec());
+                    self.found.push(bytes.to_vec());
+                }
             }
+            LitKind::Number(value) => {
+                self.numbers.insert(value);
+            }
+            LitKind::BigNumber(_)
+            | LitKind::Rational(_, _)
+            | LitKind::Address(_)
+            | LitKind::Bool(_)
+            | LitKind::Err(_) => {}
         }
         ControlFlow::Continue(())
     }
@@ -385,6 +399,24 @@ abstract contract A {
         assert_eq!(
             docs.functions.get("f").map(String::as_str),
             Some(" forge-config: default.isolate = true")
+        );
+    }
+
+    /// A mapping key Solar folds into its slot, `m[0xfa..]`, reaches the slot search only
+    /// from the source: the code pushes the slot, not the key.
+    #[test]
+    fn numbers_are_each_number_literal_once_outside_assembly() {
+        let source = parse(
+            "B.sol",
+            "contract B { mapping(uint => uint) m; function f() public { \
+             m[0xfaaa] = 50; m[0xfaaa] = 2e3; uint x = 0.5 * 4; \
+             assembly { let y := 77 } } }",
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            source.numbers,
+            [4u64, 50, 2000, 0xfaaa].map(U256::from).to_vec()
         );
     }
 

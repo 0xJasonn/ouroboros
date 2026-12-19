@@ -75,6 +75,9 @@ pub struct Artifact {
     /// The bytes of every string and hex literal in its source file, outside inline
     /// assembly: what the code may hash, such as `keccak256("...")`, which solc folds into a constant.
     pub literals: Vec<Vec<u8>>,
+    /// Every number literal in its source file, outside inline assembly: keys a compiler may
+    /// fold into a storage slot, as Solar folds `m[0xfa..]` without pushing the key.
+    pub numbers: Vec<alloy_primitives::U256>,
     /// The project it was built in, which [`crate::reach`] compiles its source again from.
     pub project: Arc<Project>,
     /// Its code before libraries are linked in, when it needs any.
@@ -378,6 +381,7 @@ pub fn load(out: &Path, root: &Path) -> Result<Vec<Artifact>, Error> {
 /// Gives `artifact` its source file's literals and function spans, and its contract's tags.
 fn attach(artifact: &mut Artifact, source: &sources::Source) {
     artifact.literals.clone_from(&source.literals);
+    artifact.numbers.clone_from(&source.numbers);
     artifact.functions.clone_from(&source.functions);
     let Some(docs) = source.contracts.get(&artifact.name) else {
         return;
@@ -537,6 +541,7 @@ fn parse(path: &Path) -> Result<Option<Parsed>, Error> {
             source_map,
             functions: Vec::new(),
             literals: Vec::new(),
+            numbers: Vec::new(),
             project: Arc::default(),
             unlinked,
             layout,
@@ -839,17 +844,22 @@ impl Index {
     /// The literals searched for the storage slots `artifact`'s tests can reach as
     /// constants, as solc folds `m[3]` ([`ouroboros_expr::slot_inputs`]): those of its own
     /// code only, which embeds the initcode of what it creates and the code it etches, with
-    /// the libraries and the artifacts its string literals name for `vm.deployCode` added.
-    /// A project's literals together are thousands, which crowd a test's own keys out of
-    /// the search or make it take seconds.
+    /// the libraries and the artifacts its string literals name for `vm.deployCode` added,
+    /// and the number literals of their sources, which a compiler that folds a whole key
+    /// into its slot (Solar) leaves out of the code. A project's literals together are
+    /// thousands, which crowd a test's own keys out of the search or make it take seconds.
     pub fn slot_literals(&self, artifact: &Artifact) -> Vec<alloy_primitives::U256> {
-        let named = artifact
-            .literals
+        let named: Vec<&Artifact> = std::iter::once(artifact)
+            .chain(
+                artifact
+                    .literals
+                    .iter()
+                    .filter_map(|literal| std::str::from_utf8(literal).ok())
+                    .filter_map(|name| self.find(name)),
+            )
+            .collect();
+        let pushed = named
             .iter()
-            .filter_map(|literal| std::str::from_utf8(literal).ok())
-            .filter_map(|name| self.find(name));
-        let pushed: BTreeSet<alloy_primitives::U256> = std::iter::once(artifact)
-            .chain(named)
             .flat_map(|artifact| [&artifact.bytecode, &artifact.deployed])
             .flatten()
             .chain(&self.libraries)
@@ -865,9 +875,12 @@ impl Index {
                         }
                     })
                     .collect::<Vec<_>>()
-            })
-            .collect();
-        pushed.into_iter().collect()
+            });
+        let numbers = named
+            .iter()
+            .flat_map(|artifact| artifact.numbers.iter().copied());
+        let all: BTreeSet<alloy_primitives::U256> = pushed.chain(numbers).collect();
+        all.into_iter().collect()
     }
 
     /// The artifacts whose deployed code `code` is, but for immutables and the addresses of
@@ -1173,6 +1186,50 @@ mod tests {
                 "{json}"
             );
         }
+    }
+
+    /// Solar folds `m[0xfaaa..] = 50` into one `PUSH32` of the slot, with no push of the key:
+    /// the key comes to the slot search from the source's number literals.
+    #[test]
+    fn slot_literals_add_the_sources_numbers_to_the_codes_pushes() {
+        let slot = alloy_primitives::U256::from(0x4fad_u64) << 240usize;
+        let key = alloy_primitives::U256::from(0xfaaa_u64);
+        let mut code = vec![0x7f];
+        code.extend(slot.to_be_bytes::<32>());
+        let artifact = Artifact {
+            source: "test/K.t.sol".to_owned(),
+            name: "K".to_owned(),
+            abi: JsonAbi::new(),
+            bytecode: Some(Vec::new()),
+            deployed: Some(code),
+            immutables: Vec::new(),
+            natspec: Natspec::default(),
+            source_id: None,
+            source_map: None,
+            functions: Vec::new(),
+            literals: Vec::new(),
+            numbers: vec![key],
+            project: Arc::default(),
+            unlinked: None,
+            layout: Default::default(),
+        };
+        let index = Index::new(vec![artifact.clone()]);
+        assert_eq!(index.slot_literals(&artifact), vec![key, slot]);
+        let mut attached = Artifact {
+            numbers: Vec::new(),
+            ..artifact
+        };
+        let source = sources::parse(
+            "test/K.t.sol",
+            "contract K { mapping(uint => uint) m; function f() public { m[0xfaaa] = 50; } }",
+            0,
+        )
+        .unwrap();
+        attach(&mut attached, &source);
+        assert_eq!(
+            attached.numbers,
+            [50u64, 0xfaaa].map(alloy_primitives::U256::from).to_vec()
+        );
     }
 
     #[test]

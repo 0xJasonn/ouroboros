@@ -341,6 +341,7 @@ fn artifact(source: &str, name: &str) -> Artifact {
         source_map: None,
         functions: Vec::new(),
         literals: Vec::new(),
+        numbers: Vec::new(),
         project: Arc::default(),
         unlinked: None,
         layout: ouroboros_forge::layout::Layout::default(),

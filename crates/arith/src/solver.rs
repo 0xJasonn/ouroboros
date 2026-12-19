@@ -1377,14 +1377,15 @@ impl Arith {
     }
 
     /// Adds every axiom the model breaks (see [`Solver::axiom`]).
-    fn axioms(&mut self, values: &[Rat], acts: &mut TheoryArg<'_>) {
+    fn axioms(&mut self, values: &[Rat], acts: &mut TheoryArg<'_>) -> bool {
+        let mut added = false;
         let Some(model) = self
             .inputs
             .iter()
             .map(|x| values.get(x.index()).cloned())
             .collect::<Option<Vec<Rat>>>()
         else {
-            return;
+            return false;
         };
         for k in 0..self.axioms.len() {
             let Some(Axiom {
@@ -1400,14 +1401,23 @@ impl Arith {
             {
                 continue;
             }
-            let lits: Option<Vec<Lit>> = clause.iter().map(|c| self.lemma_atom(c, acts)).collect();
+            // A constraint with no variables left here is false (a true one would have skipped the
+            // clause above), so it adds no literal. Kept, it has no atom, and the whole clause was
+            // dropped: the pairing axiom of two divisions of one dividend never reached the search.
+            let lits: Option<Vec<Lit>> = clause
+                .iter()
+                .filter(|c| c.terms.iter().any(|(_, a)| !a.is_zero()))
+                .map(|c| self.lemma_atom(c, acts))
+                .collect();
             if let Some(lits) = lits {
                 acts.add_theory_lemma(lits);
+                added = true;
             }
             if let Some(axiom) = self.axioms.get_mut(k) {
                 axiom.added = true;
             }
         }
+        added
     }
 
     /// [`Self::refine`] with the axioms the model breaks in the same round. A model breaks an
@@ -1415,7 +1425,7 @@ impl Arith {
     /// instead of a round of their own: counted apart, they spent the lemma limit before the
     /// pins, and F23 and Quotient lost 21 models.
     fn refine_with_axioms(&mut self, values: &[Rat], acts: &mut TheoryArg<'_>) -> bool {
-        self.axioms(values, acts);
+        let _ = self.axioms(values, acts);
         self.refine(values, acts)
     }
 
@@ -2256,13 +2266,16 @@ impl platsat::Theory for Arith {
         let values = self.simplex.model();
         if let Some((i, at)) = self.split(&values) {
             // The equations are solved together only where the search would otherwise split, so
-            // that they replace a branch and never the lemmas before it.
+            // that they replace a branch and never the lemmas before it. Axioms the model breaks
+            // come last, only when nothing else applies: beside every round's lemmas, they spent
+            // the lemma limit of OpenZeppelin ceilDiv on an exact quotient (Unknown at 16).
             if self.gcd_conflict(acts)
                 || self.cells(&values, acts)
                 || self.propagate(acts)
                 || self.propagate_products(acts)
                 || self.linearize(acts)
                 || self.diophantine(acts)
+                || self.axioms(&values, acts)
             {
                 return;
             }

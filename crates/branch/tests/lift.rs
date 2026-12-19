@@ -16,6 +16,7 @@
 
 use alloy_primitives::U256;
 use ouroboros_arith::Limits;
+use ouroboros_branch::exact_limits;
 use ouroboros_branch::lift::{Lifted, check};
 use ouroboros_expr::{BinOp, ExprId, ExprPool, Sort, Width, evm};
 use proptest::prelude::*;
@@ -1169,4 +1170,158 @@ fn a_large_power_of_the_largest_word_takes_its_real_value() {
     let value = pool.word(evm::bin(BinOp::Exp, a, b, Width::WORD));
     let query = [pool.eq(x, pin).unwrap(), pool.eq(power, value).unwrap()];
     assert!(!refuted(&pool, &query));
+}
+
+/// spark-psm's `x·10^27 / r₁ < x·10^27 / r₂` with `0 < r₁ ≤ r₂`: one dividend over two rates,
+/// refuted by the pairing axiom for divisions by a variable. Its clause has `x₁ − x₂ < 0`, a
+/// constant when the dividends are one sum; the solver dropped the whole axiom for that, and
+/// the query came back unknown.
+#[test]
+fn a_larger_divisor_of_one_dividend_gives_no_larger_quotient() {
+    for scaled in [false, true] {
+        let mut pool = ExprPool::new();
+        let x = pool.var("x", WORD).unwrap();
+        let r1 = pool.var("r1", WORD).unwrap();
+        let r2 = pool.var("r2", WORD).unwrap();
+        let zero = pool.word(U256::ZERO);
+        let max128 = pool.word(U256::from(u128::MAX));
+        let ray = pool.word(U256::from(10u128.pow(27)));
+        let r1_zero = pool.eq(zero, r1).unwrap();
+        let unordered = pool.ult(r2, r1).unwrap();
+        let x_big = pool.ult(max128, x).unwrap();
+        let r2_big = pool.ult(max128, r2).unwrap();
+        let mut query = vec![
+            pool.not(r1_zero).unwrap(),
+            pool.not(unordered).unwrap(),
+            pool.not(x_big).unwrap(),
+            pool.not(r2_big).unwrap(),
+        ];
+        let dividend = pool.bin(BinOp::Mul, x, ray).unwrap();
+        let q1 = pool.bin(BinOp::Div, dividend, r1).unwrap();
+        let q2 = pool.bin(BinOp::Div, dividend, r2).unwrap();
+        if scaled {
+            // PSM3's conversion of both quotients: `·10^18 / 10^6`, with no wrap.
+            let wad = pool.word(U256::from(10u128.pow(18)));
+            let mil = pool.word(w(1_000_000));
+            let limit = pool.word(U256::MAX / U256::from(10u128.pow(18)));
+            for q in [q1, q2] {
+                let wraps = pool.ult(limit, q).unwrap();
+                query.push(pool.not(wraps).unwrap());
+            }
+            let a = pool.bin(BinOp::Mul, q1, wad).unwrap();
+            let a = pool.bin(BinOp::Div, a, mil).unwrap();
+            let b = pool.bin(BinOp::Mul, q2, wad).unwrap();
+            let b = pool.bin(BinOp::Div, b, mil).unwrap();
+            query.push(pool.ult(a, b).unwrap());
+        } else {
+            query.push(pool.ult(q1, q2).unwrap());
+        }
+        let (answer, work) = check(&pool, &query, exact_limits(&pool, &query));
+        assert_eq!(answer, Lifted::Unsat, "scaled {scaled}: {work:?}");
+    }
+}
+
+/// spark-psm's `previewSwapExactOut`: `q = (p − 1) / 10^27 + 1` for `p = amountOut·rate ≠ 0`,
+/// then `amountIn = (q·10^18 − 1) / 10^18 + 1`, never more than one above `p / 10^27` (13
+/// queries of `ProveSwapOutUsdsOriginal`). The refutation needs `(p − 1) / 10^27 ≤ p / 10^27`,
+/// monotonicity of a division by a constant; without its pairing axiom, bound propagation crept
+/// toward it by halving a gap each round and spent every lemma round with no conflict.
+#[test]
+fn a_ceiling_division_by_a_constant_is_at_most_one_above_the_floor() {
+    let mut pool = ExprPool::new();
+    let amount = pool.var("amountOut", WORD).unwrap();
+    let rate = pool.var("rate", WORD).unwrap();
+    let zero = pool.word(U256::ZERO);
+    let one = pool.word(w(1));
+    let wad = pool.word(U256::from(10u128.pow(18)));
+    let ray = pool.word(U256::from(10u128.pow(27)));
+    let rate_min = pool.word(U256::from(10u128.pow(23)));
+    let rate_max = pool.word(U256::from(10u128.pow(30)));
+    let p = pool.bin(BinOp::Mul, amount, rate).unwrap();
+    let floor = pool.bin(BinOp::Div, p, ray).unwrap();
+    let below = pool.bin(BinOp::Sub, p, one).unwrap();
+    let q = pool.bin(BinOp::Div, below, ray).unwrap();
+    let q = pool.bin(BinOp::Add, one, q).unwrap();
+    let scaled = pool.bin(BinOp::Mul, wad, q).unwrap();
+    let scaled_below = pool.bin(BinOp::Sub, scaled, one).unwrap();
+    let amount_in = pool.bin(BinOp::Div, scaled_below, wad).unwrap();
+    let amount_in = pool.bin(BinOp::Add, one, amount_in).unwrap();
+    let gap = pool.bin(BinOp::Sub, amount_in, floor).unwrap();
+    let amount_zero = pool.eq(zero, amount).unwrap();
+    let amount_big = pool.ult(wad, amount).unwrap();
+    let rate_small = pool.ult(rate, rate_min).unwrap();
+    let rate_big = pool.ult(rate_max, rate).unwrap();
+    let p_zero = pool.eq(zero, p).unwrap();
+    let underflow = pool.ult(amount_in, floor).unwrap();
+    let query = [
+        pool.not(amount_zero).unwrap(),
+        pool.not(amount_big).unwrap(),
+        pool.not(rate_small).unwrap(),
+        pool.not(rate_big).unwrap(),
+        pool.not(p_zero).unwrap(),
+        pool.not(underflow).unwrap(),
+        pool.ult(one, gap).unwrap(),
+    ];
+    let (answer, work) = check(&pool, &query, exact_limits(&pool, &query));
+    assert_eq!(answer, Lifted::Unsat, "{work:?}");
+}
+
+/// `x / 3 < x / 2` and `x·y = 7` hold at `x = 7, y = 1`: the pairing axiom for divisions by a
+/// constant relates quotients by one divisor only, since `x₁ ≥ x₂` gives nothing across two.
+/// The product makes the solver refine, where the axioms are checked.
+#[test]
+fn quotients_by_different_constants_are_not_paired() {
+    let mut pool = ExprPool::new();
+    let x = pool.var("x", WORD).unwrap();
+    let two = pool.word(w(2));
+    let three = pool.word(w(3));
+    let by_three = pool.bin(BinOp::Div, x, three).unwrap();
+    let by_two = pool.bin(BinOp::Div, x, two).unwrap();
+    let y = pool.var("y", WORD).unwrap();
+    let product = pool.bin(BinOp::Mul, x, y).unwrap();
+    let seven = pool.word(w(7));
+    let query = [
+        pool.ult(by_three, by_two).unwrap(),
+        pool.eq(product, seven).unwrap(),
+    ];
+    let (answer, work) = check(&pool, &query, exact_limits(&pool, &query));
+    assert!(matches!(answer, Lifted::Sat(_)), "{answer:?} {work:?}");
+}
+
+/// OpenZeppelin's `ceilDiv` (MathTest, `check_SymbolicCeilDiv`): `b·(a / b) < a` with no
+/// overflow and `a / b + 1` wrapping can't hold, since `a / b = 2^256 − 1` forces `b = 1`. The
+/// pairing axiom of `(a − 1) / b` and `a / b` breaks most models here, so checking axioms in
+/// each split round must not cost the refutation.
+#[test]
+fn a_ceiling_division_that_wraps_is_refuted() {
+    let mut pool = ExprPool::new();
+    let a = pool.var("a", WORD).unwrap();
+    let b = pool.var("b", WORD).unwrap();
+    let zero = pool.word(U256::ZERO);
+    let one = pool.word(w(1));
+    let b_zero = pool.eq(zero, b).unwrap();
+    let below = pool.bin(BinOp::Sub, a, one).unwrap();
+    let q_below = pool.bin(BinOp::Div, below, b).unwrap();
+    let up = pool.bin(BinOp::Add, one, q_below).unwrap();
+    let a_zero = pool.eq(zero, a).unwrap();
+    let nonzero = pool.ite(a_zero, zero, one).unwrap();
+    let ceil = pool.bin(BinOp::Mul, up, nonzero).unwrap();
+    let ceil_zero = pool.eq(zero, ceil).unwrap();
+    let q = pool.bin(BinOp::Div, a, b).unwrap();
+    let product = pool.bin(BinOp::Mul, b, q).unwrap();
+    // solc's checked multiplication: `b·q / b == q` for a nonzero `b`.
+    let back = pool.bin(BinOp::Div, product, b).unwrap();
+    let no_overflow = pool.eq(back, q).unwrap();
+    let short = pool.ult(product, a).unwrap();
+    let next = pool.bin(BinOp::Add, one, q).unwrap();
+    let wraps = pool.ult(next, q).unwrap();
+    let query = [
+        pool.not(b_zero).unwrap(),
+        pool.not(ceil_zero).unwrap(),
+        no_overflow,
+        short,
+        wraps,
+    ];
+    let (answer, work) = check(&pool, &query, exact_limits(&pool, &query));
+    assert_eq!(answer, Lifted::Unsat, "{work:?}");
 }

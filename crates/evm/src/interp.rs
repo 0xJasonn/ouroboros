@@ -2550,6 +2550,12 @@ enum CopyFrom<'a> {
 const DIAMOND_STEPS: u32 = 64;
 /// The most forks inside one another that [`Machine::merged_diamond`] merges.
 const DIAMOND_DEPTH: usize = 4;
+/// The most steps of binary exponentiation [`exponent_step`] merges into one word: Uniswap
+/// TickMath takes 20, v4's 21.
+const EXPONENT_STEPS: usize = 24;
+/// The least constant [`constant_leaves`] reads as a fixed-point value: above any index, offset
+/// or count.
+const FIXED_POINT_FLOOR: U256 = U256::from_limbs([0, 1, 0, 0]);
 /// The branch checker's work on a fork inside a side of [`Machine::merged_diamond`], decided
 /// from the sides' conditions alone. No witness to repair, as only a refutation decides the
 /// fork. The exact stage runs: refuting checked subtraction's `a - b > a` from `b < a` needs
@@ -2668,6 +2674,139 @@ fn merged_word(pool: &mut ExprPool, taken: ExprId, then: Word, otherwise: Word) 
     let (then, otherwise) = (then.expr(pool), otherwise.expr(pool));
     let merged = well_sorted(pool.ite(taken, then, otherwise));
     Word::from_expr(pool, merged)
+}
+
+/// Whether a fork on `taken` whose sides leave `word` and `other` in a slot is a step of binary
+/// exponentiation: a test of one bit of an exponent, one side's word the other's scaled by
+/// constants (`(w * c) >> 128`), and fewer than [`EXPONENT_STEPS`] such steps in it already.
+/// Such a merge is admitted whatever sinks the word reaches, as TickMath's `ratio` reaches the
+/// next step's product and at last a division: the steps multiply by constants only, so the
+/// merge adds no product of unknowns, and each bit's fork would double the paths. Joins of
+/// other words keep [`Sinks::refuse`](crate::flow::Sinks::refuse): admitting covered sinks in
+/// general cost 12 to 35% on code that isn't of this shape.
+fn exponent_step(pool: &ExprPool, taken: ExprId, word: Word, other: Word) -> bool {
+    if !tests_one_bit(pool, taken) {
+        return false;
+    }
+    if constant_leaves(pool, word) && constant_leaves(pool, other) {
+        return true;
+    }
+    let (Word::Symbolic(word), Word::Symbolic(other)) = (word, other) else {
+        return false;
+    };
+    (scales(pool, word, other) || scales(pool, other, word))
+        && exponent_depth(pool, word).max(exponent_depth(pool, other)) < EXPONENT_STEPS
+}
+
+/// Whether `word` is a constant or a choice among constants, each at least
+/// [`FIXED_POINT_FLOOR`]: the first steps of binary exponentiation in fixed point, as
+/// TickMath's `absTick & 0x1 != 0 ? C1 : C2` with both near 2^128, before the pool's folding
+/// of a product of a choice into a choice of products stops past its leaf cap and the words
+/// left scale ([`scales`]). The floor keeps out indices, offsets and counts, whose joins
+/// [`Sinks::refuse`](crate::flow::Sinks::refuse) refuses on purpose.
+fn constant_leaves(pool: &ExprPool, word: Word) -> bool {
+    let Word::Symbolic(word) = word else {
+        return word
+            .concrete()
+            .is_some_and(|value| value >= FIXED_POINT_FLOOR);
+    };
+    let mut work = vec![word];
+    // A choice the pool folded has at most its leaf cap of leaves; past this many nodes the
+    // word is something else.
+    for _ in 0..64 {
+        let Some(at) = work.pop() else {
+            return true;
+        };
+        if let &Node::Ite(_, a, b) = pool.node(at) {
+            work.extend([a, b]);
+        } else if pool
+            .const_value(at)
+            .is_none_or(|value| value < FIXED_POINT_FLOOR)
+        {
+            return false;
+        }
+    }
+    false
+}
+
+/// Whether `cond` is `t & 2^k == 0`, or its negation.
+fn tests_one_bit(pool: &ExprPool, cond: ExprId) -> bool {
+    let cond = if let &Node::Not(inner) = pool.node(cond) {
+        inner
+    } else {
+        cond
+    };
+    let &Node::Eq(a, b) = pool.node(cond) else {
+        return false;
+    };
+    let masked = if pool.const_value(a).is_some_and(|z| z.is_zero()) {
+        b
+    } else if pool.const_value(b).is_some_and(|z| z.is_zero()) {
+        a
+    } else {
+        return false;
+    };
+    let &Node::Bin(BinOp::And, x, y) = pool.node(masked) else {
+        return false;
+    };
+    // The pool folds a mask of a constant, so the other operand is a term.
+    [x, y]
+        .into_iter()
+        .any(|mask| pool.const_value(mask).is_some_and(|m| m.count_ones() == 1))
+}
+
+/// Whether `word` is `base` through at least one product with a constant, shift by a constant
+/// or mask with a constant, and nothing else.
+fn scales(pool: &ExprPool, word: ExprId, base: ExprId) -> bool {
+    let mut at = word;
+    for _ in 0..8 {
+        let &Node::Bin(op, a, b) = pool.node(at) else {
+            return false;
+        };
+        at = match op {
+            // A shift's amount is its first operand.
+            BinOp::Mul | BinOp::And | BinOp::Shr | BinOp::Shl if pool.const_value(a).is_some() => b,
+            BinOp::Mul | BinOp::And if pool.const_value(b).is_some() => a,
+            BinOp::Add
+            | BinOp::Sub
+            | BinOp::Mul
+            | BinOp::Div
+            | BinOp::SDiv
+            | BinOp::Mod
+            | BinOp::SMod
+            | BinOp::Exp
+            | BinOp::SignExtend
+            | BinOp::And
+            | BinOp::Or
+            | BinOp::Xor
+            | BinOp::Byte
+            | BinOp::Shl
+            | BinOp::Shr
+            | BinOp::Sar => return false,
+        };
+        if at == base {
+            return true;
+        }
+    }
+    false
+}
+
+/// How many steps of binary exponentiation `word` holds: `ite`s, one inside another, each of a
+/// word and that word scaled ([`scales`]).
+fn exponent_depth(pool: &ExprPool, word: ExprId) -> usize {
+    let mut depth = 0;
+    let mut at = word;
+    while let &Node::Ite(_, a, b) = pool.node(at) {
+        at = if scales(pool, a, b) {
+            b
+        } else if scales(pool, b, a) {
+            a
+        } else {
+            break;
+        };
+        depth += 1;
+    }
+    depth
 }
 
 /// The condition `word` is the truth value of, if it is 0 or 1, on a side where `holds`
@@ -3133,7 +3272,7 @@ impl Machine {
         let height = fell_through.len();
         for (at, (word, other)) in self.frame.stack.iter_mut().zip(&fell_through).enumerate() {
             if *word != *other {
-                if sinks.refuse(height - 1 - at) {
+                if sinks.refuse(height - 1 - at) && !exponent_step(pool, taken, *word, *other) {
                     return None;
                 }
                 *word = merged_word(pool, taken, *word, *other);
@@ -5964,5 +6103,163 @@ mod tests {
             merged_word(&mut pool, p, p_word, q_word),
             Word::from_bool(&mut pool, or)
         );
+    }
+
+    /// `!(t & 2^bit == 0)`, as solc tests one bit of TickMath's `absTick`.
+    fn bit_set(pool: &mut ExprPool, t: ExprId, mask: u64) -> ExprId {
+        let mask = pool.word(U256::from(mask));
+        let masked = well_sorted(pool.bin(BinOp::And, t, mask));
+        let zero = pool.word(U256::ZERO);
+        let clear = well_sorted(pool.eq(masked, zero));
+        well_sorted(pool.not(clear))
+    }
+
+    /// `(word * factor) >> 128`, one TickMath step.
+    fn scaled(pool: &mut ExprPool, word: ExprId, factor: ExprId) -> ExprId {
+        let product = well_sorted(pool.bin(BinOp::Mul, word, factor));
+        let by = pool.word(U256::from(128u8));
+        well_sorted(pool.bin(BinOp::Shr, by, product))
+    }
+
+    #[test]
+    fn a_bit_test_choosing_a_word_or_its_scaled_value_is_an_exponent_step() {
+        let mut pool = ExprPool::new();
+        let t = pool.fresh_var("t", Sort::BitVec(Width::WORD));
+        let price = pool.fresh_var("price", Sort::BitVec(Width::WORD));
+        let factor = pool.word(U256::from(0xfff9_7272_373d_4132_u64));
+        let taken = bit_set(&mut pool, t, 2);
+        let step = scaled(&mut pool, price, factor);
+        let (word, other) = (Word::Symbolic(step), Word::Symbolic(price));
+        assert!(exponent_step(&pool, taken, word, other));
+        assert!(exponent_step(&pool, taken, other, word));
+        let Node::Not(clear) = *pool.node(taken) else {
+            panic!("{:?}", pool.node(taken));
+        };
+        assert!(exponent_step(&pool, clear, word, other));
+    }
+
+    #[test]
+    fn near_misses_of_an_exponent_step_are_not_one() {
+        let mut pool = ExprPool::new();
+        let t = pool.fresh_var("t", Sort::BitVec(Width::WORD));
+        let price = pool.fresh_var("price", Sort::BitVec(Width::WORD));
+        let unknown = pool.fresh_var("unknown", Sort::BitVec(Width::WORD));
+        let factor = pool.word(U256::from(0xfff9_7272_373d_4132_u64));
+        let one_bit = bit_set(&mut pool, t, 2);
+        let step = scaled(&mut pool, price, factor);
+        let (word, other) = (Word::Symbolic(step), Word::Symbolic(price));
+        // A mask of two bits, and a comparison that isn't a bit test.
+        let two_bits = bit_set(&mut pool, t, 3);
+        assert!(!exponent_step(&pool, two_bits, word, other));
+        let below = well_sorted(pool.ult(t, factor));
+        assert!(!exponent_step(&pool, below, word, other));
+        // A product of two unknowns, and a word not built from the other.
+        let by_unknown = scaled(&mut pool, price, unknown);
+        assert!(!exponent_step(
+            &pool,
+            one_bit,
+            Word::Symbolic(by_unknown),
+            other
+        ));
+        let elsewhere = scaled(&mut pool, unknown, factor);
+        assert!(!exponent_step(
+            &pool,
+            one_bit,
+            Word::Symbolic(elsewhere),
+            other
+        ));
+        // A constant side.
+        assert!(!exponent_step(
+            &pool,
+            one_bit,
+            word,
+            Word::Concrete(U256::from(1u8))
+        ));
+    }
+
+    #[test]
+    fn a_bit_test_choosing_constants_or_choices_of_them_is_an_exponent_step() {
+        let mut pool = ExprPool::new();
+        let t = pool.fresh_var("t", Sort::BitVec(Width::WORD));
+        let unknown = pool.fresh_var("unknown", Sort::BitVec(Width::WORD));
+        let first = bit_set(&mut pool, t, 1);
+        let second = bit_set(&mut pool, t, 2);
+        let (one, other) = (U256::from(1u8) << 128, U256::from(0xfffc_b933_u64) << 96);
+        let constants = (Word::Concrete(one), Word::Concrete(other));
+        assert!(exponent_step(&pool, first, constants.0, constants.1));
+        let (high, low) = (pool.word(one), pool.word(other));
+        let choice = well_sorted(pool.ite(first, high, low));
+        let (seven, nine) = (
+            pool.word(U256::from(7u8) << 120),
+            pool.word(U256::from(9u8) << 120),
+        );
+        let scaled_choice = well_sorted(pool.ite(first, seven, nine));
+        assert!(exponent_step(
+            &pool,
+            second,
+            Word::Symbolic(scaled_choice),
+            Word::Symbolic(choice)
+        ));
+        // A choice with an unknown leaf, and a condition that isn't a bit test.
+        let open = well_sorted(pool.ite(first, high, unknown));
+        assert!(!exponent_step(
+            &pool,
+            second,
+            Word::Symbolic(open),
+            Word::Symbolic(choice)
+        ));
+        let below = well_sorted(pool.ult(t, high));
+        assert!(!exponent_step(&pool, below, constants.0, constants.1));
+        // Small constants, as an index chosen by a bit.
+        let small = (
+            Word::Concrete(U256::from(1u8)),
+            Word::Concrete(U256::from(2u8)),
+        );
+        assert!(!exponent_step(&pool, first, small.0, small.1));
+        let (three, small_seven) = (pool.word(U256::from(3u8)), pool.word(U256::from(7u8)));
+        let index = well_sorted(pool.ite(first, three, small_seven));
+        assert!(
+            matches!(pool.node(index), Node::Ite(..)),
+            "{:?}",
+            pool.node(index)
+        );
+        assert!(!exponent_step(
+            &pool,
+            second,
+            Word::Symbolic(index),
+            small.1
+        ));
+        let swapped = well_sorted(pool.ite(first, small_seven, three));
+        assert!(!exponent_step(
+            &pool,
+            second,
+            Word::Symbolic(index),
+            Word::Symbolic(swapped)
+        ));
+    }
+
+    #[test]
+    fn exponent_steps_merge_up_to_their_cap() {
+        let mut pool = ExprPool::new();
+        let t = pool.fresh_var("t", Sort::BitVec(Width::WORD));
+        let mut price = pool.fresh_var("price", Sort::BitVec(Width::WORD));
+        let factor = pool.word(U256::from(0xfff9_7272_373d_4132_u64));
+        for bit in 0..EXPONENT_STEPS {
+            let taken = bit_set(&mut pool, t, 1 << bit);
+            let step = scaled(&mut pool, price, factor);
+            assert!(
+                exponent_step(&pool, taken, Word::Symbolic(step), Word::Symbolic(price)),
+                "step {bit}"
+            );
+            price = well_sorted(pool.ite(taken, step, price));
+        }
+        let taken = bit_set(&mut pool, t, 1 << EXPONENT_STEPS);
+        let step = scaled(&mut pool, price, factor);
+        assert!(!exponent_step(
+            &pool,
+            taken,
+            Word::Symbolic(step),
+            Word::Symbolic(price)
+        ));
     }
 }

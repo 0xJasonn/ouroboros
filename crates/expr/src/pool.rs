@@ -1470,6 +1470,18 @@ impl ExprPool {
         if let Some(c) = self.bool_value(cond) {
             return Ok(if c { then } else { other });
         }
+        // Under `cond` an inner choice on `cond` takes its first arm, and otherwise its
+        // second: a merged `a && b` tests `a` once more inside the arm `a` chose.
+        if let &Node::Ite(inner, first, _) = self.node(then)
+            && inner == cond
+        {
+            return self.ite(cond, first, other);
+        }
+        if let &Node::Ite(inner, _, second) = self.node(other)
+            && inner == cond
+        {
+            return self.ite(cond, then, second);
+        }
         if then == other {
             return Ok(then);
         }

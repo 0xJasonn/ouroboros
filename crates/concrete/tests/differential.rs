@@ -929,6 +929,52 @@ fn a_create_sending_more_than_the_balance_fails() {
     assert_eq!(paid.nonces[0], 0);
 }
 
+/// argotorg/hevm#1297: a create the creator can't fund fails before the nonce goes up, even
+/// onto an occupied address, so the funded create after it goes to the same address and
+/// collides there.
+#[test]
+fn an_underfunded_create_onto_an_occupied_address_keeps_the_nonce() {
+    let init = returning(0x60, 1);
+    for (op, address) in [
+        (0xf0, TARGET.create(0)),
+        (0xf5, TARGET.create2_from_code([0; 32], &init)),
+    ] {
+        let setup = Setup {
+            accounts: vec![(address, U256::ZERO, 0, vec![0x5f])],
+            ..Setup::osaka()
+        };
+        let underfunded = CreateSite {
+            value: 2,
+            ..create(op, init.clone())
+        };
+        let code = create_code(&[underfunded, create(op, init.clone())], false);
+        let tx = Tx {
+            value: U256::from(1u8),
+            ..plain_tx(1_000_000)
+        };
+        let (run, paid) = checked(&code, &[], &tx, &setup);
+        assert_eq!([slot(&run, 0), slot(&run, 1)], [U256::ZERO; 2], "{op:#x}");
+        assert_eq!(paid.nonces[0], 1, "{op:#x}");
+    }
+}
+
+/// argotorg/hevm#1297: a CREATE2 whose initcode reverts leaves its destination warm, so
+/// EXTCODESIZE of it after costs 100, not 2600: the gas both interpreters charge is compared.
+#[test]
+fn a_create2_whose_initcode_reverts_leaves_its_destination_warm() {
+    // PUSH0 PUSH0 REVERT
+    let init = [0x5f, 0x5f, 0xfd];
+    let destination = TARGET.create2_from_code([0; 32], init);
+    // PUSH3 init PUSH0 MSTORE; CREATE2 of memory 29..32, salt 0, no value; PUSH0 SSTORE
+    let mut code = vec![0x62, 0x5f, 0x5f, 0xfd, 0x5f, 0x52];
+    code.extend([0x5f, 0x60, 0x03, 0x60, 0x1d, 0x5f, 0xf5, 0x5f, 0x55]);
+    // PUSH20 destination EXTCODESIZE PUSH1 1 SSTORE STOP
+    push_address(&mut code, destination);
+    code.extend([0x3b, 0x60, 0x01, 0x55, 0x00]);
+    let (run, _) = checked(&code, &[], &plain_tx(1_000_000), &Setup::osaka());
+    assert_eq!([slot(&run, 0), slot(&run, 1)], [U256::ZERO; 2]);
+}
+
 /// Each create runs code that creates a copy of itself, and stores what its own create
 /// pushed, plus one: 1024 creates succeed, and the one at depth 1025 fails. All but 1/64 of
 /// the gas at each level takes more gas than Osaka's cap allows (EIP-7825), so this runs at

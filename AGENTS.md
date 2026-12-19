@@ -83,6 +83,9 @@ encoding. Where the concrete interpreter must behave as the engine does rather t
   cargo-mutants.
 - Forge fixtures: a test contract under `crates/forge/tests/fixtures/basic/test/`, its verdicts
   asserted in `crates/forge/tests/fixture.rs`.
+- Solar results come from the Solar that ships with the latest stable forge from foundryup
+  (`forge build --use solar`), what forge users run, not a nightly Solar build: their codegen
+  differs.
 
 ## Performance
 

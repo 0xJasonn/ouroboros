@@ -150,7 +150,8 @@ impl View {
         facts: &mut impl Bounds,
     ) -> ExprId {
         let at = well_sorted(pool.bin(BinOp::Add, self.offset, index));
-        self.memory.byte_in(pool, at, self.memory.array, facts)
+        self.memory
+            .byte_in(pool, self.memory.chain.len(), at, self.memory.array, facts)
     }
 
     /// Byte `index` of the data as calldata: zero at or past its size.
@@ -348,6 +349,7 @@ impl Memory {
     /// The word at `offset`, which an expansion must already cover. At an offset with a
     /// few values this is a choice between whole words, which the branch checker decides
     /// as it does any other `ite`, where bytes chosen one at a time would each need it.
+    /// At any other symbolic offset it is one walk of the chain for the whole word.
     pub(crate) fn read_word(
         &mut self,
         pool: &mut ExprPool,
@@ -355,6 +357,11 @@ impl Memory {
         facts: &mut impl Bounds,
     ) -> Word {
         let Some(values) = offsets(pool, offset) else {
+            if let Word::Symbolic(at) = offset {
+                let base = self.array(pool);
+                let read = self.word_in(pool, at, base, facts);
+                return Word::from_expr(pool, read);
+            }
             let bytes = self.read(pool, offset, 32, facts);
             return word::from_bytes(pool, &bytes);
         };
@@ -618,21 +625,21 @@ impl Memory {
     /// The byte at `index`, a word, as an 8-bit expression.
     fn byte_at(&mut self, pool: &mut ExprPool, index: ExprId, facts: &mut impl Bounds) -> ExprId {
         let base = self.base_array(pool, index);
-        self.byte_in(pool, index, base, facts)
+        self.byte_in(pool, self.chain.len(), index, base, facts)
     }
 
-    /// The byte at `index`, with `base` the base as an array if the read needs it. Walks
-    /// the chain from the newest write with an explicit stack: a copy from memory reads
-    /// an older state at another index, and a memo keeps shared reads from being built
-    /// twice.
+    /// The byte at `index` in the state of the first `top` writes, with `base` the base as
+    /// an array if the read needs it. Walks the chain from the newest of them with an
+    /// explicit stack: a copy from memory reads an older state at another index, and a
+    /// memo keeps shared reads from being built twice.
     fn byte_in(
         &self,
         pool: &mut ExprPool,
+        top: usize,
         index: ExprId,
         base: Option<ExprId>,
         facts: &mut impl Bounds,
     ) -> ExprId {
-        let top = self.chain.len();
         let mut memo: FxHashMap<(usize, ExprId), ExprId> = FxHashMap::default();
         let mut stack = vec![(top, index)];
         while let Some(&(len, index)) = stack.last() {
@@ -727,6 +734,124 @@ impl Memory {
         byte
     }
 
+    /// The word at the symbolic `offset`, in one walk of the chain from the newest write
+    /// where a read of 32 bytes would walk it 32 times. A write the path keeps clear of
+    /// the word is passed; one it places exactly over the word ends the walk; any other
+    /// becomes one word-level merge over what lies below it. Only a copy that may cover
+    /// part of the word falls back to bytes, and only for the writes from it down.
+    fn word_in(
+        &self,
+        pool: &mut ExprPool,
+        offset: ExprId,
+        base: ExprId,
+        facts: &mut impl Bounds,
+    ) -> ExprId {
+        let mut layers = Vec::new();
+        let mut offset = offset;
+        let mut len = self.chain.len();
+        let below = loop {
+            let Some((position, write)) = len
+                .checked_sub(1)
+                .and_then(|position| Some((position, self.chain.get(position)?.clone())))
+            else {
+                break self.bytes_from(pool, 0, offset, base, facts);
+            };
+            len = position;
+            match write {
+                Write::Word { offset: at, value } => {
+                    let same = well_sorted(pool.eq(offset, at));
+                    if decide(pool, facts, same) == Some(true) {
+                        break value;
+                    }
+                    let past = well_sorted(pool.bin(BinOp::Sub, offset, at));
+                    // Within the memory limit nothing wraps, so the words share a byte
+                    // exactly when `offset - at` is in (-32, 32).
+                    let shifted = word_const(pool, 31);
+                    let shifted = well_sorted(pool.bin(BinOp::Add, past, shifted));
+                    let span = word_const(pool, 63);
+                    let overlap = well_sorted(pool.ult(shifted, span));
+                    if decide(pool, facts, overlap) == Some(false) {
+                        continue;
+                    }
+                    layers.push(Layer::Word { past, value });
+                }
+                Write::Byte { offset: at, value } => {
+                    let ahead = well_sorted(pool.bin(BinOp::Sub, at, offset));
+                    let thirty_two = word_const(pool, 32);
+                    let inside = well_sorted(pool.ult(ahead, thirty_two));
+                    if decide(pool, facts, inside) == Some(false) {
+                        continue;
+                    }
+                    layers.push(Layer::Byte { ahead, value });
+                }
+                Write::Copy {
+                    dst,
+                    size,
+                    src,
+                    source,
+                } => {
+                    let into = well_sorted(pool.bin(BinOp::Sub, offset, dst));
+                    let thirty_two = word_const(pool, 32);
+                    let end = well_sorted(pool.bin(BinOp::Add, into, thirty_two));
+                    let past_size = well_sorted(pool.ult(size, end));
+                    let starts_in = well_sorted(pool.ult(into, size));
+                    let not_past = well_sorted(pool.not(past_size));
+                    let covers = well_sorted(pool.and(starts_in, not_past));
+                    if decide(pool, facts, covers) == Some(true) {
+                        let from = well_sorted(pool.bin(BinOp::Add, src, into));
+                        match source {
+                            Source::Memory => {
+                                offset = from;
+                                continue;
+                            }
+                            Source::Array { array, size } => {
+                                break word_from(pool, from, |pool, at| {
+                                    array_byte(pool, array, size, src, at)
+                                });
+                            }
+                            Source::Returned(returned) => {
+                                break word_from(pool, from, |pool, at| {
+                                    returned.byte(pool, at, facts)
+                                });
+                            }
+                            Source::Passed(input) => {
+                                break word_from(pool, from, |pool, at| {
+                                    input.byte_or_zero(pool, at, facts)
+                                });
+                            }
+                        }
+                    }
+                    let ahead = well_sorted(pool.bin(BinOp::Sub, dst, offset));
+                    let starts_ahead = well_sorted(pool.ult(ahead, thirty_two));
+                    let overlap = well_sorted(pool.or(starts_in, starts_ahead));
+                    if decide(pool, facts, overlap) == Some(false) {
+                        continue;
+                    }
+                    break self.bytes_from(pool, position + 1, offset, base, facts);
+                }
+            }
+        };
+        let mut word = below;
+        for layer in layers.into_iter().rev() {
+            word = layer.over(pool, word);
+        }
+        word
+    }
+
+    /// The 32 bytes at `offset` in the state of the first `top` writes, as a word.
+    fn bytes_from(
+        &self,
+        pool: &mut ExprPool,
+        top: usize,
+        offset: ExprId,
+        base: ExprId,
+        facts: &mut impl Bounds,
+    ) -> ExprId {
+        word_from(pool, offset, |pool, at| {
+            self.byte_in(pool, top, at, Some(base), facts)
+        })
+    }
+
     /// The base as an array, if a read at `index` needs one: only a symbolic index does.
     fn base_array(&mut self, pool: &mut ExprPool, index: ExprId) -> Option<ExprId> {
         if pool.const_value(index).is_some() && !self.symbolic_reads {
@@ -754,6 +879,97 @@ impl Memory {
         self.array = Some(array);
         array
     }
+}
+
+/// A write a word read can't place clear of the word or exactly over it, kept to merge
+/// over the word below it.
+enum Layer {
+    /// A word stored `past` bytes before the read's offset, in (-32, 32) where it overlaps.
+    Word { past: ExprId, value: ExprId },
+    /// A byte stored `ahead` bytes after the read's offset, below 32 where it is inside.
+    Byte { ahead: ExprId, value: ExprId },
+}
+
+impl Layer {
+    /// The word read through this write, over `below`, the word read without it.
+    fn over(&self, pool: &mut ExprPool, below: ExprId) -> ExprId {
+        let thirty_two = word_const(pool, 32);
+        match *self {
+            Layer::Word { past, value } => {
+                // Offsets the path keeps 32-aligned overlap only where they are equal.
+                if pool.known_zero(past, 4, 0) {
+                    let zero = word_const(pool, 0);
+                    let same = well_sorted(pool.eq(past, zero));
+                    return well_sorted(pool.ite(same, value, below));
+                }
+                // The read starts `past` bytes into the stored word: its first bytes are
+                // the stored word's last, its last `past` bytes are below's.
+                let later = merge(pool, BinOp::Shl, past, value, below);
+                let zero = word_const(pool, 0);
+                let ahead = well_sorted(pool.bin(BinOp::Sub, zero, past));
+                // The stored word starts `ahead` bytes into the read.
+                let earlier = merge(pool, BinOp::Shr, ahead, value, below);
+                let is_later = well_sorted(pool.ult(past, thirty_two));
+                let is_earlier = well_sorted(pool.ult(ahead, thirty_two));
+                let either = well_sorted(pool.ite(is_earlier, earlier, below));
+                well_sorted(pool.ite(is_later, later, either))
+            }
+            Layer::Byte { ahead, value } => {
+                let thirty_one = word_const(pool, 31);
+                let from_low = well_sorted(pool.bin(BinOp::Sub, thirty_one, ahead));
+                let byte = well_sorted(pool.zero_extend(248, value));
+                let ff = word_const(pool, 0xff);
+                let three = word_const(pool, 3);
+                let bits = well_sorted(pool.bin(BinOp::Shl, three, from_low));
+                let placed = well_sorted(pool.bin(BinOp::Shl, bits, byte));
+                let slot = well_sorted(pool.bin(BinOp::Shl, bits, ff));
+                let cleared = well_sorted(pool.bv_not(slot));
+                let kept = well_sorted(pool.bin(BinOp::And, below, cleared));
+                let merged = well_sorted(pool.bin(BinOp::Or, kept, placed));
+                let inside = well_sorted(pool.ult(ahead, thirty_two));
+                well_sorted(pool.ite(inside, merged, below))
+            }
+        }
+    }
+}
+
+/// `value` moved `bytes` bytes by `shift`, with `below`'s bytes where it moved out of
+/// the word; `bytes` is below 32 wherever the result is used.
+fn merge(pool: &mut ExprPool, shift: BinOp, bytes: ExprId, value: ExprId, below: ExprId) -> ExprId {
+    let three = word_const(pool, 3);
+    let bits = well_sorted(pool.bin(BinOp::Shl, three, bytes));
+    let moved = well_sorted(pool.bin(shift, bits, value));
+    let all = pool.word(U256::MAX);
+    let mask = well_sorted(pool.bin(shift, bits, all));
+    let cleared = well_sorted(pool.bv_not(mask));
+    let kept = well_sorted(pool.bin(BinOp::And, below, cleared));
+    well_sorted(pool.bin(BinOp::Or, moved, kept))
+}
+
+/// The word of the 32 bytes `byte` gives at `offset` and after, first byte highest.
+fn word_from(
+    pool: &mut ExprPool,
+    offset: ExprId,
+    mut byte: impl FnMut(&mut ExprPool, ExprId) -> ExprId,
+) -> ExprId {
+    let bytes: Vec<Byte> = (0..32u8)
+        .map(|i| {
+            let delta = word_const(pool, i.into());
+            let at = well_sorted(pool.bin(BinOp::Add, offset, delta));
+            let read = byte(pool, at);
+            word::byte_of(pool, read)
+        })
+        .collect();
+    word::from_bytes(pool, &bytes).expr(pool)
+}
+
+/// `cond`'s value if it folds or the path decides it.
+fn decide(pool: &ExprPool, facts: &mut impl Bounds, cond: ExprId) -> Option<bool> {
+    pool.bool_value(cond).or_else(|| facts.truth(pool, cond))
+}
+
+fn word_const(pool: &mut ExprPool, value: u64) -> ExprId {
+    pool.word(U256::from(value))
 }
 
 /// What a write holds at an index it covers.
@@ -905,6 +1121,7 @@ mod tests {
     use super::*;
     use crate::alias::{NoFacts, PathFacts};
     use ouroboros_expr::{Evaluator, Model, Sort, Value};
+    use proptest::prelude::*;
 
     fn word(value: u64) -> Word {
         Word::Concrete(U256::from(value))
@@ -1112,5 +1329,216 @@ mod tests {
         let index = pool.word(U256::from(45u8));
         assert_eq!(memory.next_write(&pool, top, index), Some(top - 1));
         assert_eq!(memory.next_write(&pool, top - 1, index), Some(2));
+    }
+
+    /// Two words stored at symbolic offsets the path keeps in ranges apart: a read at
+    /// either is the word stored there, with no choice, though the offsets alone can't
+    /// tell the writes apart.
+    #[test]
+    fn a_read_at_a_symbolic_offset_the_path_separates_is_exact() {
+        let mut pool = ExprPool::new();
+        let mut memory = Memory::default();
+        memory
+            .expand(MemSize(0), MemSize(0x400), MemSize(1 << 12))
+            .unwrap();
+        let x = pool.fresh_var("x", Sort::BitVec(Width::WORD));
+        let y = pool.fresh_var("y", Sort::BitVec(Width::WORD));
+        memory.store_word(&mut pool, Word::Symbolic(x), word(7));
+        memory.store_word(&mut pool, Word::Symbolic(y), word(9));
+        let below = |pool: &mut ExprPool, a: ExprId, b: u64| {
+            let b = pool.word(U256::from(b));
+            pool.ult(a, b).unwrap()
+        };
+        let x_low = below(&mut pool, x, 0x100);
+        let y_low = below(&mut pool, y, 0x120);
+        let y_high = pool.not(y_low).unwrap();
+        let y_top = below(&mut pool, y, 0x200);
+        let path = [x_low, y_high, y_top];
+        let at_x = memory.read_word(&mut pool, Word::Symbolic(x), &mut PathFacts::new(&path));
+        assert_eq!(at_x, word(7));
+        let at_y = memory.read_word(&mut pool, Word::Symbolic(y), &mut PathFacts::new(&path));
+        assert_eq!(at_y, word(9));
+        let alone = memory.read_word(&mut pool, Word::Symbolic(x), &mut NoFacts);
+        assert!(
+            alone.concrete().is_none(),
+            "without the path, y may overlap x"
+        );
+    }
+
+    #[test]
+    fn a_symbolic_word_read_back_where_it_was_written_is_itself() {
+        let mut pool = ExprPool::new();
+        let mut memory = Memory::default();
+        memory
+            .expand(MemSize(0), MemSize(0x400), MemSize(1 << 12))
+            .unwrap();
+        let x = pool.fresh_var("x", Sort::BitVec(Width::WORD));
+        let v = pool.fresh_var("v", Sort::BitVec(Width::WORD));
+        memory.store_word(&mut pool, Word::Symbolic(x), Word::Symbolic(v));
+        let read = memory.read_word(&mut pool, Word::Symbolic(x), &mut NoFacts);
+        assert_eq!(read, Word::Symbolic(v), "not 32 bytes of v joined again");
+    }
+
+    /// Where a write or read lands: a constant, or `x` or `y` plus a constant.
+    #[derive(Clone, Copy, Debug)]
+    enum At {
+        Fixed(u8),
+        X(u8),
+        Y(u8),
+    }
+
+    /// One write of a random chain.
+    #[derive(Clone, Debug)]
+    enum Op {
+        Word(At, Option<u64>),
+        Byte(At, Option<u8>),
+        /// A copy within memory: to, from, and a size that is `s` if `None`.
+        Copy(At, At, Option<u8>),
+    }
+
+    fn at() -> impl Strategy<Value = At> {
+        prop_oneof![
+            (0u8..96).prop_map(At::Fixed),
+            (0u8..64).prop_map(At::X),
+            (0u8..64).prop_map(At::Y),
+        ]
+    }
+
+    fn op() -> impl Strategy<Value = Op> {
+        prop_oneof![
+            3 => (at(), prop::option::of(any::<u64>())).prop_map(|(a, v)| Op::Word(a, v)),
+            1 => (at(), prop::option::of(any::<u8>())).prop_map(|(a, v)| Op::Byte(a, v)),
+            1 => (at(), at(), prop::option::of(0u8..64)).prop_map(|(d, s, n)| Op::Copy(d, s, n)),
+        ]
+    }
+
+    /// The variables a random chain reads: `x`, `y`, a copy size `s`, and one value
+    /// per symbolic write.
+    struct Vars {
+        x: ExprId,
+        y: ExprId,
+        s: ExprId,
+        values: Vec<ExprId>,
+    }
+
+    fn place(pool: &mut ExprPool, vars: &Vars, at: At) -> Word {
+        let (base, k) = match at {
+            At::Fixed(k) => return word(k.into()),
+            At::X(k) => (vars.x, k),
+            At::Y(k) => (vars.y, k),
+        };
+        let k = pool.word(U256::from(k));
+        Word::Symbolic(well_sorted(pool.bin(BinOp::Add, base, k)))
+    }
+
+    /// Memory after `ops`, every write going in the chain.
+    fn chain_of(pool: &mut ExprPool, ops: &[Op]) -> (Memory, Vars) {
+        let mut memory = Memory::default();
+        memory
+            .expand(MemSize(0), MemSize(512), MemSize(1 << 12))
+            .unwrap();
+        memory.write_concrete(
+            MemSize(0),
+            &(0..=255u8).cycle().take(512).collect::<Vec<_>>(),
+        );
+        let mut vars = Vars {
+            x: pool.fresh_var("x", Sort::BitVec(Width::WORD)),
+            y: pool.fresh_var("y", Sort::BitVec(Width::WORD)),
+            s: pool.fresh_var("s", Sort::BitVec(Width::WORD)),
+            values: Vec::new(),
+        };
+        // Starts the chain, so every write below is in it.
+        let start = Word::Symbolic(vars.x);
+        let zero = word(0);
+        memory.copy_chained(pool, start, zero, zero, Source::Memory);
+        for op in ops {
+            match *op {
+                Op::Word(at, value) => {
+                    let at = place(pool, &vars, at);
+                    let value = if let Some(v) = value {
+                        word(v)
+                    } else {
+                        let v = pool.fresh_var("v", Sort::BitVec(Width::WORD));
+                        vars.values.push(v);
+                        Word::Symbolic(v)
+                    };
+                    memory.store_word(pool, at, value);
+                }
+                Op::Byte(at, value) => {
+                    let at = place(pool, &vars, at);
+                    let value = if let Some(v) = value {
+                        Byte::Concrete(v)
+                    } else {
+                        let v = pool.fresh_var("b", Sort::BitVec(Width::BYTE));
+                        vars.values.push(v);
+                        Byte::Symbolic(v)
+                    };
+                    memory.store_byte(pool, at, value);
+                }
+                Op::Copy(dst, src, size) => {
+                    let (dst, src) = (place(pool, &vars, dst), place(pool, &vars, src));
+                    let size = size.map_or(Word::Symbolic(vars.s), |n| word(n.into()));
+                    memory.copy_chained(pool, dst, size, src, Source::Memory);
+                }
+            }
+        }
+        (memory, vars)
+    }
+
+    fn eval(pool: &ExprPool, model: &Model, id: ExprId) -> U256 {
+        let Value::Bv { value, width: _ } = Evaluator::new(pool, model).eval(id) else {
+            panic!("a word evaluates to a bitvector");
+        };
+        value
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        /// The one-walk word read is the 32 bytes read one at a time, whatever the chain
+        /// and wherever the variables put its writes.
+        #[test]
+        fn a_word_read_in_one_walk_is_its_bytes(
+            ops in prop::collection::vec(op(), 0..8),
+            read in at(),
+            values in prop::collection::vec((0u64..128, 0u64..128, 0u64..64), 4),
+            words in prop::collection::vec(any::<u64>(), 8),
+        ) {
+            let mut pool = ExprPool::new();
+            let (mut memory, vars) = chain_of(&mut pool, &ops);
+            let offset = match read {
+                At::Fixed(k) => {
+                    let x = pool.word(U256::from(k));
+                    Word::Symbolic(well_sorted(pool.bin(BinOp::Add, vars.y, x)))
+                }
+                At::X(_) | At::Y(_) => place(&mut pool, &vars, read),
+            };
+            let one_walk = memory.read_word(&mut pool, offset, &mut NoFacts).expr(&mut pool);
+            let bytes = memory.read(&mut pool, offset, 32, &mut NoFacts);
+            let by_bytes = word::from_bytes(&mut pool, &bytes).expr(&mut pool);
+            for &(x, y, s) in &values {
+                let mut model = Model::new();
+                let var = |id| pool.free_vars(id).into_iter().next().unwrap();
+                model.assign(&pool, var(vars.x), Value::word(U256::from(x))).unwrap();
+                model.assign(&pool, var(vars.y), Value::word(U256::from(y))).unwrap();
+                model.assign(&pool, var(vars.s), Value::word(U256::from(s))).unwrap();
+                for (&v, &w) in vars.values.iter().zip(words.iter().cycle()) {
+                    let value = if pool.sort(v) == Sort::BitVec(Width::BYTE) {
+                        Value::Bv {
+                            value: U256::from(w & 0xff),
+                            width: Width::BYTE,
+                        }
+                    } else {
+                        Value::word(U256::from(w) << 100usize | U256::from(w))
+                    };
+                    model.assign(&pool, var(v), value).unwrap();
+                }
+                prop_assert_eq!(
+                    eval(&pool, &model, one_walk),
+                    eval(&pool, &model, by_bytes),
+                    "x {} y {} s {}", x, y, s
+                );
+            }
+        }
     }
 }

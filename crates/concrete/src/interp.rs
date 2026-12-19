@@ -4180,15 +4180,10 @@ impl<R: Recorder> Interp<'_, R> {
                         halt!(Halt::OutOfGas);
                     }
                     // `LOG` takes its topics only after paying for its data (evm2's
-                    // `log_common`). `CREATE2` takes its salt only after paying for its
-                    // initcode, as revm's `create` did: evm2's `create_with` pops it with the
-                    // other operands, so a three-word stack halts there, not followed yet.
-                    let need = if frame.is_static {
-                        need
-                    } else if inst.op == Op::Log {
+                    // `log_common`). `CREATE2` needs its salt at once: evm2's `prepare_create`
+                    // pops it with the other operands, before the size or any gas.
+                    let need = if !frame.is_static && inst.op == Op::Log {
                         need.min(2)
-                    } else if inst.op == Op::Create2 {
-                        need.min(3)
                     } else {
                         need
                     };
@@ -4634,10 +4629,10 @@ impl<R: Recorder> Interp<'_, R> {
                     });
                 }
                 Op::Invalid => halt!(Halt::InvalidOpcode(u8::try_from(inst.arg).unwrap_or(0xfe))),
-                // evm2's order (`create_with`): the static check, the operands, the initcode's
-                // limit and cost (EIP-3860), memory, the hash, then 63/64 of what is left
-                // (EIP-150) goes to the initcode. The salt is popped after memory, as revm did;
-                // evm2 pops it with the operands (see the stack check above).
+                // evm2's order (`prepare_create`): the static check, the operands, the
+                // initcode's limit and cost (EIP-3860), memory, the hash, then 63/64 of what is
+                // left (EIP-150) goes to the initcode. The stack check above already asked for
+                // the salt, so popping it here instead changes nothing.
                 Op::Create | Op::Create2 => {
                     no_writes!();
                     let (value, offset, size) = (pop!(), pop!(), pop!());
@@ -4652,10 +4647,6 @@ impl<R: Recorder> Interp<'_, R> {
                     }
                     let init = mem!(offset, size);
                     let salt = if inst.op == Op::Create2 {
-                        // The careful loop let `CREATE2` start with three items.
-                        if CAREFUL && sp == 0 {
-                            halt!(Halt::StackUnderflow);
-                        }
                         let salt = pop!();
                         charge!(CREATE + KECCAK_WORD * words(n));
                         Some(salt)

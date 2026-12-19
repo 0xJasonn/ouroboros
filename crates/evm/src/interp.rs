@@ -5347,6 +5347,11 @@ impl Machine {
             Err(cond) => return Ok(Next::Split { cond }),
         };
         self.writable()?;
+        // evm2's `prepare_create` pops CREATE2's salt with the other operands, before the
+        // size or any gas.
+        if matches!(kind, CreateKind::Create2) && self.frame.stack.len() < 4 {
+            return Err(Exit::Halt(Halt::StackUnderflow));
+        }
         // Where a CREATE2 deploys may be an account already, which splits the path before
         // anything is popped.
         let target = match (kind, self.peek(1), self.peek(2), self.peek(3)) {

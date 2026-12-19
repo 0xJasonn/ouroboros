@@ -312,9 +312,30 @@ impl<'p> Normal<'p> {
                 return Poly::term(monomial, c.wrapping_mul(d));
             }
         }
-        let (x, y) = (self.build(p), self.build(q));
+        // A factor `k + d * flag` is multiplied as the choice `flag ? k + d : k` it was
+        // read from: a product of choices between constants stays one the solvers take
+        // apart arm by arm, where a product of sums does not.
+        let x = self.choice(p).unwrap_or_else(|| self.build(p));
+        let y = self.choice(q).unwrap_or_else(|| self.build(q));
         let product = self.raw(BinOp::Mul, x, y);
         Poly::atom(product)
+    }
+
+    /// `k + d * flag` as the choice `c ? k + d : k`, for the flag `c ? 1 : 0`.
+    fn choice(&mut self, p: &Poly) -> Option<ExprId> {
+        let &[(ref monomial, d)] = p.terms() else {
+            return None;
+        };
+        let flag = monomial.single()?;
+        let &Node::Ite(cond, _, _) = self.pool.node(flag) else {
+            return None;
+        };
+        if !self.is_flag(flag) {
+            return None;
+        }
+        let yes = self.pool.word(p.constant.wrapping_add(d));
+        let no = self.pool.word(p.constant);
+        self.pool.ite(cond, yes, no).ok()
     }
 
     /// The normal form of an equation between words: `x - y == 0` with the idiom laws
@@ -325,6 +346,9 @@ impl<'p> Normal<'p> {
         let difference = self.laws(difference)?;
         if let Some(check) = self.product_check(&difference)? {
             return Ok(check);
+        }
+        if let Some(order) = self.quotient_equation(&difference)? {
+            return Ok(order);
         }
         let Some(&(_, leading)) = difference.terms.first() else {
             return Ok(self.pool.bool_const(difference.constant.is_zero()));
@@ -364,6 +388,36 @@ impl<'p> Normal<'p> {
             return Ok(folded);
         }
         Ok(self.pool.intern(Node::Eq(left, right), Sort::Bool))
+    }
+
+    /// `c * (x / b) + k == 0` with `c` odd: the quotient equals the constant `t = -k / c`
+    /// exactly when it is neither below nor above it, two orders without the division. Solar
+    /// writes `q != 0` where solc writes `0 < q`, and both meet here.
+    fn quotient_equation(&mut self, difference: &Poly) -> Result<Option<ExprId>, SortError> {
+        let &[(ref monomial, coefficient)] = difference.terms() else {
+            return Ok(None);
+        };
+        let Some(quotient) = monomial.single() else {
+            return Ok(None);
+        };
+        if !coefficient.bit(0) || !matches!(self.pool.node(quotient), Node::Bin(BinOp::Div, _, _)) {
+            return Ok(None);
+        }
+        let target = self.pool.word(
+            difference
+                .constant
+                .wrapping_neg()
+                .wrapping_mul(inverse(coefficient)),
+        );
+        let (Some(below), Some(above)) = (
+            self.ratio_order(quotient, target)?,
+            self.ratio_order(target, quotient)?,
+        ) else {
+            return Ok(None);
+        };
+        let not_below = self.pool.not(below)?;
+        let not_above = self.pool.not(above)?;
+        self.pool.and(not_below, not_above).map(Some)
     }
 
     fn visit(&mut self, id: ExprId) -> Result<ExprId, SortError> {
@@ -447,12 +501,28 @@ impl<'p> Normal<'p> {
                     .scaled(U256::MAX)
                     .plus(&Poly::constant(U256::MAX)),
             ),
+            // Arms a constant `d` apart are `no + d * flag`: the pool folds a flag's
+            // multiple into the sum beside it, `k + d * (c ? 1 : 0)` into `c ? k + d : k`,
+            // and this takes it apart again so every spelling meets.
+            Node::Ite(cond, yes, no) => {
+                let apart = child(self, yes).minus(&child(self, no));
+                if !apart.terms().is_empty() || self.is_flag(id) {
+                    return None;
+                }
+                let cond = self.normal_of(cond).unwrap_or(cond);
+                let one = self.pool.word(U256::from(1u8));
+                let zero = self.pool.word(U256::ZERO);
+                let flag = self.pool.ite(cond, one, zero).ok()?;
+                if !self.is_flag(flag) {
+                    return None;
+                }
+                Some(child(self, no).plus(&Poly::term(Monomial::atom(flag), apart.constant)))
+            }
             Node::Bool(_)
             | Node::Var(_)
             | Node::Not(_)
             | Node::And(_, _)
             | Node::Or(_, _)
-            | Node::Ite(_, _, _)
             | Node::Eq(_, _)
             | Node::Ult(_, _)
             | Node::Slt(_, _)

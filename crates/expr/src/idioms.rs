@@ -176,7 +176,11 @@ impl Normal<'_> {
     /// for a constant `d`, as a comparison without the division. A quotient by 0 is 0 and by
     /// 1 is `x`; past those it is at most `MAX / 2`, and the comparison becomes thresholds on
     /// the quotient itself.
-    fn ratio_order(&mut self, lhs: ExprId, rhs: ExprId) -> Result<Option<ExprId>, SortError> {
+    pub(crate) fn ratio_order(
+        &mut self,
+        lhs: ExprId,
+        rhs: ExprId,
+    ) -> Result<Option<ExprId>, SortError> {
         let (side, bound, below) = match (self.pool.const_value(lhs), self.pool.const_value(rhs)) {
             (None, Some(bound)) => (lhs, bound, true),
             (Some(bound), None) => (rhs, bound, false),

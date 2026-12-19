@@ -41,7 +41,8 @@ enum W {
     /// `concat(extract(127, 0, a), extract(127, 0, b))`.
     Halves(Box<W>, Box<W>),
     /// A word concatenated byte by byte, most significant first: byte `i` is byte `i` of
-    /// `x` if `picks[i]` is 0, of `y` if it is 1, and zero otherwise.
+    /// `x` if `picks[i]` is 0 or 3, of `y` if it is 1 or 4, and zero otherwise; 3 and 4
+    /// spell it as memory does, the low byte of `byte(i, _)`.
     Bytes {
         x: Box<W>,
         y: Box<W>,
@@ -176,7 +177,7 @@ fn word_ast() -> impl Strategy<Value = W> {
                 x: bx(x),
             }),
             1 => (inner.clone(), inner.clone()).prop_map(move |(x, y)| W::Halves(bx(x), bx(y))),
-            1 => (inner.clone(), inner.clone(), prop::array::uniform32(0u8..3))
+            1 => (inner.clone(), inner.clone(), prop::array::uniform32(0u8..5))
                 .prop_map(move |(x, y, picks)| W::Bytes { x: bx(x), y: bx(y), picks }),
             1 => (prop::sample::select(NARROW_OPS.to_vec()), inner.clone(), inner.clone())
                 .prop_map(move |(op, x, y)| W::Narrow(op, bx(x), bx(y))),
@@ -560,6 +561,110 @@ fn wide_ast() -> impl Strategy<Value = W> {
         })
 }
 
+/// The forms Solar writes where solc writes another, each with near misses: `0 < x >> k`,
+/// `(x << k) >> j`, `t + x * flag` (with `x` as `u - t`, Solar's branchless choice), `x % m`,
+/// sign extension over masks and choices of masked words, and two constant shifts in a row.
+fn solar_ast() -> impl Strategy<Value = W> {
+    let bx = |w: W| Box::new(w);
+    let var = || (0u8..3).prop_map(W::Var);
+    let shift = || (0u16..300).prop_map(|k| W::Const(U256::from(k)));
+    let mask = || {
+        prop_oneof![
+            (0u16..=256).prop_map(|bits| W::Const(if bits >= 256 {
+                U256::MAX
+            } else {
+                (U256::from(1u8) << bits) - U256::from(1u8)
+            })),
+            (0u16..256).prop_map(|k| W::Const(U256::MAX << k)),
+            (0u16..256).prop_map(|k| W::Const(U256::from(1u8) << k)),
+            word().prop_map(W::Const),
+            var(),
+        ]
+    };
+    let flag = (var(), var(), any::<bool>()).prop_map(move |(a, b, flip)| {
+        let (t, e) = if flip { (0u8, 1u8) } else { (1, 0) };
+        W::Ite(
+            Box::new(B::Ult(a, b)),
+            bx(W::Const(U256::from(t))),
+            bx(W::Const(U256::from(e))),
+        )
+    });
+    (
+        (var(), var(), var()),
+        (shift(), shift()),
+        (mask(), mask()),
+        flag,
+        0u16..34,
+        0u8..8,
+        (any::<bool>(), any::<bool>()),
+    )
+        .prop_map(
+            move |((x, y, t), (k, j), (m, n), flag, byte, shape, (flip, same))| {
+                let bin = |op, a: W, b: W| W::Bin(op, bx(a), bx(b));
+                let order = |a: W, b: W| if flip { (b, a) } else { (a, b) };
+                let byte = W::Const(U256::from(byte));
+                match shape {
+                    // `x` near `2^k`, where `0 < x >> k` turns, or anywhere.
+                    0 => {
+                        let x = match (&k, same) {
+                            (W::Const(k), true) if *k < U256::from(256u16) => {
+                                let edge = (U256::from(1u8) << k.to::<usize>()) - U256::from(1u8);
+                                bin(
+                                    BinOp::Add,
+                                    W::Const(edge),
+                                    bin(BinOp::And, x, W::Const(U256::from(3u8))),
+                                )
+                            }
+                            _ => x,
+                        };
+                        W::FromBool(Box::new(B::Ult(
+                            W::Const(U256::ZERO),
+                            bin(BinOp::Shr, k, x),
+                        )))
+                    }
+                    1 => {
+                        let inner = if same { k.clone() } else { j };
+                        bin(BinOp::Shr, k, bin(BinOp::Shl, inner, x))
+                    }
+                    2 => {
+                        let delta = if same {
+                            bin(BinOp::Sub, y, t.clone())
+                        } else {
+                            y
+                        };
+                        let (a, b) = order(delta, flag);
+                        let (p, q) = order(t, bin(BinOp::Mul, a, b));
+                        bin(BinOp::Add, p, q)
+                    }
+                    3 => bin(BinOp::Mod, x, m),
+                    4 => {
+                        let (a, b) = order(m, x);
+                        bin(BinOp::SignExtend, byte, bin(BinOp::And, a, b))
+                    }
+                    5 => {
+                        let (a, b) = order(m, x);
+                        let (c, d) = order(n, y);
+                        let choice = W::Ite(
+                            Box::new(B::Ult(t, a.clone())),
+                            bx(bin(BinOp::And, a, b)),
+                            bx(bin(BinOp::And, c, d)),
+                        );
+                        bin(BinOp::SignExtend, byte, choice)
+                    }
+                    6 => {
+                        let outer = if flip { BinOp::Shl } else { BinOp::Shr };
+                        let inner = if same { outer } else { BinOp::Shl };
+                        bin(outer, k, bin(inner, j, x))
+                    }
+                    _ => W::FromBool(Box::new(B::Ult(
+                        W::Const(U256::ZERO),
+                        bin(BinOp::And, x, m),
+                    ))),
+                }
+            },
+        )
+}
+
 /// Concrete inputs: three word variables, the array `mem`, and a few points of `f`.
 #[derive(Debug, Clone)]
 struct Env {
@@ -635,8 +740,8 @@ impl Reference<'_> {
                     .zip(x.to_be_bytes::<32>().into_iter().zip(y.to_be_bytes::<32>()))
                 {
                     *slot = match pick {
-                        0 => x,
-                        1 => y,
+                        0 | 3 => x,
+                        1 | 4 => y,
                         _ => 0,
                     };
                 }
@@ -764,6 +869,12 @@ impl Builder<'_> {
                     let byte = match pick {
                         0 => self.pool.extract(hi, hi - 7, x).unwrap(),
                         1 => self.pool.extract(hi, hi - 7, y).unwrap(),
+                        3 | 4 => {
+                            let index = self.pool.word(U256::from(i));
+                            let value = if *pick == 3 { x } else { y };
+                            let picked = self.pool.bin(BinOp::Byte, index, value).unwrap();
+                            self.pool.extract(7, 0, picked).unwrap()
+                        }
                         _ => zero,
                     };
                     word = Some(match word {
@@ -1024,6 +1135,17 @@ proptest! {
         let (vars, mem, fun) = setup(&mut pool);
         let mut builder = Builder { pool: &mut pool, vars, mem, fun };
         let id = builder.word(&ast);
+        let model = model(&pool, vars, mem, fun, &env);
+        prop_assert_eq!(eval(&pool, &model, id), Value::word(reference.word(&ast)));
+    }
+
+    #[test]
+    fn solar_forms_evaluate_like_the_tree(ast in solar_ast(), env in env()) {
+        let mut pool = ExprPool::new();
+        let (vars, mem, fun) = setup(&mut pool);
+        let mut builder = Builder { pool: &mut pool, vars, mem, fun };
+        let id = builder.word(&ast);
+        let reference = Reference { env: &env, fun: env.fun.iter().copied().collect() };
         let model = model(&pool, vars, mem, fun, &env);
         prop_assert_eq!(eval(&pool, &model, id), Value::word(reference.word(&ast)));
     }

@@ -1954,3 +1954,98 @@ fn a_hash_against_a_constant_is_left_to_the_query() {
         pool.node(same)
     );
 }
+
+/// Solar and solc write the same Uniswap TickMath arithmetic differently; each pair must
+/// become one term, or a differential test of the two builds forks on their equality.
+#[test]
+fn solar_and_solc_forms_meet() {
+    let mut pool = ExprPool::new();
+    let x = pool.var("x", WORD).unwrap();
+    let lo = pool.var("lo", WORD).unwrap();
+    let hi = pool.var("hi", WORD).unwrap();
+    let word = |pool: &mut ExprPool, v: U256| pool.word(v);
+    let zero = word(&mut pool, U256::ZERO);
+    let one = word(&mut pool, w(1));
+    let k128 = word(&mut pool, w(128));
+
+    // MSB step: `gt(r, 2^128 - 1)` against Solar's `lt(0, shr(128, r))`.
+    let below = word(&mut pool, U256::MAX >> 128);
+    let solc = pool.ult(below, x).unwrap();
+    let high = pool.bin(Shr, k128, x).unwrap();
+    let solar = pool.ult(zero, high).unwrap();
+    assert_eq!(solar, solc, "0 < x >> k is 2^k - 1 < x");
+
+    // `uint160(v)`: solc's mask against Solar's shifts.
+    let k96 = word(&mut pool, w(96));
+    let low160 = word(&mut pool, U256::MAX >> 96);
+    let solc = pool.bin(And, low160, x).unwrap();
+    let up = pool.bin(Shl, k96, x).unwrap();
+    let solar = pool.bin(Shr, k96, up).unwrap();
+    assert_eq!(solar, solc, "(x << k) >> k is a mask");
+
+    // `c ? hi : lo`: solc's choice against Solar's `lo + (hi - lo) * c`.
+    let c = pool.ult(lo, hi).unwrap();
+    let solc = pool.ite(c, hi, lo).unwrap();
+    let flag = pool.ite(c, one, zero).unwrap();
+    let delta = pool.bin(Sub, hi, lo).unwrap();
+    let scaled = pool.bin(Mul, delta, flag).unwrap();
+    let solar = pool.bin(Add, lo, scaled).unwrap();
+    assert_eq!(solar, solc, "a branchless choice is a choice");
+
+    // Rounding up: solc's `x % 2^32 == 0 ? 0 : 1` against Solar's `0 < x & (2^32 - 1)`.
+    let power = word(&mut pool, w(1) << 32);
+    let rem = pool.bin(Mod, x, power).unwrap();
+    let exact = pool.eq(zero, rem).unwrap();
+    let solc = pool.ite(exact, zero, one).unwrap();
+    let low32 = word(&mut pool, (w(1) << 32) - w(1));
+    let masked = pool.bin(And, x, low32).unwrap();
+    let above = pool.ult(zero, masked).unwrap();
+    let solar = pool.ite(above, one, zero).unwrap();
+    assert_eq!(
+        solar, solc,
+        "a remainder by 2^k is a mask, and 0 < y is y != 0"
+    );
+
+    // `int24(c ? hi : lo)`: Solar masks each arm to 24 bits before extending.
+    let two = word(&mut pool, w(2));
+    let low24 = word(&mut pool, w(0xff_ffff));
+    let choice = pool.ite(c, hi, lo).unwrap();
+    let solc = pool.bin(SignExtend, two, choice).unwrap();
+    let hi24 = pool.bin(And, low24, hi).unwrap();
+    let lo24 = pool.bin(And, low24, lo).unwrap();
+    let masked_choice = pool.ite(c, hi24, lo24).unwrap();
+    let solar = pool.bin(SignExtend, two, masked_choice).unwrap();
+    assert_eq!(
+        solar, solc,
+        "sign extension reads past no mask that keeps its bytes"
+    );
+
+    // log2's fraction step: solc's `shr(128, shr(127, r * r))` against Solar's `shr(255, ..)`.
+    let square = pool.bin(Mul, x, x).unwrap();
+    let k127 = word(&mut pool, w(127));
+    let k255 = word(&mut pool, w(255));
+    let inner = pool.bin(Shr, k127, square).unwrap();
+    let solc = pool.bin(Shr, k128, inner).unwrap();
+    let solar = pool.bin(Shr, k255, square).unwrap();
+    assert_eq!(solar, solc, "two shifts the same way are one");
+}
+
+/// The near misses keep their meaning: different shift amounts, a mask that drops a byte
+/// the extension reads, and shifts in opposite directions.
+#[test]
+fn solar_forms_near_misses_stay() {
+    let mut pool = ExprPool::new();
+    let x = pool.var("x", WORD).unwrap();
+    let k96 = pool.word(w(96));
+    let k95 = pool.word(w(95));
+    let up = pool.bin(Shl, k95, x).unwrap();
+    let down = pool.bin(Shr, k96, up).unwrap();
+    assert!(matches!(pool.node(down), Node::Bin(Shr, _, _)));
+    let two = pool.word(w(2));
+    let low16 = pool.word(w(0xffff));
+    let masked = pool.bin(And, low16, x).unwrap();
+    let extended = pool.bin(SignExtend, two, masked).unwrap();
+    assert!(matches!(pool.node(extended), &Node::Bin(SignExtend, _, m) if m == masked));
+    let back = pool.bin(Shl, k96, down).unwrap();
+    assert!(matches!(pool.node(back), Node::Bin(Shl, _, _)));
+}

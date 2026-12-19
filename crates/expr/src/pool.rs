@@ -322,6 +322,9 @@ const KNOWN_ZERO_DEPTH: u8 = 4;
 
 /// How far down [`ExprPool::known_bits`] looks: enough for solc's short `bytes` length,
 /// `and(shr(1, or(and(data, not(0xff)), length * 2)), 0x7f)`.
+/// How many levels of choices [`Pool::unmasked`] looks through.
+const UNMASK_DEPTH: u8 = 4;
+
 const KNOWN_BITS_DEPTH: u8 = 6;
 
 /// The most powers [`ExprPool::power_table`] lists for an odd base: as many as a byte exponent
@@ -1574,6 +1577,15 @@ impl ExprPool {
             if let Some(check) = self.overflow_check(k, other)? {
                 return Ok(check);
             }
+            // `c * flag == k` is the choice `flag ? c : 0` against `k`, which folds as the
+            // sum the flag's multiple was folded into, `flag ? k2 + c : k2`, does.
+            if let Some(choice) = self.as_choice(other)?
+                && self.constant_arms(choice).is_some()
+            {
+                let width = self.width_of(other)?;
+                let k = self.mk_const(k, width);
+                return self.eq(choice, k);
+            }
         }
         for (x, quotient) in [(a, b), (b, a)] {
             if let Some(check) = self.constant_overflow_check(x, quotient)? {
@@ -1879,6 +1891,21 @@ impl ExprPool {
         {
             return self.ult(a, y);
         }
+        // `0 < x >> k` is `2^k - 1 < x`: Solar compiles the MSB steps' `gt(r, 2^k - 1)`
+        // to the first, solc keeps the second, and one form lets the two meet.
+        if ca == Some(U256::ZERO)
+            && let &Node::Bin(BinOp::Shr, k, x) = self.node(b)
+            && let Some(k) = self.const_value(k).and_then(|k| usize::try_from(k).ok())
+            && k < 256
+        {
+            let below = self.mk_const((U256::from(1u8) << k) - U256::from(1u8), width);
+            return self.ult(below, x);
+        }
+        // `0 < y` is `y != 0`, which `iszero` and solc's rounding test write.
+        if ca == Some(U256::ZERO) {
+            let is_zero = self.eq(b, a)?;
+            return self.not(is_zero);
+        }
         // Masking only clears bits, so `x & m` never exceeds `x`.
         if let &Node::Bin(BinOp::And, p, q) = self.node(b)
             && (p == a || q == a)
@@ -2044,7 +2071,27 @@ impl ExprPool {
                     return self.bin(BinOp::And, a, kept).map(Some);
                 }
             }
+            BinOp::Shl | BinOp::Shr
+                if let &Node::Bin(inner, k2, x) = self.node(b)
+                    && inner == op
+                    && let (Some(k1), Some(k2)) = (self.const_value(a), self.const_value(k2)) =>
+            {
+                // Two shifts the same way by constants are one by their sum: Solar folds
+                // log2's `shr(128, shr(127, r * r))` to `shr(255, r * r)`, solc doesn't.
+                let total = self.word(k1.saturating_add(k2));
+                return self.bin(op, total, x).map(Some);
+            }
             BinOp::Shr => {
+                // `(x << k) >> k` keeps the low `256 - k` bits: Solar's cast to a narrower
+                // unsigned type, which solc writes as the mask.
+                if let Some(k) = self.const_value(a).and_then(|k| usize::try_from(k).ok())
+                    && k < 256
+                    && let &Node::Bin(BinOp::Shl, k2, x) = self.node(b)
+                    && self.const_value(k2) == self.const_value(a)
+                {
+                    let low = self.word(U256::MAX >> k);
+                    return self.bin(BinOp::And, low, x).map(Some);
+                }
                 if let Some(k) = self.const_value(a).and_then(|k| usize::try_from(k).ok())
                     && k < 256
                     && let &Node::Bin(BinOp::And, p, q) = self.node(b)
@@ -2109,6 +2156,38 @@ impl ExprPool {
                 }
             }
             BinOp::Add if width == Width::WORD => {
+                // `t + x * flag` is `ite(flag, t + x, t)` when `t + x` folds: Solar's branchless
+                // `lo + (hi - lo) * c` for `c ? hi : lo`.
+                for (t, product) in [(a, b), (b, a)] {
+                    let Some(choice) = self.as_choice(product)? else {
+                        continue;
+                    };
+                    let &Node::Ite(cond, then, other) = self.node(choice) else {
+                        continue;
+                    };
+                    let (u, then_is_u) = if self.const_value(other) == Some(U256::ZERO) {
+                        (then, true)
+                    } else if self.const_value(then) == Some(U256::ZERO) {
+                        (other, false)
+                    } else {
+                        continue;
+                    };
+                    // A sum that folded only into another choice, as `t` a multiple of the
+                    // same flag does, would nest choices no simpler than the sum.
+                    let merged = self.bin(BinOp::Add, t, u)?;
+                    if matches!(
+                        self.node(merged),
+                        Node::Bin(BinOp::Add, _, _) | Node::Ite(_, _, _)
+                    ) {
+                        continue;
+                    }
+                    return if then_is_u {
+                        self.ite(cond, merged, t)
+                    } else {
+                        self.ite(cond, t, merged)
+                    }
+                    .map(Some);
+                }
                 let shifted = |pool: &Self, id: ExprId| {
                     matches!(pool.node(id), &Node::Bin(BinOp::Shl | BinOp::Shr, k, _)
                         if pool.const_value(k).is_some())
@@ -2119,6 +2198,27 @@ impl ExprPool {
                     if zeros == width.mask() {
                         return self.bin(BinOp::Or, a, b).map(Some);
                     }
+                }
+            }
+            // A remainder by `2^k` is the low `k` bits, the form Solar writes it in.
+            BinOp::Mod
+                if let Some(m) = self.const_value(b)
+                    && m.is_power_of_two() =>
+            {
+                let low = self.mk_const(m - U256::from(1u8), width);
+                return self.bin(BinOp::And, a, low).map(Some);
+            }
+            // Sign extension from byte `n` reads only the low `n + 1` bytes, so a mask that
+            // keeps them changes nothing: Solar masks an `int24` it then extends, solc
+            // doesn't.
+            BinOp::SignExtend
+                if let Some(n) = self.const_value(a).and_then(|n| usize::try_from(n).ok())
+                    && n < 31 =>
+            {
+                let read = U256::MAX >> (248 - 8 * n);
+                let stripped = self.unmasked(b, read, UNMASK_DEPTH)?;
+                if stripped != b {
+                    return self.bin(BinOp::SignExtend, a, stripped).map(Some);
                 }
             }
             BinOp::Or
@@ -2136,6 +2236,61 @@ impl ExprPool {
             | BinOp::SignExtend => {}
         }
         Ok(None)
+    }
+
+    /// `x` with every mask that keeps all of `read` removed, through up to `depth` levels of
+    /// choices: equal to `x` on the bits in `read`.
+    fn unmasked(&mut self, x: ExprId, read: U256, depth: u8) -> Result<ExprId, SortError> {
+        match *self.node(x) {
+            Node::Bin(BinOp::And, p, q) => {
+                for (mask, inner) in [(p, q), (q, p)] {
+                    if self.const_value(mask).is_some_and(|m| m & read == read) {
+                        return self.unmasked(inner, read, depth);
+                    }
+                }
+                Ok(x)
+            }
+            Node::Ite(cond, then, other) if depth > 0 => {
+                let then_kept = self.unmasked(then, read, depth - 1)?;
+                let other_kept = self.unmasked(other, read, depth - 1)?;
+                if (then_kept, other_kept) == (then, other) {
+                    return Ok(x);
+                }
+                self.ite(cond, then_kept, other_kept)
+            }
+            Node::Bool(_)
+            | Node::Const { value: _, width: _ }
+            | Node::Var(_)
+            | Node::Bin(_, _, _)
+            | Node::Not(_)
+            | Node::And(_, _)
+            | Node::Or(_, _)
+            | Node::Ite(_, _, _)
+            | Node::Eq(_, _)
+            | Node::Ult(_, _)
+            | Node::Slt(_, _)
+            | Node::Clz(_)
+            | Node::AddMod(_, _, _)
+            | Node::MulMod(_, _, _)
+            | Node::MulHigh(_, _)
+            | Node::MulDiv(_, _, _)
+            | Node::Concat(_, _)
+            | Node::ZeroExtend { by: _, arg: _ }
+            | Node::Extract {
+                hi: _,
+                lo: _,
+                arg: _,
+            }
+            | Node::BvNot(_)
+            | Node::ConstArray { index: _, value: _ }
+            | Node::Select { array: _, index: _ }
+            | Node::Store {
+                array: _,
+                index: _,
+                value: _,
+            }
+            | Node::Apply { fun: _, args: _ } => Ok(x),
+        }
     }
 
     /// A product with a flag, `x * ite(c, 1, 0)`, as the choice `ite(c, x, 0)` it equals;

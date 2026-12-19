@@ -115,7 +115,7 @@ pub struct Overrides {
     /// are merged into one: `Some(false)` from `--no-merge-siblings`.
     pub merge_siblings: Option<bool>,
     /// Ours, not halmos's: whether a fork whose sides only compute stack words before they
-    /// meet again goes on as one path: `Some(true)` from `--merge-diamonds`.
+    /// meet again goes on as one path: `Some(false)` from `--no-merge-diamonds`.
     pub merge_diamonds: Option<bool>,
     /// Ours, not halmos's: whether an invariant search extends one state at a time, the one
     /// with the fewest symbolic values and then the deepest, from `--concrete-first`.

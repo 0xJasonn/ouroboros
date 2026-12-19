@@ -159,7 +159,7 @@ target, with symbolic arguments and sender, and checks the invariant on each new
 | `--no-merge-siblings` | merged | By default, states one call leaves that hold the same expressions are merged into one state whose condition is the disjunction. This keeps them apart. |
 | `--concrete-first` | off | Experimental. Extend the most concrete state first, instead of a whole depth at a time. Reaches the same states. |
 | `--dataflow value,novelty,distance,raw` | off | Experimental. Choose the next state by what its call did (moved a token balance, took a new branch side, came closer to a comparison, wrote widely read storage). |
-| `--merge-diamonds` | off | Experimental. Join simple `if/else` diamonds into `ite` words instead of forking. |
+| `--no-merge-diamonds` | merged | By default, simple `if/else` diamonds are joined into `ite` words instead of forking. This forks at every one. |
 
 **Senders.** Without `targetSender`, calls come from the default senders `0x10000`,
 `0x20000` and `0x30000`, the test contract, and the addresses `setUp` labelled. The

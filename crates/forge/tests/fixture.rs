@@ -254,6 +254,17 @@ fn run_fixture(name: &str, contract: &str) -> Vec<TestResult> {
     run_fixture_with(name, contract, contract, &Options::default())
 }
 
+/// For a test of how paths fork: merging joins the diamonds it counts.
+fn run_forking(name: &str, contract: &str) -> Vec<TestResult> {
+    run_fixture_with(name, contract, contract, &forking())
+}
+
+fn forking() -> Options {
+    let mut options = Options::default();
+    options.config.merge_diamonds = false;
+    options
+}
+
 /// Builds into `dir`, which no other test may share.
 fn run_fixture_with(name: &str, contract: &str, dir: &str, options: &Options) -> Vec<TestResult> {
     let index = build(name, dir);
@@ -1221,7 +1232,7 @@ fn the_replay_tells_svm_calls_the_path_didnt_make_from_unsupported_cheats() {
 
 #[test]
 fn loops_are_bounded_per_side_per_loop_head_per_frame() {
-    let results = run_fixture("basic", "LoopsTest");
+    let results = run_forking("basic", "LoopsTest");
     let Verdict::Bounded { paths, limits } = verdict(&results, "check_symbolic_loop(uint256)")
     else {
         panic!("a symbolic loop is cut at the bound: {results:?}");
@@ -1259,7 +1270,7 @@ fn loops_are_bounded_per_side_per_loop_head_per_frame() {
 /// feasible: `a` from 0 to 3, and 4 or more.
 #[test]
 fn a_higher_loop_bound_covers_a_symbolic_branch_in_a_fixed_loop() {
-    let mut options = Options::default();
+    let mut options = forking();
     options.config.loop_bound = Some(4);
     let results = run_fixture_with("basic", "LoopsTest", "loop_bound_4", &options);
     assert!(
@@ -4033,7 +4044,7 @@ fn calls_take_inputs_and_outputs_of_symbolic_size() {
 
 #[test]
 fn recursion_through_calls_counts_toward_the_loop_bound() {
-    let results = run_fixture("basic", "RecursionTest");
+    let results = run_forking("basic", "RecursionTest");
     let test = "check_symbolic_recursion_is_bounded(uint256)";
     assert!(
         matches!(
@@ -4060,7 +4071,7 @@ fn recursion_through_calls_counts_toward_the_loop_bound() {
 
 #[test]
 fn the_width_caps_the_paths_followed_only_when_given() {
-    let results = run_fixture("basic", "WidthTest");
+    let results = run_forking("basic", "WidthTest");
     let test = "check_every_path_without_a_width(uint256)";
     assert!(
         matches!(verdict(&results, test), Verdict::Pass { paths: 16_384, .. }),
@@ -9630,7 +9641,15 @@ fn the_dumps_hold_each_paths_condition_and_each_solved_query() {
 fn clamp_run(contract: &str) -> (Option<i32>, String, String) {
     ouroboros_with_env(
         &format!("clamp_{contract}"),
-        &["--contract", contract, "--invariant-depth", "2"],
+        // A clamp reads as an assumption where its wrapping arm forks; merged, the arm
+        // joins into the word and its states stay.
+        &[
+            "--contract",
+            contract,
+            "--invariant-depth",
+            "2",
+            "--no-merge-diamonds",
+        ],
         &[
             ("FOUNDRY_INVARIANT_MAX_TIME_DELAY", "0"),
             ("FOUNDRY_INVARIANT_MAX_BLOCK_DELAY", "0"),

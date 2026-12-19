@@ -372,9 +372,12 @@ pub fn request(
             };
             let mut followed = 0;
             let (mut over, mut late) = (false, false);
-            // Watching for a key made of an argument needs each path's storage reads.
+            // Watching for a key made of an argument needs each path's storage reads. The
+            // campaign wants one input per side, and an answer it can call complete, so
+            // diamonds fork here whatever the proofs do.
             let config = Config {
                 access: options.config.access || !watched.is_empty() || request.goal.is_some(),
+                merge_diamonds: false,
                 ..options.config
             };
             let (mut seen, mut keyed) = (0, Vec::new());
@@ -520,7 +523,6 @@ pub fn request(
     answer.complete = answer.cut.is_none()
         && answer.spent.fixed == 0
         && answer.found.len() == answer.spent.returned
-        && !options.config.merge_diamonds
         && one_shape;
     if let Some(why) = &answer.cut {
         for found in &mut answer.found {

@@ -68,8 +68,8 @@ library TickMath {
     }
 }
 
-/// TickMath v4 over every tick: twenty bit tests of |tick|, merged into one path with
-/// `--merge-diamonds`. The price falls to the minimum, 4295128739, only at tick -887272, which
+/// TickMath v4 over every tick: twenty bit tests of |tick|, merged into one path, as diamonds
+/// merge by default. The price falls to the minimum, 4295128739, only at tick -887272, which
 /// the solvers don't find within seconds and bisection in the branch checker narrows to.
 contract TickStrictTest {
     function check_the_price_is_above_the_minimum(int24 tick) public pure {

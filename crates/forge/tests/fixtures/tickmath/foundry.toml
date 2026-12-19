@@ -1,4 +1,4 @@
-# TickMath on its own: without --merge-diamonds its check forks at every bit of the tick, so the
+# TickMath on its own: with --no-merge-diamonds its check forks at every bit of the tick, so the
 # tests that run every contract of `basic` would spend over 10 minutes on it.
 [profile.default]
 src = "test"

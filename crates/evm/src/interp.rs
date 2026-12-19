@@ -170,7 +170,7 @@ impl Default for Config {
             access: false,
             isolate: false,
             hardfork: Hardfork::default(),
-            merge_diamonds: false,
+            merge_diamonds: true,
         }
     }
 }

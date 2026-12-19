@@ -197,15 +197,17 @@
 //! the constants, or else by the branch checker, as for a call that changes nothing.
 //! `--no-merge-siblings` keeps every such state apart.
 //!
-//! With `--merge-diamonds` (experimental), a fork at a `JUMPI` whose two sides only compute
-//! stack words before they meet again, as `a && b` and `c ? x : y` compile, goes on as one
-//! path whose differing words are `ite`s on the condition. Sides that leave two different
-//! constants in a slot still fork, and so does every fork under `--diagnose`, `--dataflow`,
-//! `--coverage` or `--flamegraph`, which record each path's own branches or code. So do
-//! sides whose differing words later code may multiply, divide, use as a memory or storage
-//! location, or pass to a call, as the contextual control-flow graph's value flow finds: an
-//! `ite` there, as `if (a > b) (a, b) = (b, a)` before a `mulDiv` would leave, can make
-//! solver queries far slower than the paths it saves.
+//! A fork at a `JUMPI` whose two sides only compute stack words before they meet again, as
+//! `a && b` and `c ? x : y` compile, goes on as one path whose differing words are `ite`s on
+//! the condition. Sides that leave two different constants in a slot still fork, and so
+//! does every fork under `--diagnose`, `--dataflow`, `--coverage` or `--flamegraph`, which
+//! record each path's own branches or code. So do sides whose differing words later code
+//! may multiply, divide, use as a memory or storage location, or pass to a call, as the
+//! contextual control-flow graph's value flow finds: an `ite` there, as
+//! `if (a > b) (a, b) = (b, a)` before a `mulDiv` would leave, can make solver queries far
+//! slower than the paths it saves. The exception is a test of one bit whose sides scale a
+//! word or keep it, an exponent step such as TickMath's. `--no-merge-diamonds` forks at
+//! every one.
 //!
 //! With `--concrete-first` (experimental), an invariant search extends one state at a
 //! time instead of a depth at a time: the one with the fewest symbolic values, then the
@@ -480,9 +482,9 @@ struct RunArgs {
     /// Experimental: choose the next state by what its call did.
     #[arg(long, value_name = "value,novelty,distance,raw", value_parser = |value: &str| natspec_option("dataflow", value), help_heading = "Invariants")]
     dataflow: Option<Overrides>,
-    /// Experimental: join simple if/else diamonds into ite words instead of forking.
+    /// Fork at every if/else diamond rather than joining its sides into ite words.
     #[arg(long, help_heading = "Invariants")]
-    merge_diamonds: bool,
+    no_merge_diamonds: bool,
 
     /// Also check that the senders gain no native value.
     #[arg(long, help_heading = "Profit search")]
@@ -857,7 +859,7 @@ impl RunArgs {
             profit: (self.profit || self.profit_max).then_some(true),
             profit_max: self.profit_max.then_some(true),
             merge_siblings: self.no_merge_siblings.then_some(false),
-            merge_diamonds: self.merge_diamonds.then_some(true),
+            merge_diamonds: self.no_merge_diamonds.then_some(false),
             branch_solver: self.no_branch_solver.then_some(false),
             concrete_first: self.concrete_first.then_some(true),
             solver_race_deterministic: self.solver_race_deterministic.then_some(true),

@@ -71,8 +71,8 @@ library CheckedTickMath {
     }
 }
 
-/// Checked TickMath over every tick: with `--merge-diamonds`, its twenty bit tests merge as
-/// exponent steps although each side computes `price`, so the check runs on a few paths.
+/// Checked TickMath over every tick: as diamonds merge by default, its twenty bit tests merge
+/// as exponent steps although each side computes `price`, so the check runs on a few paths.
 contract TickCheckedTest {
     function check_the_price_is_positive(int24 tick) public pure {
         assert(CheckedTickMath.getSqrtPriceAtTick(tick) > 0);

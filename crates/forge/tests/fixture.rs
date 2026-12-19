@@ -9699,6 +9699,32 @@ fn a_bit_test_in_a_loop_body_merges_on_every_trip() {
     );
 }
 
+/// TickMath with checked products, optimized as halmos-sandbox builds it: each bit test's
+/// side calls solc's overflow-checked multiply, so `price` is computed on one side only and
+/// reaches the next bit test's product. A fork that tests one bit still merges there, as an
+/// exponent step, so the check runs on one path; refusing those joins forks at every bit.
+#[test]
+fn bit_tests_whose_sides_compute_the_product_merge() {
+    let index = build("tickmath-checked", "tick_checked");
+    let artifact = index
+        .artifacts()
+        .iter()
+        .find(|artifact| artifact.name == "TickCheckedTest")
+        .unwrap();
+    let mut options = Options::default();
+    options.config.merge_diamonds = true;
+    // Forking at every bit would run for minutes: cap the paths so a refusal fails fast.
+    options.config.path_limit = 16;
+    let results = runner::run_contract(&mut ExprPool::new(), &index, artifact, &options).unwrap();
+    assert!(
+        matches!(
+            verdict(&results, "check_the_price_is_positive(int24)"),
+            Verdict::Pass { paths: 1 }
+        ),
+        "{results:?}"
+    );
+}
+
 /// TickMath v4 over every tick fails only at tick -887272, and the solvers don't find it in
 /// 5 s: merging its exponent diamonds leaves one path, the branch checker's bisection narrows
 /// |tick| to 887272, and with |tick| pinned the query is easy. With the in-house stages off,

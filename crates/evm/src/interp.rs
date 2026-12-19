@@ -3215,10 +3215,12 @@ impl Machine {
         if reverts_ahead(program, self.frame.index + 1) || reverts_ahead(program, to) {
             return false;
         }
-        let Some(join) = program
-            .flow()
-            .join(program, self.frame.index, &self.frame.stack)
-        else {
+        let Some(join) = program.flow().join(
+            program,
+            self.frame.index,
+            &self.frame.stack,
+            tests_one_bit(pool, taken),
+        ) else {
             return false;
         };
         // Stack-only steps change nothing else but the step count and the assumptions

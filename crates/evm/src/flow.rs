@@ -673,8 +673,10 @@ struct State {
     /// `found`.
     joins: Vec<u32>,
     /// Each join found: its first instruction, the slots that reach a sink from it and its
-    /// conds, its place's stack as list `id` of `found_stacks`.
-    found: Vec<(usize, Slots, Conds)>,
+    /// conds, and whether a word the sides compute reaches a sink from it, which only a
+    /// branch testing one bit may merge (see [`Flow::join`]); its place's stack as list
+    /// `id` of `found_stacks`.
+    found: Vec<(usize, Slots, Conds, bool)>,
     found_stacks: Lists,
     /// Scratch: a node's index among those being solved or searched, valid where `stamp`
     /// holds the current `epoch`.
@@ -821,8 +823,17 @@ impl Flow {
     /// its block entered with what `stack` holds, rebuilt through the block's summary; its
     /// join is its immediate post-dominator among the places its sides reach through
     /// [`stack_only`] blocks, the code that only reverts dropped. `None` if there is none,
-    /// or if the sides may not merge there (see [`State::mergeable`]).
-    pub(crate) fn join(&self, program: &Program, at: usize, stack: &[Word]) -> Option<Join> {
+    /// or if the sides may not merge there (see [`State::mergeable`]). A word the sides
+    /// compute that reaches a sink refuses the join unless the fork tests one bit
+    /// (`bit_test`): the engine looks at those words at the join, and admits the two sides
+    /// of an exponent step there (see `exponent_step`).
+    pub(crate) fn join(
+        &self,
+        program: &Program,
+        at: usize,
+        stack: &[Word],
+        bit_test: bool,
+    ) -> Option<Join> {
         let b = self.blocks.block_of(at)?;
         let mut state = self.state.borrow_mut();
         let n = state.entry_node(program, &self.blocks, b, stack)?;
@@ -839,8 +850,8 @@ impl Flow {
             }
             id => id,
         };
-        let &(index, _, _) = state.found.get(id as usize)?;
-        Some(Join { index, id })
+        let &(index, _, _, computed_sink) = state.found.get(id as usize)?;
+        (bit_test || !computed_sink).then_some(Join { index, id })
     }
 
     /// Whether a side at instruction `at` with `stack` has reached `join`.
@@ -870,7 +881,7 @@ impl Flow {
                 any: Slots::ALL,
                 uncovered: Slots::ALL,
             },
-            |&(_, any, conds)| Sinks {
+            |&(_, any, conds, _)| Sinks {
                 any,
                 uncovered: conds.unmet(concrete),
             },
@@ -1430,10 +1441,11 @@ impl State {
             .filter(|&p| common & (1 << p) != 0)
             .max_by_key(|&p| pdom.get(p).map_or(0, |set| set.count_ones()))?;
         let join = index(join);
-        let (sinks, conds) = self.mergeable(&places, &edges, &sides, join)?;
+        let (sinks, conds, computed_sink) = self.mergeable(&places, &edges, &sides, join)?;
         let index_of_join = blocks.instrs(places.get(join as usize)?.block).start;
         let id = index(self.found.len());
-        self.found.push((index_of_join, sinks, conds));
+        self.found
+            .push((index_of_join, sinks, conds, computed_sink));
         self.found_stacks.push(stacks.get(join));
         Some(id)
     }
@@ -1442,15 +1454,16 @@ impl State {
     /// and if so the slots that may reach a sink from it: the places between are at most
     /// [`REGION`], with no loop; they leave the same number of words; and no slot the sides
     /// may leave different, two different constants included, reaches a sink from the
-    /// join, over its nodes. The engine then runs both sides ahead only where a merge
-    /// can pay.
+    /// join, over its nodes, unless a side computes it: then the last part of the answer
+    /// says so, and only a branch testing one bit merges there, as an exponent step may.
+    /// The engine then runs both sides ahead only where a merge can pay.
     fn mergeable(
         &self,
         places: &[Place],
         edges: &[(u32, u32)],
         sides: &[u32],
         join: u32,
-    ) -> Option<(Slots, Conds)> {
+    ) -> Option<(Slots, Conds, bool)> {
         let successors = |p: u32| out_of(edges, p).iter().map(|&(_, to)| to);
         // The places between, each after every place that goes to it.
         let mut order: Vec<u32> = Vec::new();
@@ -1546,15 +1559,15 @@ impl State {
         // A slot that reaches a sink only unless others hold constants is left to the
         // engine, which sees the sides' words at the join, and so are words each side
         // moved or pushed unchanged, which may be equal there.
-        shape
+        let computed_sink = shape
             .top
             .iter()
             .enumerate()
-            .all(|(i, origin)| match origin {
-                Origin::Computed => !sinks.contains(i),
-                Origin::Slot(_) | Origin::Const(_) | Origin::Values => true,
-            })
-            .then_some((sinks, conds))
+            .any(|(i, origin)| match origin {
+                Origin::Computed => sinks.contains(i),
+                Origin::Slot(_) | Origin::Const(_) | Origin::Values => false,
+            });
+        Some((sinks, conds, computed_sink))
     }
 }
 
@@ -1615,7 +1628,7 @@ mod tests {
     /// left by the branch, if they may merge.
     fn join_pc(code: &[u8], at: usize, stack: &[u64]) -> Option<usize> {
         let program = Program::decode(code);
-        let join = Flow::new(&program).join(&program, instr(&program, at), &words(stack))?;
+        let join = Flow::new(&program).join(&program, instr(&program, at), &words(stack), false)?;
         Some(program.instrs()[join.index].pc.get())
     }
 
@@ -1667,7 +1680,7 @@ mod tests {
         let program = Program::decode(&code);
         let flow = Flow::new(&program);
         let join = flow
-            .join(&program, instr(&program, 2), &words(&[5]))
+            .join(&program, instr(&program, 2), &words(&[5]), false)
             .unwrap();
         assert_eq!(program.instrs()[join.index].pc.get(), join_at);
         let sinks = |stack, other| flow.sinks(join, &words(stack), &words(other)).uncovered;
@@ -1678,7 +1691,7 @@ mod tests {
         let program = Program::decode(&code);
         let flow = Flow::new(&program);
         let join = flow
-            .join(&program, instr(&program, 2), &words(&[5]))
+            .join(&program, instr(&program, 2), &words(&[5]), false)
             .unwrap();
         let sinks = flow.sinks(join, &words(&[5, 1]), &words(&[5, 2]));
         assert!(sinks.uncovered.contains(0));
@@ -1686,7 +1699,8 @@ mod tests {
 
     /// Two different constants have a join even where they reach a memory offset (PUSH0
     /// SWAP1 MSTORE): the engine sees the sides' words there and refuses the merge if they
-    /// differ. A computed word there has no join.
+    /// differ. A computed word there has no join, except for a fork that tests one bit,
+    /// whose sides the engine may merge as an exponent step.
     #[test]
     fn different_constants_have_a_join_even_where_they_reach_a_sink() {
         let large = [0x64, 0x01, 0x00, 0x00, 0x00, 0x00];
@@ -1708,6 +1722,24 @@ mod tests {
         // PUSH0 CALLDATALOAD on one side: a computed word.
         let (code, _) = diamond(&[0x5f, 0x35], &[0x60, 0x02], &[0x5f, 0x90, 0x52, 0x00]);
         assert_eq!(join_pc(&code, 2, &[0]), None);
+        // DUP1 PUSH1 1 ADD on one side, PUSH1 2 on the other: a word computed from the
+        // branch's own stack, as an exponent step's product is.
+        let (code, join) = diamond(
+            &[0x80, 0x60, 0x01, 0x01],
+            &[0x60, 0x02],
+            &[0x5f, 0x90, 0x52, 0x00],
+        );
+        assert_eq!(join_pc(&code, 2, &[0]), None);
+        let program = Program::decode(&code);
+        let flow = Flow::new(&program);
+        let at = |bit_test| {
+            flow.join(&program, instr(&program, 2), &words(&[0]), bit_test)
+                .map(|join| program.instrs()[join.index].pc.get())
+        };
+        assert_eq!(at(true), Some(join));
+        // The answer is kept for the node: asked again, each kind of fork gets its own.
+        assert_eq!(at(false), None);
+        assert_eq!(at(true), Some(join));
     }
 
     #[test]
@@ -1774,7 +1806,7 @@ mod tests {
             let program = Program::decode(&code);
             let flow = Flow::new(&program);
             let join = flow
-                .join(&program, instr(&program, 8), &words(&[0, 0]))
+                .join(&program, instr(&program, 8), &words(&[0, 0]), false)
                 .unwrap();
             assert_eq!(program.instrs()[join.index].pc.get(), 12);
             // `x` differs between the sides, so squaring it stays a sink.
@@ -1849,7 +1881,7 @@ mod tests {
         let program = Program::decode(&code);
         let flow = Flow::new(&program);
         let join = flow
-            .join(&program, instr(&program, 6), &words(&[22]))
+            .join(&program, instr(&program, 6), &words(&[22]), false)
             .unwrap();
         assert_eq!(join.index, instr(&program, 20));
         assert!(!flow.reached(&program, join, join.index, &words(&[22, 16])));

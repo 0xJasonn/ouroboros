@@ -98,6 +98,10 @@ pub struct Domain {
     /// `bytes` or `string` argument takes one of its own kind half the time it takes a
     /// dictionary value.
     pub learned_bytes: [Vec<Vec<u8>>; 2],
+    /// What the sender of the call being drawn holds, as [`holdings`] cuts it: a `uintN`
+    /// argument's amounts draw from these half the time, as an amount is most often bounded
+    /// by what its caller holds.
+    pub holdings: Vec<U256>,
 }
 
 /// The longest dynamic array drawn.
@@ -126,6 +130,7 @@ impl Domain {
             tuples: Vec::new(),
             fixed: std::array::from_fn(|_| Vec::new()),
             learned_bytes: [Vec::new(), Vec::new()],
+            holdings: Vec::new(),
         }
     }
 
@@ -390,16 +395,63 @@ fn is_static(ty: &Type) -> bool {
     }
 }
 
-/// A `msg.value` from 0 to `max`: 0, `max`, any 64-bit amount or any word, a quarter of the
-/// time each, the last two reduced into the range.
+/// A `msg.value` from 0 to `max`, what the sender may send: 0, `max`, a cut of it
+/// ([`holdings`]), a round amount ([`round`]), any 64-bit amount or any word, a sixth of
+/// the time each, the last two reduced into the range.
 pub fn value(rng: &mut Rng, max: U256) -> U256 {
     let within = |word: U256| max.checked_add(U256::from(1)).map_or(word, |n| word % n);
-    match rng.below(4) {
+    match rng.below(6) {
         0 => U256::ZERO,
         1 => max,
-        2 => within(U256::from(rng.next_u64())),
+        2 => pick(rng, &holdings(max)),
+        3 => round(rng, max),
+        4 => within(U256::from(rng.next_u64())),
         _ => within(rng.word()),
     }
+}
+
+/// The cuts of `balance` an amount is most often drawn as: all of it, a half, a tenth, a
+/// hundredth, and all but one, each once and none zero.
+pub fn holdings(balance: U256) -> Vec<U256> {
+    let mut cuts: Vec<U256> = [
+        balance,
+        balance / U256::from(2u8),
+        balance / U256::from(10u8),
+        balance / U256::from(100u8),
+        balance.saturating_sub(U256::from(1u8)),
+    ]
+    .into_iter()
+    .filter(|cut| !cut.is_zero())
+    .collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+    cuts
+}
+
+/// A round amount no more than `max`: `m * 10^k` for a digit `m` from 1 to 9, `k` as likely
+/// as any other that fits. Token amounts and the bounds checked on them are decimal (a token
+/// of 18 decimals, of 6, a cap of a million), which neither a power of two nor a random word
+/// lands on. 0 when `max` is.
+pub fn round(rng: &mut Rng, max: U256) -> U256 {
+    let ten = U256::from(10u8);
+    let mut powers = 0;
+    let mut power = U256::from(1u8);
+    while power <= max {
+        powers += 1;
+        let Some(next) = power.checked_mul(ten) else {
+            break;
+        };
+        power = next;
+    }
+    if powers == 0 {
+        return U256::ZERO;
+    }
+    let power = ten.pow(U256::from(rng.below(powers)));
+    let digit = U256::from(1 + rng.below(9));
+    power
+        .checked_mul(digit)
+        .filter(|amount| *amount <= max)
+        .unwrap_or(power)
 }
 
 /// One of `words` (sorted) from `least` to `most`, each as likely, if any is: the dictionary
@@ -500,8 +552,8 @@ fn mask(scalar: Scalar) -> U256 {
     scalar.width().mask()
 }
 
-/// A leaf of `scalar`: an edge of its range, a small number, a power of two, or any value,
-/// always within its width. For `intN` the powers of two include the minimum, so the
+/// A leaf of `scalar`: an edge of its range, a small number, a power of two, for a `uintN`
+/// an amount ([`amount`]), or any value, always within its width. For `intN` the powers of two include the minimum, so the
 /// edges leave it out.
 fn draw_scalar(scalar: Scalar, domain: &Domain, rng: &mut Rng) -> U256 {
     let mask = mask(scalar);
@@ -524,7 +576,17 @@ fn draw_scalar(scalar: Scalar, domain: &Domain, rng: &mut Rng) -> U256 {
     match scalar {
         Scalar::Bool => U256::from(rng.next_u64() & 1),
         Scalar::Address => domain.address(rng),
-        Scalar::Uint(_) | Scalar::FixedBytes(_) => match rng.below(5) {
+        Scalar::Uint(_) => match rng.below(6) {
+            0 => pick(
+                rng,
+                &[U256::ZERO, U256::from(1u8), mask, mask - U256::from(1u8)],
+            ),
+            1 => U256::from(rng.next_u64() % 1000) & mask,
+            2 => U256::from(1u8) << rng.below(bits),
+            3 => amount(mask, domain, rng),
+            _ => rng.word() & mask,
+        },
+        Scalar::FixedBytes(_) => match rng.below(5) {
             0 => pick(
                 rng,
                 &[U256::ZERO, U256::from(1u8), mask, mask - U256::from(1u8)],
@@ -550,6 +612,16 @@ fn draw_scalar(scalar: Scalar, domain: &Domain, rng: &mut Rng) -> U256 {
             }
         }
     }
+}
+
+/// An amount no more than `mask`: half the time a cut of what the sender holds
+/// ([`Domain::holdings`]) if one fits, else a round amount ([`round`]).
+fn amount(mask: U256, domain: &Domain, rng: &mut Rng) -> U256 {
+    let fits = domain.holdings.partition_point(|&cut| cut <= mask);
+    if fits > 0 && rng.one_in(2) {
+        return pick(rng, domain.holdings.get(..fits).unwrap_or_default());
+    }
+    round(rng, mask)
 }
 
 /// One of `words` (sorted) that fits `scalar`, as its leaf, if any does: those up to its

@@ -1065,6 +1065,7 @@ fn campaign(
                 .get(&sender)
                 .map_or(U256::ZERO, |account| account.balance);
             let most = sent_at_most(callee.target.function, balance, options.chimera.as_ref());
+            context.domain.holdings = input::holdings(balance);
             let (args, value, delay, waited_from) = if let Some(step) = &donor {
                 let mutate = mutate.then_some((callee.types.as_slice(), &context.domain, &mut rng));
                 let (args, value, delay) = again(step, most, mutate);
@@ -2356,11 +2357,10 @@ const STATE_PERCENT: usize = 10;
 const CMP_PERCENT: usize = 10;
 
 /// The percentage of fresh or changed calls to a payable function taking a `uintN` that send
-/// one of those arguments as `msg.value`. With [`VALUE_WORD_PERCENT`], about a third of a
-/// fresh payable call's values come from its arguments or the dictionary: below Echidna's
-/// 10 in 11 (`Transaction.hs:228-250`) and Medusa's half, so the plain draw's edges stay
-/// common.
-const COUPLED_PERCENT: usize = 15;
+/// one of those arguments as `msg.value`, as revm-fuzzer does (`DEFAULT_VALUE_COUPLE_FREQ`):
+/// a deposit's amount is most often checked against `msg.value`, and Echidna and Medusa,
+/// which draw the two apart, rarely match them.
+const COUPLED_PERCENT: usize = 50;
 
 /// The percentage of other fresh payable calls whose `msg.value` is a dictionary word within
 /// what the sender may send.
@@ -2775,17 +2775,30 @@ fn prune(tree: &mut Tree, pickable: &FixedBitSet, held: &[State], state: State, 
 
 /// The arguments, value and delay of the call `step` made, made again from another state:
 /// the value no more than `most`, what the sender holds there, and one argument changed when
-/// given what `mutate` needs.
+/// given what `mutate` needs. A changed `uintN` argument the value equalled takes the value
+/// with it, so a deposit's amount checked against `msg.value` stays matched as it moves.
 fn again(
     step: &Step,
     most: U256,
     mutate: Option<(&[Type], &Domain, &mut Rng)>,
 ) -> (Vec<ArgValue<U256>>, U256, (U256, U256)) {
     let mut args = step.args.clone();
+    let mut value = step.call.value;
     if let Some((types, domain, rng)) = mutate {
+        let before = input::uint_leaves(&args);
         input::mutate_call(&mut args, types, domain, rng);
+        let after = input::uint_leaves(&args);
+        if !value.is_zero()
+            && before.len() == after.len()
+            && let Some((_, &moved)) = before
+                .iter()
+                .zip(&after)
+                .find(|&(&old, &new)| old == value && new != old)
+        {
+            value = moved;
+        }
     }
-    (args, step.call.value.min(most), step.call.delay)
+    (args, value.min(most), step.call.delay)
 }
 
 /// For a chain's last call, [`TAIL_PERCENT`] of the time: one of `properties` (callee and
@@ -3589,6 +3602,55 @@ mod tests {
             .filter(|_| again(&step, U256::MAX, Some((&types, &domain, &mut rng))).0 != args)
             .count();
         assert!(changed > 25, "{changed}");
+    }
+
+    /// A changed argument the value equalled takes the value with it, capped by what the
+    /// state allows; a value no argument equalled, or none, stays.
+    #[test]
+    fn a_mutated_argument_the_value_equalled_takes_the_value_with_it() {
+        let uint = Scalar::Uint(Width::WORD);
+        let types = [Type::Scalar(uint)];
+        let domain = Domain::new(Vec::new());
+        let step = |value: u64| Step {
+            call: Call {
+                sender: SENDER,
+                value: U256::from(value),
+                delay: (U256::ZERO, U256::ZERO),
+                to: Some(TEST_CONTRACT),
+                calldata: Vec::new(),
+                reverts: false,
+            },
+            callee: 0,
+            args: vec![ArgValue::Scalar(uint, U256::from(1000))],
+        };
+        let mut rng = Rng::new(3);
+        let mut moved = 0;
+        for _ in 0..50 {
+            let (args, value, _) = again(&step(1000), U256::MAX, Some((&types, &domain, &mut rng)));
+            let [ArgValue::Scalar(_, leaf)] = args[..] else {
+                panic!("{args:?}");
+            };
+            assert_eq!(value, leaf);
+            moved += usize::from(leaf != U256::from(1000));
+            let (args, value, _) = again(
+                &step(1000),
+                U256::from(500),
+                Some((&types, &domain, &mut rng)),
+            );
+            let [ArgValue::Scalar(_, leaf)] = args[..] else {
+                panic!("{args:?}");
+            };
+            assert_eq!(value, leaf.min(U256::from(500)));
+            for unmatched in [0, 7] {
+                let (_, value, _) = again(
+                    &step(unmatched),
+                    U256::MAX,
+                    Some((&types, &domain, &mut rng)),
+                );
+                assert_eq!(value, U256::from(unmatched));
+            }
+        }
+        assert!(moved > 25, "{moved}");
     }
 
     #[test]

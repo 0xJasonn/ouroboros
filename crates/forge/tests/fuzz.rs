@@ -1084,6 +1084,39 @@ fn an_invariants_own_comparisons_keep_no_state() {
     }
 }
 
+/// An amount a tenth of what its sender holds, compared only through a hash: a `uintN`
+/// argument draws the cuts of its sender's balance, so every seed takes it within 20,000
+/// calls.
+#[test]
+fn an_amount_is_drawn_as_a_cut_of_what_its_sender_holds() {
+    let (root, index) = build_fixture("basic", "fuzz_holdings");
+    let mut options = Options::default();
+    ouroboros_forge::settings::load(&root, &mut options).unwrap();
+    let artifact = index
+        .artifacts()
+        .iter()
+        .find(|artifact| artifact.name == "InvHoldingsTest")
+        .unwrap();
+    for seed in 1..=4 {
+        let settings = Settings {
+            seed,
+            calls: 20_000,
+            ..SETTINGS
+        };
+        let results = fuzz::run(artifact, &index, &options, settings).results;
+        let [result] = &results[..] else {
+            panic!("{results:?}");
+        };
+        let [take] = calls(&result.verdict)[..] else {
+            panic!("seed {seed}: {:?}", result.verdict);
+        };
+        assert!(
+            take.starts_with("Allowance.take(12345678912345678912)"),
+            "{take}"
+        );
+    }
+}
+
 /// foundry#10233's example: `keccak256(v) != keccak256("hello")`, whose preimage solc folds
 /// out of the bytecode. The dictionary's strings come from the source, so a `bytes` or
 /// `string` argument draws it, on every seed.
@@ -1915,14 +1948,14 @@ fn a_campaign_rescores_rarity_every_32_kept_chains() {
 /// call left each (`frontier-*` lines). From the root, where nothing is enabled, Lender's
 /// `createMarket` (0x34b62dd9) only reverts at `require(isIrmEnabled[irm])`: a reverted call
 /// counts, and every deeper path leaves it at that one branch, on its jump, past the three
-/// ABI checks. Over all states, seed 1's campaign creates markets, so the exit is no gap.
+/// ABI checks. Over all states, seed 3's campaign creates markets, so the exit is no gap.
 #[test]
 fn a_diagnosed_campaign_reports_where_calls_leave_each_path() {
     // Lender's `createMarket`.
     const MARKET: &str = "34b62dd9";
     let settings = Settings {
         calls: 5000,
-        seed: 1,
+        seed: 3,
         ..SETTINGS
     };
     let events = diagnosed_lender("fuzz_chimera_frontier", &[settings]).concat();

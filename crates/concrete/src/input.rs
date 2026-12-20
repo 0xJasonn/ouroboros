@@ -404,7 +404,7 @@ pub fn value(rng: &mut Rng, max: U256) -> U256 {
         0 => U256::ZERO,
         1 => max,
         2 => pick(rng, &holdings(max)),
-        3 => round(rng, max),
+        3 => round(rng, max, max),
         4 => within(U256::from(rng.next_u64())),
         _ => within(rng.word()),
     }
@@ -429,10 +429,12 @@ pub fn holdings(balance: U256) -> Vec<U256> {
 }
 
 /// A round amount no more than `max`: `m * 10^k` for a digit `m` from 1 to 9, `k` as likely
-/// as any other that fits. Token amounts and the bounds checked on them are decimal (a token
-/// of 18 decimals, of 6, a cap of a million), which neither a power of two nor a random word
-/// lands on. 0 when `max` is.
-pub fn round(rng: &mut Rng, max: U256) -> U256 {
+/// as any other that fits, or half the time, when `near` isn't 0, one of `near`'s power of
+/// ten and the three below it. Token amounts and the bounds checked on them are decimal (a
+/// token of 18 decimals, of 6, a cap of a million), which neither a power of two nor a random
+/// word lands on, and an amount a caller can move is near what it holds: of the 78 powers a
+/// word holds, three are an ether's scale. 0 when `max` is.
+pub fn round(rng: &mut Rng, max: U256, near: U256) -> U256 {
     let ten = U256::from(10u8);
     let mut powers = 0;
     let mut power = U256::from(1u8);
@@ -446,7 +448,13 @@ pub fn round(rng: &mut Rng, max: U256) -> U256 {
     if powers == 0 {
         return U256::ZERO;
     }
-    let power = ten.pow(U256::from(rng.below(powers)));
+    let scale = near.min(max).checked_log10().unwrap_or(0);
+    let k = if !near.is_zero() && rng.one_in(2) {
+        scale.saturating_sub(rng.below(4))
+    } else {
+        rng.below(powers)
+    };
+    let power = ten.pow(U256::from(k));
     let digit = U256::from(1 + rng.below(9));
     power
         .checked_mul(digit)
@@ -615,13 +623,15 @@ fn draw_scalar(scalar: Scalar, domain: &Domain, rng: &mut Rng) -> U256 {
 }
 
 /// An amount no more than `mask`: half the time a cut of what the sender holds
-/// ([`Domain::holdings`]) if one fits, else a round amount ([`round`]).
+/// ([`Domain::holdings`]) if one fits, else a round amount ([`round`]) near the most it
+/// holds.
 fn amount(mask: U256, domain: &Domain, rng: &mut Rng) -> U256 {
     let fits = domain.holdings.partition_point(|&cut| cut <= mask);
     if fits > 0 && rng.one_in(2) {
         return pick(rng, domain.holdings.get(..fits).unwrap_or_default());
     }
-    round(rng, mask)
+    let most = domain.holdings.last().copied().unwrap_or_default();
+    round(rng, mask, most)
 }
 
 /// One of `words` (sorted) that fits `scalar`, as its leaf, if any does: those up to its

@@ -586,6 +586,20 @@ fn campaign(
         return Err(String::from("No contracts to fuzz."));
     }
     let senders = harness::sender_pool(&filters);
+    // What each sender holds in setUp's state, its capital: an amount is cut from it as well
+    // as from what it holds now, which a deposit of all of it leaves at 0.
+    let capital: Vec<Vec<U256>> = senders
+        .iter()
+        .map(|sender| {
+            input::holdings(
+                interp
+                    .world
+                    .accounts
+                    .get(sender)
+                    .map_or(U256::ZERO, |account| account.balance),
+            )
+        })
+        .collect();
     // In Chimera assertion mode, the zero-argument targets that decide a check, with their
     // checks: the properties a write to a slot they read triggers ([`reads`]), or a chain's
     // last call may be ([`TAIL_PERCENT`]).
@@ -1065,7 +1079,17 @@ fn campaign(
                 .get(&sender)
                 .map_or(U256::ZERO, |account| account.balance);
             let most = sent_at_most(callee.target.function, balance, options.chimera.as_ref());
-            context.domain.holdings = input::holdings(balance);
+            let mut holdings = input::holdings(balance);
+            if let Some(start) = senders
+                .iter()
+                .position(|&known| known == sender)
+                .and_then(|at| capital.get(at))
+            {
+                holdings.extend(start);
+                holdings.sort_unstable();
+                holdings.dedup();
+            }
+            context.domain.holdings = holdings;
             let (args, value, delay, waited_from) = if let Some(step) = &donor {
                 let mutate = mutate.then_some((callee.types.as_slice(), &context.domain, &mut rng));
                 let (args, value, delay) = again(step, most, mutate);

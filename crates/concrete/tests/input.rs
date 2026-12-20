@@ -671,15 +671,17 @@ fn is_round(amount: U256) -> bool {
 #[test]
 fn a_round_amount_is_a_digit_times_a_power_of_ten_within_its_maximum() {
     let mut rng = Rng::new(41);
-    assert!((0..20).all(|_| round(&mut rng, U256::ZERO).is_zero()));
-    assert!((0..20).all(|_| round(&mut rng, U256::from(1u8)) == U256::from(1u8)));
+    assert!((0..20).all(|_| round(&mut rng, U256::ZERO, U256::ZERO).is_zero()));
+    assert!((0..20).all(|_| round(&mut rng, U256::from(1u8), U256::ZERO) == U256::from(1u8)));
     for max in [
         U256::from(5u8),
         U256::from(250u16),
         U256::from(200u128 * 10u128.pow(18)),
         U256::MAX,
     ] {
-        let amounts: Vec<U256> = (0..2000).map(|_| round(&mut rng, max)).collect();
+        let amounts: Vec<U256> = (0..2000)
+            .map(|_| round(&mut rng, max, U256::ZERO))
+            .collect();
         assert!(
             amounts
                 .iter()
@@ -688,7 +690,9 @@ fn a_round_amount_is_a_digit_times_a_power_of_ten_within_its_maximum() {
         );
     }
     let ether = U256::from(10u128.pow(18));
-    let wide: Vec<U256> = (0..4000).map(|_| round(&mut rng, U256::MAX)).collect();
+    let wide: Vec<U256> = (0..4000)
+        .map(|_| round(&mut rng, U256::MAX, U256::ZERO))
+        .collect();
     // 10^0 to 10^77: the largest fits a word, and an ether's worth comes up.
     assert!(
         wide.iter()
@@ -701,6 +705,27 @@ fn a_round_amount_is_a_digit_times_a_power_of_ten_within_its_maximum() {
     assert!(
         wide.contains(&U256::from(1u8)) || wide.iter().any(|&amount| amount < U256::from(10u8))
     );
+}
+
+/// Half of the round amounts near an amount are within its power of ten and the three below;
+/// with nothing to be near, few are.
+#[test]
+fn a_round_amount_near_a_holding_keeps_to_its_scale() {
+    let mut rng = Rng::new(53);
+    let near = U256::from(200u128 * 10u128.pow(18));
+    let scale = |amount: &U256| {
+        *amount >= U256::from(10u128.pow(17)) && *amount < U256::from(10u128.pow(21))
+    };
+    let close = (0..2000)
+        .map(|_| round(&mut rng, U256::MAX, near))
+        .filter(scale)
+        .count();
+    assert!(close > 900, "{close}");
+    let anywhere = (0..2000)
+        .map(|_| round(&mut rng, U256::MAX, U256::ZERO))
+        .filter(scale)
+        .count();
+    assert!(anywhere < 200, "{anywhere}");
 }
 
 /// What a sender holds is cut into all of it, a half, a tenth, a hundredth and all but one,

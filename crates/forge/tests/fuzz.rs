@@ -1117,6 +1117,38 @@ fn an_amount_is_drawn_as_a_cut_of_what_its_sender_holds() {
     }
 }
 
+/// An amount a tenth of what its sender held at the start, once it holds nothing: the cuts of
+/// a sender's capital stay drawn after a call spends all of it, so every seed takes it.
+#[test]
+fn an_amount_is_drawn_as_a_cut_of_what_its_sender_held_at_the_start() {
+    let (root, index) = build_fixture("basic", "fuzz_capital");
+    let mut options = Options::default();
+    ouroboros_forge::settings::load(&root, &mut options).unwrap();
+    let artifact = index
+        .artifacts()
+        .iter()
+        .find(|artifact| artifact.name == "InvCapitalTest")
+        .unwrap();
+    for seed in 1..=4 {
+        let settings = Settings {
+            seed,
+            calls: 50_000,
+            ..SETTINGS
+        };
+        let results = fuzz::run(artifact, &index, &options, settings).results;
+        let [result] = &results[..] else {
+            panic!("{results:?}");
+        };
+        let steps = calls(&result.verdict);
+        assert!(
+            steps
+                .last()
+                .is_some_and(|take| take.starts_with("Pledge.take(12345678912345678912)")),
+            "seed {seed}: {steps:?}"
+        );
+    }
+}
+
 /// foundry#10233's example: `keccak256(v) != keccak256("hello")`, whose preimage solc folds
 /// out of the bytecode. The dictionary's strings come from the source, so a `bytes` or
 /// `string` argument draws it, on every seed.

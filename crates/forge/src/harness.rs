@@ -18,6 +18,7 @@ use crate::abi::real_selector;
 use crate::artifacts::{Artifact, Index};
 use crate::chimera::Chimera;
 use crate::replay;
+use crate::runner::Options;
 
 /// Whether `function` is an invariant, by forge's names or Recon's `property`. A `property`
 /// function that takes parameters is a handler instead, as Recon writes properties that
@@ -770,16 +771,30 @@ impl Plan {
     }
 }
 
+/// The addresses `targetContracts()` and `targetSelectors()` name, each once. On a fork, one
+/// that setUp never touched is no account of its state yet, and is fetched to be a target.
+pub(crate) fn named_targets(filters: &Filters) -> BTreeSet<Address> {
+    filters
+        .contracts
+        .iter()
+        .copied()
+        .chain(filters.selectors.iter().map(|(address, _)| *address))
+        .collect()
+}
+
 /// `index` with an artifact for each contract `targetContracts()` or `targetSelectors()`
-/// names whose code among `accounts` no artifact matches, its ABI recovered from the bytecode
-/// as `--target` recovers a forked address's (see [`crate::bytecode`]); `None` when there is
-/// none. Only named contracts: as in forge, code with no artifact isn't a target unless the
-/// test names it. A contract is named by its address, as `--target` names one.
+/// names whose code among `accounts` no artifact matches; `None` when there is none. Only
+/// named contracts: as in forge, code with no artifact isn't a target unless the test names
+/// it. A contract is named by its address, as `--target` names one. On a fork its ABI is the
+/// one `--target` takes, by [`crate::runner::fork_abi`]: a proxy's is its implementation's.
+/// Without a fork it is recovered from the bytecode (see [`crate::bytecode`]). `Err` when
+/// the fork can't be read.
 pub(crate) fn recovered<'s>(
     index: &Index,
     accounts: impl IntoIterator<Item = (Address, &'s [u8])>,
     filters: &Filters,
-) -> Option<Index> {
+    options: &Options,
+) -> Result<Option<Index>, String> {
     let mut made: Vec<Artifact> = Vec::new();
     for (address, code) in accounts {
         if code.is_empty()
@@ -792,12 +807,16 @@ pub(crate) fn recovered<'s>(
         {
             continue;
         }
+        let abi = match options.fork.as_deref() {
+            Some(fork) => crate::runner::fork_abi(fork, address, code, options)?,
+            None => crate::bytecode::recover(code),
+        };
         // Even with no function recovered: it gets a raw call.
         made.push(crate::runner::target_artifact(
             address.to_string(),
             code.to_vec(),
-            crate::bytecode::recover(code),
+            abi,
         ));
     }
-    (!made.is_empty()).then(|| index.with_artifacts(made))
+    Ok((!made.is_empty()).then(|| index.with_artifacts(made)))
 }

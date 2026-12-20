@@ -2748,7 +2748,17 @@ pub(super) fn run_invariants(
             Err(reason) => return Ok(all_errors(&reason)),
         }
     };
-    let recovered = harness::recovered(index, states.iter().flat_map(State::accounts), &filters);
+    let loaded = with_named_fork_accounts(states, &filters, contract.fork.as_deref());
+    let states = loaded.as_ref().unwrap_or(states);
+    let recovered = match harness::recovered(
+        index,
+        states.iter().flat_map(State::accounts),
+        &filters,
+        &contract,
+    ) {
+        Ok(recovered) => recovered,
+        Err(reason) => return Ok(all_errors(&reason)),
+    };
     let index = recovered.as_ref().unwrap_or(index);
     let host = &Artifacts::new(index, &contract.solver, &contract.lengths, &contract.env)
         .with_fork(contract.fork.as_ref());
@@ -3562,6 +3572,41 @@ impl Views for StateViews<'_, '_> {
     }
 }
 
+/// setUp's `states` with each address `targetContracts()` or `targetSelectors()` names that a
+/// state lacks loaded from `fork`, so it is a target though setUp never touched it; `None`
+/// when no state lacks one, or there is no fork. A name with no code on the fork stays out.
+fn with_named_fork_accounts(
+    states: &[State],
+    filters: &Filters,
+    fork: Option<&ouroboros_fork::Fork>,
+) -> Option<Vec<State>> {
+    let fork = fork?;
+    let named = harness::named_targets(filters);
+    let lacks = |state: &State, address: &Address| {
+        !state.accounts().any(|(account, _)| account == *address)
+    };
+    if !states
+        .iter()
+        .any(|state| named.iter().any(|address| lacks(state, address)))
+    {
+        return None;
+    }
+    Some(
+        states
+            .iter()
+            .map(|state| {
+                let mut state = state.clone();
+                for address in &named {
+                    if lacks(&state, address) {
+                        state.load_fork_account(fork, *address);
+                    }
+                }
+                state
+            })
+            .collect(),
+    )
+}
+
 /// The targets on `state`, by [`harness::targets`].
 fn on_state<'a>(
     state: &State,
@@ -3624,7 +3669,14 @@ pub(super) fn plan(
         let host = &Artifacts::new(index, &options.solver, &options.lengths, &options.env);
         filters(pool, states, artifact, options, host)?
     };
-    let recovered = harness::recovered(index, states.iter().flat_map(State::accounts), &filters);
+    let loaded = with_named_fork_accounts(states, &filters, options.fork.as_deref());
+    let states = loaded.as_deref().unwrap_or(states);
+    let recovered = harness::recovered(
+        index,
+        states.iter().flat_map(State::accounts),
+        &filters,
+        options,
+    )?;
     let index = recovered.as_ref().unwrap_or(index);
     let in_genesis: BTreeSet<Address> = genesis(pool, chimera, options.fork.as_deref())
         .accounts()

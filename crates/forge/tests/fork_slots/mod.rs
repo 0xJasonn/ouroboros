@@ -24,6 +24,23 @@ fn run_fork_slots(refinements: usize, dir: &str) -> Vec<TestResult> {
 
 /// `contract` of the `fork` fixture over the offline fork, under `options` with the fork set.
 fn run_fork_contract(contract: &str, options: Options, dir: &str) -> Vec<TestResult> {
+    let (index, options) = fork_project(options, dir, Vec::new(), Vec::new());
+    let artifact = index
+        .artifacts()
+        .iter()
+        .find(|artifact| artifact.name == contract)
+        .unwrap();
+    runner::run_contract(&mut ExprPool::new(), &index, artifact, &options).unwrap()
+}
+
+/// The `fork` fixture built into `dir`, and `options` with the offline fork set: the vault,
+/// the empty accounts a run touches, and `more` accounts and `more_slots`.
+fn fork_project(
+    options: Options,
+    dir: &str,
+    more: Vec<(Address, Remote)>,
+    more_slots: Vec<((Address, U256), U256)>,
+) -> (Index, Options) {
     const VAULT: Address = address!("0x000000000000000000000000000000000000F0bb");
     let block = BlockEnv {
         chain_id: 1,
@@ -70,16 +87,14 @@ fn run_fork_contract(contract: &str, options: Options, dir: &str) -> Vec<TestRes
     let slots = [(0u8, 7u8), (1, 9), (2, 0), (3, 5)]
         .map(|(key, value)| ((VAULT, U256::from(key)), U256::from(value)));
     let options = Options {
-        fork: Some(std::sync::Arc::new(Fork::offline(block, accounts, slots))),
+        fork: Some(std::sync::Arc::new(Fork::offline(
+            block,
+            accounts.into_iter().chain(more),
+            slots.into_iter().chain(more_slots),
+        ))),
         ..options
     };
-    let index = build("fork", dir);
-    let artifact = index
-        .artifacts()
-        .iter()
-        .find(|artifact| artifact.name == contract)
-        .unwrap();
-    runner::run_contract(&mut ExprPool::new(), &index, artifact, &options).unwrap()
+    (build("fork", dir), options)
 }
 
 #[test]
@@ -152,5 +167,91 @@ fn states_no_real_slot_reaches_bound_the_invariant() {
     assert!(
         matches!(found, Verdict::Bounded { limits, .. } if limits.contains(&Limit::ForkStorage)),
         "{found:?}"
+    );
+}
+
+/// `ForkProxyTargetTest` over a fork holding, at `0xD71B1`, `basic`'s `Erc1967Proxy` in front
+/// of its `Drip` at `0xD71B0`, with the wei `drip` pays: the test names the proxy, which
+/// setUp never touches.
+fn fork_proxy(dir: &str) -> (Index, Options) {
+    const PROXY: Address = address!("0x00000000000000000000000000000000000D71B1");
+    const DRIP: Address = address!("0x00000000000000000000000000000000000D71B0");
+    let slot = U256::from_be_bytes(hex!(
+        "360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc"
+    ));
+    let remote = |code: Vec<u8>, balance: u64| Remote {
+        code: code.into(),
+        balance: U256::from(balance),
+        nonce: 1,
+    };
+    fork_project(
+        Options::default(),
+        dir,
+        vec![
+            (
+                PROXY,
+                remote(super::target::deployed_code("Erc1967Proxy"), 1),
+            ),
+            (DRIP, remote(super::target::deployed_code("Drip"), 0)),
+        ],
+        vec![
+            ((PROXY, U256::ZERO), U256::ZERO),
+            ((PROXY, slot), U256::from_be_slice(DRIP.as_slice())),
+        ],
+    )
+}
+
+/// A named fork proxy setUp never touched is still a target, called by its implementation's
+/// functions, as `--target` calls one: the search calls `drip()` at the proxy.
+#[test]
+fn a_named_fork_proxy_is_called_by_its_implementations_functions() {
+    let (index, options) = fork_proxy("fork_proxy_target");
+    let artifact = index
+        .artifacts()
+        .iter()
+        .find(|artifact| artifact.name == "ForkProxyTargetTest")
+        .unwrap();
+    let options = Options {
+        invariant_depth: 1,
+        ..options
+    };
+    let results = runner::run_contract(&mut ExprPool::new(), &index, artifact, &options).unwrap();
+    let shown = sequence(verdict(&results, "invariant_never_dripped()"));
+    assert_eq!(shown.len(), 2, "{shown:?}");
+    assert!(
+        shown[0].starts_with("0x00000000000000000000000000000000000D71B1.fn@"),
+        "{shown:?}"
+    );
+}
+
+/// The fuzzer takes the same targets: it calls `drip()` at the named proxy.
+#[test]
+fn the_fuzzer_calls_a_named_fork_proxy_by_its_implementations_functions() {
+    let (index, options) = fork_proxy("fork_proxy_fuzz");
+    let artifact = index
+        .artifacts()
+        .iter()
+        .find(|artifact| artifact.name == "ForkProxyTargetTest")
+        .unwrap();
+    let settings = ouroboros_forge::fuzz::Settings {
+        calls: 200,
+        seed: 1,
+        max_states: 1000,
+        shrink_limit: 1000,
+        max_chain: ouroboros_forge::fuzz::MAX_CHAIN,
+        timeout: None,
+        max_tree_bytes: usize::MAX,
+        directed: true,
+        symbolic_worker: false,
+        domains: None,
+        jobs: 1,
+    };
+    let run = ouroboros_forge::fuzz::run(artifact, &index, &options, settings);
+    let shown = sequence(verdict(&run.results, "invariant_never_dripped()"));
+    assert!(
+        shown
+            .first()
+            .is_some_and(|call| call.starts_with("0x00000000000000000000000000000000000D71B1.fn@")),
+        "{shown:?}"
     );
 }

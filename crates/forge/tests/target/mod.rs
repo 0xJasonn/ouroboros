@@ -12,7 +12,7 @@ use ouroboros_fork::{BlockEnv, Fork, Remote};
 
 /// The deployed code of `contract` in the `basic` fixture build, built for the calling test
 /// alone: tests building into one directory at once read each other's half-written artifacts.
-fn deployed_code(contract: &str) -> Vec<u8> {
+pub(super) fn deployed_code(contract: &str) -> Vec<u8> {
     let test = std::thread::current()
         .name()
         .unwrap_or("main")

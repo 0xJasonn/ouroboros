@@ -252,14 +252,33 @@ fn harness_at<'a, R: Recorder>(
         .filter(|(_, account)| !account.code.bytes().is_empty())
         .map(|(&address, _)| address)
         .collect();
+    // A named target setUp never touched isn't in the world yet; the first call to it fetches
+    // it from the fork, as it does any fork account.
+    let fetched: Vec<(Address, Vec<u8>)> = match options.fork.as_deref() {
+        Some(fork) => harness::named_targets(&filters)
+            .into_iter()
+            .filter(|address| !interp.world.accounts.contains_key(address))
+            .map(|address| {
+                fork.account(address)
+                    .map(|remote| (address, remote.code.to_vec()))
+                    .map_err(|error| format!("couldn't read {address} from the fork: {error}"))
+            })
+            .collect::<Result<_, _>>()?,
+        None => Vec::new(),
+    };
     let accounts = || {
         interp
             .world
             .accounts
             .iter()
             .map(|(&address, account)| (address, account.code.bytes()))
+            .chain(
+                fetched
+                    .iter()
+                    .map(|(address, code)| (*address, code.as_slice())),
+            )
     };
-    *recovered = harness::recovered(index, accounts(), &filters);
+    *recovered = harness::recovered(index, accounts(), &filters, options)?;
     let recovered: &'a Option<Index> = recovered;
     let index = recovered.as_ref().unwrap_or(index);
     let targets = harness::targets(accounts(), |_| false, &filters, index, &in_genesis)?;

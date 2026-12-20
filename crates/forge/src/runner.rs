@@ -1257,11 +1257,8 @@ pub fn run_target_reporting(
 }
 
 /// A `--target <addr>` run: fork at the pinned block, read the address's code, and run the
-/// profit search against it with the default senders as attackers. The ABI comes from
-/// Etherscan when the contract is verified; otherwise it is recovered from the bytecode with
-/// evmole (see [`crate::bytecode`]). For a proxy whose implementation evmole finds in its code
-/// or storage, the ABI is the implementation's, while the calls still go to the proxy. The Etherscan key is `ETHERSCAN_API_KEY` from
-/// `options.env`; the chain is the fork's. `Err` carries a message for the user, never the key.
+/// profit search against it with the default senders as attackers, its ABI from
+/// [`fork_abi`].
 pub fn run_target(
     pool: &mut ExprPool,
     address: Address,
@@ -1279,41 +1276,7 @@ pub fn run_target(
         if code.is_empty() {
             return Err(format!("no contract code at {address} on the fork"));
         }
-        // A proxy's calls run its implementation's code: the functions are that contract's,
-        // while the calls and the state stay at the proxy.
-        let (source, code) = match implementation(fork, address, code.as_ref())? {
-            Some((implementation, code)) => {
-                if options.verbosity >= 1 {
-                    progress::event(&format!(
-                        "target {}: a proxy of {}",
-                        ouroboros_evm::abi::show_address(address),
-                        ouroboros_evm::abi::show_address(implementation)
-                    ));
-                }
-                (implementation, code)
-            }
-            None => (address, code.to_vec()),
-        };
-        // A verified contract's ABI from Etherscan; an unverified one's recovered from its code.
-        let (abi, from) = match verified_abi(fork.block().chain_id, source, options) {
-            Ok(abi) => (abi, "verified on Etherscan"),
-            // With no function recovered, the target still gets a raw call.
-            Err(_) => (crate::bytecode::recover(&code), "recovered from its code"),
-        };
-        if options.verbosity >= 1 {
-            let functions = abi.functions().count();
-            progress::event(&format!(
-                "target {}: {functions} function{} {from}{}",
-                ouroboros_evm::abi::show_address(source),
-                if functions == 1 { "" } else { "s" },
-                if abi.fallback.is_some() || abi.receive.is_some() {
-                    ", with a fallback"
-                } else {
-                    ""
-                }
-            ));
-        }
-        Ok(abi)
+        fork_abi(fork, address, &code, options)
     })();
     match abi {
         Ok(abi) => run_target_with_abi(pool, address, abi, options, report),
@@ -1322,6 +1285,55 @@ pub fn run_target(
             Ok(())
         }
     }
+}
+
+/// The ABI a contract at `address` on `fork`, with runtime `code`, is called with: for a proxy
+/// whose implementation evmole finds in its code or its storage at the fork's block, the
+/// implementation's, while the calls and the state stay at the proxy. The ABI is Etherscan's
+/// when the contract is verified and `ETHERSCAN_API_KEY` is in `options.env`, and otherwise
+/// recovered from the code with evmole. `--target` and the named targets no artifact matches
+/// both take their ABI from here. `Err` carries a message for the user, never the key.
+pub(crate) fn fork_abi(
+    fork: &ouroboros_fork::Fork,
+    address: Address,
+    code: &[u8],
+    options: &Options,
+) -> Result<JsonAbi, String> {
+    // A proxy's calls run its implementation's code: the functions are that contract's,
+    // while the calls and the state stay at the proxy.
+    let (source, code) = match implementation(fork, address, code)? {
+        Some((implementation, code)) => {
+            if options.verbosity >= 1 {
+                progress::event(&format!(
+                    "target {}: a proxy of {}",
+                    ouroboros_evm::abi::show_address(address),
+                    ouroboros_evm::abi::show_address(implementation)
+                ));
+            }
+            (implementation, code)
+        }
+        None => (address, code.to_vec()),
+    };
+    // A verified contract's ABI from Etherscan; an unverified one's recovered from its code.
+    let (abi, from) = match verified_abi(fork.block().chain_id, source, options) {
+        Ok(abi) => (abi, "verified on Etherscan"),
+        // With no function recovered, the target still gets a raw call.
+        Err(_) => (crate::bytecode::recover(&code), "recovered from its code"),
+    };
+    if options.verbosity >= 1 {
+        let functions = abi.functions().count();
+        progress::event(&format!(
+            "target {}: {functions} function{} {from}{}",
+            ouroboros_evm::abi::show_address(source),
+            if functions == 1 { "" } else { "s" },
+            if abi.fallback.is_some() || abi.receive.is_some() {
+                ", with a fallback"
+            } else {
+                ""
+            }
+        ));
+    }
+    Ok(abi)
 }
 
 /// The implementation a proxy at `address` with runtime `code` delegates to on `fork`, and

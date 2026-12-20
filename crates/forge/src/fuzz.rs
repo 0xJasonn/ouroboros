@@ -697,13 +697,7 @@ fn campaign(
         domain,
         shrink_limit: settings.shrink_limit,
     };
-    check(
-        (&mut interp, &mut coverage),
-        &tree,
-        invariants,
-        &made,
-        (&context, 0),
-    );
+    check(&mut interp, &tree, invariants, &made, (&context, 0));
     if nothing_to_call {
         kept.record(
             (&artifact.name, worker),
@@ -1454,13 +1448,13 @@ fn campaign(
             for address in interp.world.deployed() {
                 context.domain.learn_address(address, &mut rng);
             }
-            let adds = check(
-                (&mut interp, &mut coverage),
+            check(
+                &mut interp,
                 &tree,
                 invariants,
                 &made,
                 (&context, spent(calls)),
-            ) | adds;
+            );
             // Each open property one of whose slots the call changed runs on the state it
             // made, at most [`MAX_TRIGGERED`], each a call of the run.
             let mut triggered: Vec<usize> = triggered
@@ -1540,7 +1534,10 @@ fn campaign(
                 record_tree("tree-forget", &[&"unchanged"]);
                 tree.forget(&mut interp);
                 chain.pop();
-            } else if adds {
+            } else if adds || descending && chain.len() == 1 {
+                // A descent's call is kept whenever it changes something: its new-state
+                // answers cover nothing new by design, past a gate both of whose sides have
+                // run, and the descent goes on only from a kept state.
                 adders.push(state);
                 if descending && chain.len() == 1 {
                     witnessed = Some((state, jobs.ask(&interp.world)));
@@ -2032,17 +2029,17 @@ fn calldata(target: &Target<'_>, args: &[ArgValue<U256>]) -> Vec<u8> {
 
 /// Checks each invariant not yet decided in the loaded state of `tree`, after the calls
 /// `made` records, undoing each check; one that fails gets its verdict from the replay, its
-/// failure event stamped with `run_calls`, the calls every worker has made. Also whether a
-/// check that passed came closer than any kept state's to an outcome no call had at one of its
-/// comparisons, or had it ([`Coverage::comparisons`]): to failing, at an assertion.
+/// failure event stamped with `run_calls`, the calls every worker has made. A check's
+/// comparisons are not scored: an invariant's assertion over a real protocol's totals is
+/// rarely approached by small steps, and keeping states that come closer to it crowds out
+/// those that cover something new.
 fn check(
-    (interp, coverage): (&mut Interp<'_, Trace>, &mut Coverage),
+    interp: &mut Interp<'_, Trace>,
     tree: &Tree,
     invariants: &mut [Check<'_>],
     made: &[Option<Step>],
     (context, run_calls): (&Context<'_, '_>, u64),
-) -> bool {
-    let mut closer = false;
+) {
     let open = invariants
         .iter_mut()
         .filter(|inv| inv.open() && inv.target.is_none());
@@ -2063,8 +2060,6 @@ fn check(
                 None
             }
         };
-        let scored = failure.is_none() && invariant.open();
-        closer |= coverage.comparisons(&interp.world, &interp.rec, scored);
         record_tree("tree-discard", &[&"check"]);
         tree.discard(interp);
         if let Some(failure) = failure {
@@ -2075,7 +2070,6 @@ fn check(
             invariant.repro = repro;
         }
     }
-    closer
 }
 
 /// The verdict on a failure after the calls that made the loaded state of `tree`, then

@@ -1053,6 +1053,37 @@ fn guesses_that_come_closer_to_an_equality_climb_to_it() {
     }
 }
 
+/// `InvDistanceLockTest`'s equality moved into the invariant: the fuzzer doesn't score an
+/// invariant's comparisons, so no guess is kept for coming closer and no seed opens it in
+/// 500,000 calls. Scoring them, seed 1 opened it in under 3 s.
+#[test]
+fn an_invariants_own_comparisons_keep_no_state() {
+    let (root, index) = build_fixture("basic", "fuzz_assert_distance");
+    let mut options = Options::default();
+    ouroboros_forge::settings::load(&root, &mut options).unwrap();
+    let artifact = index
+        .artifacts()
+        .iter()
+        .find(|artifact| artifact.name == "InvAssertDistanceTest")
+        .unwrap();
+    for seed in 1..=4 {
+        let settings = Settings {
+            seed,
+            calls: 500_000,
+            ..SETTINGS
+        };
+        let results = fuzz::run(artifact, &index, &options, settings).results;
+        let [result] = &results[..] else {
+            panic!("{results:?}");
+        };
+        assert!(
+            matches!(result.verdict, Verdict::NoFailure { .. }),
+            "seed {seed}: {:?}",
+            result.verdict
+        );
+    }
+}
+
 /// foundry#10233's example: `keccak256(v) != keccak256("hello")`, whose preimage solc folds
 /// out of the bytecode. The dictionary's strings come from the source, so a `bytes` or
 /// `string` argument draws it, on every seed.

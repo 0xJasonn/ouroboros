@@ -524,6 +524,19 @@ fn a_transformed_guess_opens_the_distance_lock() {
     );
 }
 
+/// The lock's equality moved into the invariant is the same equation for the engine.
+#[test]
+fn a_transformed_guess_fails_the_invariants_own_equality() {
+    let results = run_fixture("basic", "InvAssertDistanceTest");
+    assert_eq!(
+        sequence(verdict(&results, "invariant_unguessed()")),
+        [
+            "DistanceStore.guess(20015998343868)",
+            "then invariant_unguessed()"
+        ]
+    );
+}
+
 /// A symbolic callee may be the test contract, as in forge, where a call to it with these
 /// inputs fails the test.
 #[test]

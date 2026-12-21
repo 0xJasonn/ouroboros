@@ -10,11 +10,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use alloy_primitives::{Address, U256};
+use alloy_primitives::{Address, B256, U256, address};
 use ouroboros_concrete::input;
 use ouroboros_evm::abi::{ArgValue, Scalar};
+use ouroboros_evm::forge_env::{LIBRARY_DEPLOYER, SENDER, TEST_CONTRACT};
 use ouroboros_expr::Width;
 use ouroboros_forge::chimera;
 use ouroboros_forge::fuzz::domains::{Footprint, Probe, with_probe};
@@ -22,6 +24,7 @@ use ouroboros_forge::fuzz::{self, Settings};
 use ouroboros_forge::repro::Ending;
 use ouroboros_forge::runner::domain::{Budget, Label};
 use ouroboros_forge::runner::{self, Options, Verdict};
+use ouroboros_fork::{BlockEnv, Fork, Remote};
 
 use common::build_fixture;
 
@@ -4063,4 +4066,91 @@ fn the_path_report_splits_reached_paths_by_the_side_that_ran_them() {
             "{poke}"
         );
     }
+}
+
+/// A request on a fork reads a slot no call has fetched from the fork: `take(x)` requires
+/// `x <= limit`, and `limit` is 1000 on the fork, unread by the `poke()` that loaded the account.
+/// Read as zero, the domain would be `x = 0` alone.
+#[test]
+fn a_request_on_a_fork_reads_the_slots_no_call_fetched() {
+    let (root, index) = build_fixture("fork", "fuzz_fork_limit");
+    let code = index
+        .artifacts()
+        .iter()
+        .find(|artifact| artifact.name == "ForkLimit")
+        .and_then(|artifact| artifact.deployed.clone())
+        .unwrap();
+    let mut options = Options::default();
+    ouroboros_forge::settings::load(&root, &mut options).unwrap();
+    let vault = address!("0x00000000000000000000000000000000000Dec0D");
+    let block = BlockEnv {
+        chain_id: 1,
+        number: 100,
+        timestamp: U256::from(1000),
+        coinbase: Address::ZERO,
+        prevrandao: B256::ZERO,
+        gas_limit: U256::from(30_000_000u32),
+        base_fee: U256::ZERO,
+    };
+    let remote = Remote {
+        code: code.into(),
+        balance: U256::ZERO,
+        nonce: 1,
+    };
+    let empties = [
+        SENDER,
+        TEST_CONTRACT,
+        LIBRARY_DEPLOYER,
+        Address::ZERO,
+        address!("0x0000000000000000000000000000000000010000"),
+        address!("0x0000000000000000000000000000000000020000"),
+        address!("0x0000000000000000000000000000000000030000"),
+    ]
+    .map(|address| (address, Remote::default()));
+    let accounts = std::iter::once((vault, remote)).chain(empties);
+    let slots = [0, 1000, 0]
+        .into_iter()
+        .enumerate()
+        .map(|(slot, value)| ((vault, U256::from(slot)), U256::from(value)));
+    options.fork = Some(Arc::new(Fork::offline(block, accounts, slots)));
+    let artifact = index
+        .artifacts()
+        .iter()
+        .find(|artifact| artifact.name == "ForkLimitTest")
+        .unwrap();
+    with_probe(artifact, &index, &options, |probe| {
+        let handler = |probe: &Probe<'_, '_>, selector: &str| {
+            probe
+                .handlers()
+                .find(|(_, _, function)| function.signature() == selector)
+                .map(|(_, address, function)| (address, function.clone()))
+                .unwrap()
+        };
+        let sender = probe.senders()[0];
+        let (target, poke) = handler(probe, "poke()");
+        assert!(probe.keep(target, &poke, &[], sender));
+        let (target, take) = handler(probe, "take(uint256)");
+        let word = Scalar::Uint(Width::WORD);
+        let answer = probe
+            .domains_at(
+                target,
+                &take,
+                &[ArgValue::Scalar(word, U256::from(7))],
+                Budget::default(),
+            )
+            .unwrap();
+        let ranges: Vec<Vec<(U256, U256)>> = answer
+            .found
+            .iter()
+            .flat_map(|found| &found.leaves)
+            .map(|pieces| {
+                pieces
+                    .iter()
+                    .map(|piece| (piece.lo(), piece.hi()))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(ranges, [vec![(U256::ZERO, U256::from(1000))]], "{answer:?}");
+    })
+    .unwrap();
 }

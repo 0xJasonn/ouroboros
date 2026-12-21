@@ -13,11 +13,13 @@ use ouroboros_expr::{ExprId, ExprPool, FunId, Sort, Width};
 use crate::alias;
 use crate::word::{Word, well_sorted};
 
-/// What storage holds before the run: fixed values (zero elsewhere), or an unknown
-/// array, so that a result holds for every starting state.
+/// What storage holds before the run: fixed values (zero elsewhere), a fork account's
+/// values known so far (the chain's elsewhere), or an unknown array, so that a result holds
+/// for every starting state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InitialStorage {
     Concrete(BTreeMap<U256, U256>),
+    Fork(BTreeMap<U256, U256>),
     Symbolic,
 }
 
@@ -60,10 +62,14 @@ pub struct Storage {
 }
 
 impl Storage {
-    /// Storage starting as `initial`; a symbolic start is a fresh array named `name#n`.
+    /// Storage starting as `initial`; a symbolic start is a fresh array named `name#n`. A
+    /// fork's slots are known values only here: [`Storage::of_account`] makes the rest read
+    /// from the fork.
     pub(crate) fn new(pool: &mut ExprPool, initial: &InitialStorage, name: &str) -> Self {
         let initial = match initial {
-            InitialStorage::Concrete(slots) => Initial::Concrete(Rc::new(slots.clone())),
+            InitialStorage::Concrete(slots) | InitialStorage::Fork(slots) => {
+                Initial::Concrete(Rc::new(slots.clone()))
+            }
             InitialStorage::Symbolic => Initial::Symbolic(pool.fresh_var(
                 name,
                 Sort::Array {
@@ -79,6 +85,23 @@ impl Storage {
             newest: OrdMap::new(),
             symbolic_keys: Vector::new(),
             remote: None,
+        }
+    }
+
+    /// `account`'s storage starting as `initial`: on a fork, a slot `initial` doesn't hold is
+    /// fetched, not zero.
+    pub(crate) fn of_account(
+        pool: &mut ExprPool,
+        account: Address,
+        initial: &InitialStorage,
+    ) -> Self {
+        let storage = Self::new(pool, initial, "storage");
+        match initial {
+            InitialStorage::Fork(_) => Self {
+                remote: Some(account),
+                ..storage
+            },
+            InitialStorage::Concrete(_) | InitialStorage::Symbolic => storage,
         }
     }
 

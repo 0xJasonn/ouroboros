@@ -108,20 +108,26 @@ pub(super) fn storage_key(world: &World) -> u64 {
 }
 
 /// `world` and `block` as the engine's environment of a call to `target` from `sender` with
-/// `value`: every account's code, storage, balance and nonce, and the block, all concrete.
+/// `value`: every account's code, storage, balance and nonce, and the block, all concrete; a
+/// fork's account holds the slots read so far, and the engine fetches the rest.
 pub(super) fn env_of(
     world: &World,
     block: &Block,
     (target, sender, value): (Address, Address, U256),
 ) -> Env {
     let storage = |account: &ouroboros_concrete::Account| {
-        InitialStorage::Concrete(
-            account
-                .storage
-                .iter()
-                .map(|(&key, &value)| (key, value))
-                .collect(),
-        )
+        let slots = account
+            .storage
+            .iter()
+            .map(|(&key, &value)| (key, value))
+            .collect();
+        // A fork's account holds only the slots read so far: the engine reads the rest
+        // from the fork, as the concrete world does, not as zero.
+        if account.storage.is_remote() {
+            InitialStorage::Fork(slots)
+        } else {
+            InitialStorage::Concrete(slots)
+        }
     };
     let mut accounts = BTreeMap::new();
     let mut own = None;

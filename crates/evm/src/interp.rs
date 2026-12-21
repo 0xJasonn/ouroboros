@@ -503,7 +503,10 @@ impl State {
         let mut storage = OrdMap::new();
         let mut balances = Storage::zero();
         let mut nonces = OrdMap::new();
-        storage.insert(env.address, Storage::new(pool, &env.storage, "storage"));
+        storage.insert(
+            env.address,
+            Storage::of_account(pool, env.address, &env.storage),
+        );
         balances.store(
             address_word(env.address),
             value(pool, env.balance, "balance"),
@@ -514,7 +517,10 @@ impl State {
                 continue;
             }
             code.insert(address, Rc::new(Program::decode(&account.code)));
-            storage.insert(address, Storage::new(pool, &account.storage, "storage"));
+            storage.insert(
+                address,
+                Storage::of_account(pool, address, &account.storage),
+            );
             balances.store(
                 address_word(address),
                 value(pool, account.balance, "balance"),

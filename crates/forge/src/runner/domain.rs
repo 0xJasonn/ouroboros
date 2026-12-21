@@ -307,7 +307,8 @@ pub fn request(
     let guessing = options.solver.clone().with_time_limit_ms(
         u64::try_from(request.budget.query_time.as_millis()).unwrap_or(u64::MAX),
     );
-    let host = Artifacts::new(index, &guessing, &options.lengths, &options.env);
+    let host = Artifacts::new(index, &guessing, &options.lengths, &options.env)
+        .with_fork(options.fork.as_ref());
     let (calls, one_shape) =
         match abi::calldata_named(&mut pool, request.function, &options.lengths, "domain_") {
             Ok(calls) => (calls.calls, calls.lengths.is_empty()),

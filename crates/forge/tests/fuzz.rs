@@ -2697,7 +2697,12 @@ fn a_request_fixes_the_argument_a_storage_key_is_made_of() {
             ArgValue::Scalar(word, U256::from(7)),
         ];
         let answer = probe
-            .domains_at(target, &function, &args, Budget::default())
+            .domains_at(
+                target,
+                &function,
+                (&args, probe.senders()[0], U256::ZERO),
+                Budget::default(),
+            )
             .unwrap();
         assert_eq!(answer.spent.fixed, 1, "{answer:?}");
         // The first exploration stops at the first path that read a key made of `id`, a
@@ -4135,7 +4140,7 @@ fn a_request_on_a_fork_reads_the_slots_no_call_fetched() {
             .domains_at(
                 target,
                 &take,
-                &[ArgValue::Scalar(word, U256::from(7))],
+                (&[ArgValue::Scalar(word, U256::from(7))], sender, U256::ZERO),
                 Budget::default(),
             )
             .unwrap();
@@ -4151,6 +4156,174 @@ fn a_request_on_a_fork_reads_the_slots_no_call_fetched() {
             })
             .collect();
         assert_eq!(ranges, [vec![(U256::ZERO, U256::from(1000))]], "{answer:?}");
+    })
+    .unwrap();
+}
+
+/// The ranges of `answer`'s domains, per leaf.
+fn ranges(answer: &ouroboros_forge::runner::domain::Answer) -> Vec<Vec<Vec<(U256, U256)>>> {
+    answer
+        .found
+        .iter()
+        .map(|found| {
+            found
+                .leaves
+                .iter()
+                .map(|pieces| {
+                    pieces
+                        .iter()
+                        .map(|piece| (piece.lo(), piece.hi()))
+                        .collect()
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// A request asked at a call keeps that call's sender and accounts and its numbers symbolic:
+/// `spend` from `0x20000` may spend up to 200, that sender's allowance, and `spendFor(0x10000, _)`
+/// up to 100, that account's; `spendIf(true, _)` up to 100, its flag fixed; `deposit(7)` sending 7 ties the value to `x`, so the value's box
+/// is `x`'s and Exact, while sending 3 leaves the value a number of its own.
+#[test]
+fn a_request_asked_at_a_call_keeps_its_caller_and_accounts() {
+    let (root, index) = build_fixture("basic", "fuzz_domain_callers");
+    let mut options = Options::default();
+    ouroboros_forge::settings::load(&root, &mut options).unwrap();
+    let artifact = index
+        .artifacts()
+        .iter()
+        .find(|artifact| artifact.name == "DomainsCallersTest")
+        .unwrap();
+    with_probe(artifact, &index, &options, |probe| {
+        let handler = |name: &str| {
+            probe
+                .handlers()
+                .find(|(contract, _, function)| {
+                    *contract == "DomainCallers" && function.name == name
+                })
+                .map(|(_, address, function)| (address, function.clone()))
+                .unwrap()
+        };
+        let word = Scalar::Uint(Width::WORD);
+        let (sender, other) = (
+            address!("0x0000000000000000000000000000000000020000"),
+            address!("0x0000000000000000000000000000000000010000"),
+        );
+        let point = |address: Address| {
+            let word = U256::from_be_slice(address.as_slice());
+            vec![(word, word)]
+        };
+        let (target, spend) = handler("spend");
+        let args = [ArgValue::Scalar(word, U256::from(5))];
+        let answer = probe
+            .domains_at(
+                target,
+                &spend,
+                (&args, sender, U256::ZERO),
+                Budget::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            ranges(&answer),
+            [[vec![(U256::ZERO, U256::from(200))]]],
+            "{answer:?}"
+        );
+        let sender_box: Vec<_> = answer.found[0]
+            .sender
+            .iter()
+            .map(|piece| (piece.lo(), piece.hi()))
+            .collect();
+        assert_eq!(sender_box, point(sender));
+        assert_eq!(answer.found[0].label, Label::Exact);
+        assert!(
+            !answer.complete,
+            "another sender may pass where this one doesn't"
+        );
+        let (target, spend_for) = handler("spendFor");
+        let args = [
+            ArgValue::Scalar(Scalar::Address, U256::from_be_slice(other.as_slice())),
+            ArgValue::Scalar(word, U256::from(5)),
+        ];
+        let answer = probe
+            .domains_at(
+                target,
+                &spend_for,
+                (&args, sender, U256::ZERO),
+                Budget::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            ranges(&answer),
+            [[point(other), vec![(U256::ZERO, U256::from(100))]]],
+            "{answer:?}"
+        );
+        // A flag no storage key is made of is fixed too: one path, the open one.
+        let (target, spend_if) = handler("spendIf");
+        let args = [
+            ArgValue::Scalar(Scalar::Bool, U256::from(1)),
+            ArgValue::Scalar(word, U256::from(5)),
+        ];
+        let answer = probe
+            .domains_at(
+                target,
+                &spend_if,
+                (&args, sender, U256::ZERO),
+                Budget::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            ranges(&answer),
+            [[
+                vec![(U256::from(1), U256::from(1))],
+                vec![(U256::ZERO, U256::from(100))]
+            ]],
+            "{answer:?}"
+        );
+        let (target, deposit) = handler("deposit");
+        let args = [ArgValue::Scalar(word, U256::from(7))];
+        let answer = probe
+            .domains_at(
+                target,
+                &deposit,
+                (&args, sender, U256::from(7)),
+                Budget::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            ranges(&answer),
+            [[vec![(U256::ZERO, U256::from(50))]]],
+            "{answer:?}"
+        );
+        let [found] = answer.found.as_slice() else {
+            panic!("{answer:?}");
+        };
+        let value: Vec<_> = found
+            .value
+            .iter()
+            .map(|piece| (piece.lo(), piece.hi()))
+            .collect();
+        assert_eq!(value, [(U256::ZERO, U256::from(50))]);
+        assert_eq!(found.value_arg, Some(0));
+        assert_eq!(found.label, Label::Exact);
+        // Sent 3 with 7, the value is a number of its own: the boxes ignore that they are equal.
+        let answer = probe
+            .domains_at(
+                target,
+                &deposit,
+                (&args, sender, U256::from(3)),
+                Budget::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            ranges(&answer),
+            [[vec![(U256::ZERO, U256::from(50))]]],
+            "{answer:?}"
+        );
+        let [found] = answer.found.as_slice() else {
+            panic!("{answer:?}");
+        };
+        assert_eq!(found.value_arg, None);
+        assert!(matches!(found.label, Label::Hint(_)), "{found:?}");
     })
     .unwrap();
 }

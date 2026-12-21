@@ -135,7 +135,8 @@ impl Probe<'_, '_> {
         job.run(self.index, self.artifact, self.options, &self.senders)
     }
 
-    /// The domains of `function` at `target`, as asked at a call of it with `args`.
+    /// The domains of `function` at `target`, as the campaign asks at a call of it with `args`
+    /// from `sender` sending `value`: the most value is the sender's balance.
     ///
     /// # Errors
     ///
@@ -144,20 +145,26 @@ impl Probe<'_, '_> {
         &self,
         target: Address,
         function: &Function,
-        args: &[ArgValue<U256>],
+        (args, sender, value): (&[ArgValue<U256>], Address, U256),
         budget: Budget,
     ) -> Result<Answer, String> {
         let interp = self
             .interp
             .as_ref()
             .ok_or("the probe lost its interpreter")?;
+        let most = interp
+            .world
+            .accounts
+            .get(&sender)
+            .map_or(U256::ZERO, |account| account.balance);
         let job = Job::new(
             (&interp.world, &interp.block),
-            (target, function, U256::ZERO),
+            (target, function, most),
             self.preimages.clone(),
             budget,
         )?
-        .at(args);
+        .at(args)
+        .from(sender, value);
         job.run(self.index, self.artifact, self.options, &self.senders)
     }
 
@@ -650,6 +657,8 @@ pub(super) struct Job {
     budget: Budget,
     /// The arguments of the call the request was asked at, if any ([`domain::Request::args`]).
     args: Option<Vec<ArgValue<U256>>>,
+    /// That call's sender and value ([`domain::Request::caller`]).
+    caller: Option<(Address, U256)>,
     /// The branch a gap request aims at ([`domain::Request::goal`]).
     goal: Option<domain::Goal>,
 }
@@ -677,6 +686,7 @@ impl Job {
             max_value,
             budget,
             args: None,
+            caller: None,
             goal: None,
         })
     }
@@ -685,6 +695,14 @@ impl Job {
     pub(super) fn at(self, args: &[ArgValue<U256>]) -> Self {
         Self {
             args: Some(args.to_vec()),
+            ..self
+        }
+    }
+
+    /// The request asked from `sender` with `value` ([`domain::Request::caller`]).
+    pub(super) fn from(self, sender: Address, value: U256) -> Self {
+        Self {
+            caller: Some((sender, value)),
             ..self
         }
     }
@@ -715,6 +733,7 @@ impl Job {
             max_value: self.max_value,
             budget: self.budget,
             args: self.args.as_deref(),
+            caller: self.caller,
             goal: self.goal.as_ref(),
         };
         domain::request(index, artifact, options, &request).map_err(|error| error.to_string())
@@ -798,12 +817,13 @@ impl Helper {
 pub(super) struct Gone;
 
 /// Sends the helper a request for the domains of `target` (callee `at`) in `world` and
-/// `block`, asked at a call of it with `args`. Whether it went: a handler with no code gets
-/// none, an empty answer.
+/// `block`, asked at a call of it with `args` from `caller`, its sender and value. Whether it
+/// went: a handler with no code gets none, an empty answer.
 pub(super) fn send(
     helper: &Helper,
     (world, block): (&World, &Block),
     (at, target, max_value, args): (usize, &Target<'_>, U256, &[ArgValue<U256>]),
+    caller: (Address, U256),
     preimages: Vec<Vec<u8>>,
     budget: Budget,
     book: &mut Book,
@@ -820,7 +840,7 @@ pub(super) fn send(
         budget,
     )
     .map_err(|error| diagnose::event("domains-error", &[&target.name(), &error]))
-    .is_ok_and(|job| helper.send(job.at(args)));
+    .is_ok_and(|job| helper.send(job.at(args).from(caller.0, caller.1)));
     if !sent {
         book.answered(at, 0, false);
     } else if runner::coverage::enabled()
@@ -1512,13 +1532,14 @@ pub(super) fn sample(
     args
 }
 
-/// The sender and value of a call drawn from `found`, kept as the fuzzer chose them when
-/// they lie in the domain's boxes, as [`sample`] keeps its arguments. Otherwise a sender of
-/// `senders` inside its box, and a value inside its box no more than `most` allows that
-/// sender; with none that fits, the fuzzer's own, and the call may leave the path.
+/// The sender and value of a call drawn from `found` with `args`, kept as the fuzzer chose
+/// them when they lie in the domain's boxes, as [`sample`] keeps its arguments. Otherwise a
+/// sender of `senders` inside its box, and a value inside its box no more than `most` allows
+/// that sender; with none that fits, the fuzzer's own, and the call may leave the path. A
+/// value the domain ties to an argument ([`Found::value_arg`]) is that argument's, up to `most`.
 pub(super) fn caller(
     found: &Found,
-    (sender, value): (Address, U256),
+    (sender, value, args): (Address, U256, &[ArgValue<U256>]),
     senders: &[Address],
     most: impl Fn(Address) -> U256,
     rng: &mut Rng,
@@ -1541,6 +1562,9 @@ pub(super) fn caller(
             .unwrap_or(sender)
     };
     let most = most(sender);
+    if let Some(&ArgValue::Scalar(_, tied)) = found.value_arg.and_then(|at| args.get(at)) {
+        return (sender, tied.min(most));
+    }
     if value <= most && within(&found.value, value) {
         return (sender, value);
     }
@@ -1988,6 +2012,7 @@ mod tests {
                 sender: A,
                 value: U256::ZERO,
             },
+            value_arg: None,
         }
     }
 
@@ -2093,24 +2118,43 @@ mod tests {
         found.value = vec![Abs::range(U256::from(10), U256::from(20), width).unwrap()];
         let mut rng = Rng::new(1);
         let plenty = |_| U256::from(100);
-        let kept = caller(&found, (B, U256::from(15)), &[A, B], plenty, &mut rng);
+        let kept = caller(&found, (B, U256::from(15), &[]), &[A, B], plenty, &mut rng);
         assert_eq!(kept, (B, U256::from(15)));
         for _ in 0..200 {
-            let (sender, value) = caller(&found, (A, U256::ZERO), &[A, B], plenty, &mut rng);
+            let (sender, value) = caller(&found, (A, U256::ZERO, &[]), &[A, B], plenty, &mut rng);
             assert_eq!(sender, B);
             assert!((10..=20).contains(&value.to::<u64>()), "{value}");
         }
         // A sender that can't send the box's least value keeps what it can.
         let poor = |_| U256::from(5);
-        let (_, value) = caller(&found, (A, U256::from(7)), &[A, B], poor, &mut rng);
+        let (_, value) = caller(&found, (A, U256::from(7), &[]), &[A, B], poor, &mut rng);
         assert_eq!(value, U256::from(5));
         // No sender in the box: the fuzzer's own stays.
-        let (sender, _) = caller(&found, (A, U256::ZERO), &[A], plenty, &mut rng);
+        let (sender, _) = caller(&found, (A, U256::ZERO, &[]), &[A], plenty, &mut rng);
         assert_eq!(sender, A);
         // Open boxes keep both.
         let open = one_leaf(Vec::new(), domain::Label::Exact);
-        let kept = caller(&open, (A, U256::from(3)), &[A, B], plenty, &mut rng);
+        let kept = caller(&open, (A, U256::from(3), &[]), &[A, B], plenty, &mut rng);
         assert_eq!(kept, (A, U256::from(3)));
+    }
+
+    /// A domain whose value is tied to an argument sends that argument's value, up to what
+    /// the sender holds, whatever the fuzzer's own value or the value's box.
+    #[test]
+    fn a_drawn_call_sends_the_argument_its_value_is_tied_to() {
+        let width = ouroboros_expr::Width::WORD;
+        let mut found = one_leaf(Vec::new(), domain::Label::Exact);
+        found.value = vec![Abs::range(U256::from(10), U256::from(20), width).unwrap()];
+        found.value_arg = Some(0);
+        let mut rng = Rng::new(1);
+        let word = ouroboros_evm::abi::Scalar::Uint(width);
+        let args = [ArgValue::Scalar(word, U256::from(12))];
+        let plenty = |_| U256::from(100);
+        let drawn = caller(&found, (A, U256::from(15), &args), &[A], plenty, &mut rng);
+        assert_eq!(drawn, (A, U256::from(12)));
+        let poor = |_| U256::from(5);
+        let drawn = caller(&found, (A, U256::from(15), &args), &[A], poor, &mut rng);
+        assert_eq!(drawn, (A, U256::from(5)));
     }
 
     /// A value below an open-ended Exact box is clamped to just past its bound, as a

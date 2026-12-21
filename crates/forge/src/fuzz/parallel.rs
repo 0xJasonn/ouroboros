@@ -322,6 +322,7 @@ mod tests {
                 sender: Address::ZERO,
                 value: U256::ZERO,
             },
+            value_arg: None,
         };
         let hub = Hub::new(0);
         let (mut lead, mut other) = (Book::new(1), Book::new(1));

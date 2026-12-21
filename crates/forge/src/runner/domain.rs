@@ -18,10 +18,10 @@ use alloy_json_abi::{Function, StateMutability};
 use alloy_primitives::{Address, U256};
 use ouroboros_branch::{Abs, Bounds, Budget as BranchBudget, Feasibility};
 use ouroboros_concrete::Novelty;
-use ouroboros_evm::abi::ArgValue;
+use ouroboros_evm::abi::{ArgValue, Scalar};
 use ouroboros_evm::{
-    Byte, Calldata, Config, Env, Halt, Input, Outcome, Path, Program, State, To, TxInput, Word,
-    explore_tx_until,
+    Byte, Calldata, Config, Env, Halt, Input, Opcode, Outcome, Path, Program, State, To, TxInput,
+    Word, explore_tx_until,
 };
 use ouroboros_expr::{ExprId, ExprPool, Model, Node, Sort, Value, VarId, Width, eval};
 use ouroboros_smt::{
@@ -88,6 +88,15 @@ pub struct Request<'a> {
     /// 16). The other arguments stay symbolic, so a domain is one argument's range at the
     /// others' values, and its box of a fixed argument is that one value.
     pub args: Option<&'a [ArgValue<U256>]>,
+    /// The sender and value of the call the request was asked at. With them, and `args`,
+    /// the request keeps only the call's numbers symbolic: the sender is this one, each
+    /// top-level argument that isn't an integer is fixed at its value in `args`, and a payable
+    /// handler's value is the `uint` argument it equalled, as the fuzzer couples them, or else
+    /// a number of its own. A symbolic sender or address keys each mapping read it reaches with
+    /// a hash of a variable, compared with every slot of the mapping: on AlkemiEarn's `borrow`,
+    /// with one sender in the pool, 120 s without finishing, against 18 ms with it fixed.
+    /// So a domain is the range of the call's numbers for this caller and these accounts.
+    pub caller: Option<(Address, U256)>,
     /// For a gap request, the branch to reach: the exploration stops at the first path that
     /// runs it, which is the answer's one domain, whatever its outcome, as a gap may end in a
     /// revert.
@@ -165,6 +174,9 @@ pub struct Found {
     pub value: Pieces,
     pub label: Label,
     pub witness: Witness,
+    /// The top-level argument the value is ([`Request::caller`]): a call drawn from the
+    /// domain sends that argument's value.
+    pub value_arg: Option<usize>,
 }
 
 /// A run's inputs, concrete.
@@ -320,10 +332,18 @@ pub fn request(
             }
         };
     let sender_var = pool.fresh_var("domain_sender", Sort::BitVec(Width::ADDRESS));
-    let sender = sorted(pool.zero_extend(96, sender_var));
-    let allowed = one_of(&mut pool, sender_var, request.senders);
+    let (sender, allowed) = match request.caller {
+        Some((from, _)) => (
+            pool.word(U256::from_be_bytes(from.into_word().0)),
+            one_of(&mut pool, sender_var, &[from]),
+        ),
+        None => (
+            sorted(pool.zero_extend(96, sender_var)),
+            one_of(&mut pool, sender_var, request.senders),
+        ),
+    };
     start.assume(&pool, allowed, &[]);
-    let value = pool.fresh_var("domain_value", Sort::BitVec(Width::WORD));
+    let free_value = pool.fresh_var("domain_value", Sort::BitVec(Width::WORD));
     let payable = request.function.state_mutability == StateMutability::Payable;
     let deadline = Instant::now() + request.budget.time;
     let mut answer = Answer::default();
@@ -331,7 +351,25 @@ pub fn request(
     // An address argument is a known account or a fresh one, as in the invariant search: an
     // unconstrained one aliases every account its mapping reads could hit.
     let addresses = AddressPool::of(&start, request.senders);
+    // Whether the request fixed an input the handler takes from its caller: then a path no
+    // input runs here may have inputs with another sender or account. The sender counts only
+    // for code that can read it.
+    let mut narrowed =
+        request.caller.is_some() && request.senders.len() > 1 && reads_sender(request.code);
     'calls: for mut call in calls {
+        if request.caller.is_some()
+            && let Some(values) = request.args
+        {
+            let others = not_integers(&call.args);
+            narrowed |= !others.is_empty();
+            call = fix(&mut pool, call, &others, values);
+        }
+        let value_arg = match (request.caller, request.args) {
+            (Some((_, value)), Some(values)) if payable && !value.is_zero() => {
+                equal_uint(&call.args, values, value)
+            }
+            _ => None,
+        };
         // The scalar arguments a storage key may be made of: each top-level one the request
         // has a value for, with its variable.
         let mut watched = request
@@ -340,6 +378,7 @@ pub fn request(
         let most = request.budget.paths;
         let machines = request.budget.machines;
         let (mut exploration, over, late, hit) = loop {
+            let value = sent(&mut pool, &call, value_arg, free_value);
             let mut from = start.clone();
             if let Some(in_pool) = addresses.condition(&mut pool, &call.args) {
                 from.assume(&pool, in_pool, &[]);
@@ -500,6 +539,7 @@ pub fn request(
                 answer.timed_out = true;
                 continue;
             }
+            let value = sent(&mut pool, &call, value_arg, free_value);
             let inputs = Inputs {
                 args: &call.args,
                 sender: sender_var,
@@ -514,14 +554,15 @@ pub fn request(
                 spent: &mut answer.spent,
             };
             if let Some(found) = found(&mut pool, options, &path, &inputs, asking)? {
-                answer.found.push(found);
+                answer.found.push(Found { value_arg, ..found });
             }
         }
         answer.spent.solve += started.elapsed();
     }
     answer.spent.queries = request.budget.queries - queries;
-    // With an argument fixed, a path no input runs may have one at another value.
+    // With an input fixed, a path no input runs may have one at another value.
     answer.complete = answer.cut.is_none()
+        && !narrowed
         && answer.spent.fixed == 0
         && answer.found.len() == answer.spent.returned
         && one_shape;
@@ -531,6 +572,73 @@ pub fn request(
         }
     }
     Ok(answer)
+}
+
+/// Whether `code` may see its caller: it reads `CALLER` or `ORIGIN`, or runs other code in
+/// its own frame, where `CALLER` is its caller still. The compiler's metadata at the end, a
+/// CBOR map whose length the last two bytes give, isn't code and is left out.
+fn reads_sender(code: &[u8]) -> bool {
+    let code = match code {
+        [.., high, low] => {
+            let trailer = usize::from(u16::from_be_bytes([*high, *low])) + 2;
+            code.len()
+                .checked_sub(trailer)
+                .filter(|&end| matches!(code.get(end), Some(0xa1..=0xa4)))
+                .and_then(|end| code.get(..end))
+                .unwrap_or(code)
+        }
+        _ => code,
+    };
+    Program::decode(code).instrs().iter().any(|instr| {
+        matches!(
+            instr.op,
+            Opcode::Caller | Opcode::Origin | Opcode::DelegateCall | Opcode::CallCode
+        )
+    })
+}
+
+/// The top-level scalar arguments of `args` that aren't integers: addresses, booleans and
+/// fixed bytes, which a request asked at a call fixes at the call's values.
+fn not_integers(args: &[Arg]) -> Vec<usize> {
+    args.iter()
+        .enumerate()
+        .filter(|(_, arg)| match arg.value {
+            ArgValue::Scalar(Scalar::Address | Scalar::Bool | Scalar::FixedBytes(_), _) => true,
+            ArgValue::Scalar(Scalar::Uint(_) | Scalar::Int(_), _)
+            | ArgValue::Bytes { .. }
+            | ArgValue::Array { .. }
+            | ArgValue::Tuple(_) => false,
+        })
+        .map(|(at, _)| at)
+        .collect()
+}
+
+/// The first top-level `uint` argument whose value in `values` is `value`.
+fn equal_uint(args: &[Arg], values: &[ArgValue<U256>], value: U256) -> Option<usize> {
+    args.iter().zip(values).position(|(arg, given)| {
+        matches!(arg.value, ArgValue::Scalar(Scalar::Uint(_), _))
+            && matches!(*given, ArgValue::Scalar(Scalar::Uint(_), word) if word == value)
+    })
+}
+
+/// The value a call sends: argument `value_arg` of `call`, as a word, if the value is tied to
+/// it; else `free`, a variable.
+fn sent(pool: &mut ExprPool, call: &abi::Call, value_arg: Option<usize>, free: ExprId) -> ExprId {
+    let tied = value_arg
+        .and_then(|at| call.args.get(at))
+        .and_then(|arg| match arg.value {
+            ArgValue::Scalar(Scalar::Uint(width), leaf) => Some((width, leaf)),
+            ArgValue::Scalar(
+                Scalar::Int(_) | Scalar::Address | Scalar::Bool | Scalar::FixedBytes(_),
+                _,
+            )
+            | ArgValue::Bytes { .. }
+            | ArgValue::Array { .. }
+            | ArgValue::Tuple(_) => None,
+        });
+    tied.map_or(free, |(width, leaf)| {
+        sorted(pool.zero_extend(256 - width.bits(), leaf))
+    })
 }
 
 /// The top-level scalar arguments of `args` that `values` has a scalar for, by index, with
@@ -747,6 +855,7 @@ fn found(
         value,
         label,
         witness,
+        value_arg: None,
     }))
 }
 

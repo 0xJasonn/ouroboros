@@ -1203,6 +1203,7 @@ fn campaign(
                         helper,
                         (&interp.world, &interp.block),
                         (at, &callee.target, most, &args),
+                        (sender, value),
                         preimages.all(),
                         domains.budget,
                         &mut book,
@@ -1226,7 +1227,7 @@ fn campaign(
                         };
                         let (sender, value) = domains::caller(
                             &entry.found,
-                            (sender, value),
+                            (sender, value, &args),
                             &senders,
                             most,
                             &mut rng,

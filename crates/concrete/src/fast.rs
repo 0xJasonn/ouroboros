@@ -36,8 +36,11 @@ pub(crate) struct Fast {
     pub(crate) of: Vec<u32>,
     pub(crate) folded: Vec<u8>,
     /// For each instruction, the static gas of the instructions of `insts` it stands for:
-    /// itself and those translated into nothing just before it.
+    /// itself and those translated into nothing just before it, and for a section's last
+    /// instruction those translated into nothing after it too.
     pub(crate) gas: Vec<u32>,
+    /// For each instruction, the part of its `gas` that is for instructions after it.
+    pub(crate) after: Vec<u32>,
     /// Each `PushJumpEq`, by index in order, with the instruction of `insts` its `EQ` is.
     pub(crate) eqs: Vec<(u32, u32)>,
     /// Each section that grew into a trace, with the instructions of `insts` it runs, in
@@ -223,6 +226,8 @@ struct Section<'a> {
     gas: &'a [u16],
     /// The static gas of the instructions translated since the last one emitted.
     pending: u32,
+    /// The gas [`Section::finish`] gave the last instruction for those after it.
+    after: u32,
     /// For each byte offset, the index of the `JUMPDEST` there, or [`NONE`].
     dests: &'a [u32],
     starts: &'a FixedBitSet,
@@ -267,6 +272,7 @@ impl<'a> Section<'a> {
             insts,
             gas,
             pending: 0,
+            after: 0,
             dests,
             starts,
             tracing: false,
@@ -301,13 +307,18 @@ impl<'a> Section<'a> {
     }
 
     /// Gives the gas of instructions translated into nothing at the end to the last one
-    /// emitted, or to a new instruction that does nothing if none was.
+    /// emitted, or to a new instruction that does nothing if none was. The last one keeps it
+    /// as gas for after it: an instruction that reads evm2's remaining gas, such as `GAS`,
+    /// must not count it as spent.
     fn finish(&mut self, orig: usize) {
         if self.pending == 0 {
             return;
         }
         match self.out.last_mut() {
-            Some(last) => last.3 += std::mem::take(&mut self.pending),
+            Some(last) => {
+                self.after = std::mem::take(&mut self.pending);
+                last.3 += self.after;
+            }
             None => self.emit(Inst::new(Op::Height, 0), orig),
         }
     }
@@ -814,6 +825,7 @@ impl<'a> Section<'a> {
     /// Translates the section that starts at `k`, with this section's `plan`.
     fn translate(&mut self, k: usize, tracing: bool) -> Option<()> {
         self.pending = 0;
+        self.after = 0;
         self.tracing = tracing;
         self.path.clear();
         self.folded = 0;
@@ -847,6 +859,7 @@ pub(crate) fn translate(
         of: vec![NONE; insts.len()],
         folded: Vec::with_capacity(insts.len()),
         gas: Vec::with_capacity(insts.len()),
+        after: Vec::with_capacity(insts.len()),
         eqs: Vec::new(),
         traces: Vec::new(),
     };
@@ -879,6 +892,12 @@ pub(crate) fn translate(
                     fast.orig.push(orig);
                     fast.folded.push(folded);
                     fast.gas.push(g);
+                    fast.after.push(0);
+                }
+                if let Some(last) = fast.after.last_mut()
+                    && !section.out.is_empty()
+                {
+                    *last = section.after;
                 }
             }
             None => {
@@ -890,6 +909,7 @@ pub(crate) fn translate(
                     fast.orig.push(index(o));
                     fast.folded.push(0);
                     fast.gas.push(u32::from(gas.get(o).copied().unwrap_or(0)));
+                    fast.after.push(0);
                 }
             }
         }
@@ -1469,5 +1489,28 @@ mod tests {
         assert!(init.translation(0).is_none());
         let ops = |code: &Analysis| code.insts.iter().map(|i| (i.op, i.arg)).collect::<Vec<_>>();
         assert_eq!(ops(init), ops(runtime));
+    }
+
+    /// `GAS` reads evm2's remaining gas when the stack operations after it at the end of its
+    /// section translate into nothing: their gas, given to `GAS`, is charged ahead of it, not
+    /// spent before it (EEST `precomps_eip2929_cancun`).
+    #[test]
+    fn gas_last_in_its_section_does_not_count_the_operations_after_it() {
+        // PUSH0 | JUMPDEST GAS SWAP1 POP | JUMPDEST PUSH0 MSTORE PUSH1 32 PUSH0 RETURN: the
+        // middle section leaves the height as it found it, so nothing follows `GAS` in it.
+        let bytes = [
+            0x5f, 0x5b, 0x5a, 0x90, 0x50, 0x5b, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3,
+        ];
+        let code = Code::new(&bytes, Hardfork::Osaka);
+        let section: Vec<Op> = code.analysis().translated_now().fast[2..5]
+            .iter()
+            .map(|i| i.op)
+            .collect();
+        assert_eq!(section, [Op::JumpDest, Op::Gas, Op::JumpDest]);
+        let Outcome::Halted(Halt::Return(data)) = call(code) else {
+            panic!("no return");
+        };
+        // 1_000_000 less the transaction's 21_000, `PUSH0`'s 2, `JUMPDEST`'s 1 and `GAS`'s 2.
+        assert_eq!(U256::from_be_slice(&data), U256::from(978_995));
     }
 }

@@ -1306,8 +1306,9 @@ fn ends_segment(op: Op) -> bool {
 /// For each `fast` instruction, the static gas of the segment from it on (charged where a
 /// segment is entered) and of the part after it (charged ahead of it, and given back where an
 /// instruction needs evm2's remaining gas). A segment runs on through `Goto`s and ends at an
-/// instruction [`ends_segment`] or before a `JUMPDEST`, which charges its own.
-fn segment_gas(fast: &[Inst], attached: &[u32]) -> (Vec<u32>, Vec<u32>) {
+/// instruction [`ends_segment`] or before a `JUMPDEST`, which charges its own. Of an
+/// instruction's `attached` gas, `trailing` is for instructions after it.
+fn segment_gas(fast: &[Inst], attached: &[u32], trailing: &[u32]) -> (Vec<u32>, Vec<u32>) {
     let n = fast.len();
     let (mut total, mut rest) = (vec![0u32; n], vec![0u32; n]);
     let mut done = vec![false; n];
@@ -1348,7 +1349,7 @@ fn segment_gas(fast: &[Inst], attached: &[u32]) -> (Vec<u32>, Vec<u32>) {
             if let (Some(r), Some(t), Some(d)) =
                 (rest.get_mut(q), total.get_mut(q), done.get_mut(q))
             {
-                *r = acc;
+                *r = acc.saturating_add(trailing.get(q).copied().unwrap_or(0));
                 acc = acc.saturating_add(attached.get(q).copied().unwrap_or(0));
                 *t = acc;
                 *d = true;
@@ -1683,7 +1684,7 @@ impl Translation {
             }),
             "a jump goes on past its target, so every target must be a JUMPDEST in `fast`"
         );
-        let (fast_gas, fast_rest) = segment_gas(&fast.insts, &fast.gas);
+        let (fast_gas, fast_rest) = segment_gas(&fast.insts, &fast.gas, &fast.after);
         let jumps = jump_records(insts, pcs, &fast);
         let mut fast_insts = fast.insts;
         fast_insts.extend(std::iter::repeat_n(Inst::new(Op::Stop, 0), PAD));

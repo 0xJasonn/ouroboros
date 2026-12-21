@@ -22,7 +22,7 @@ use ouroboros_forge::chimera;
 use ouroboros_forge::fuzz::domains::{Footprint, Probe, with_probe};
 use ouroboros_forge::fuzz::{self, Settings};
 use ouroboros_forge::repro::Ending;
-use ouroboros_forge::runner::domain::{Budget, Label};
+use ouroboros_forge::runner::domain::{Budget, Keyed, Label};
 use ouroboros_forge::runner::{self, Options, Verdict};
 use ouroboros_fork::{BlockEnv, Fork, Remote};
 
@@ -2672,7 +2672,7 @@ fn a_requests_address_arguments_come_from_the_address_pool() {
 /// A request asked at a call fixes the argument a storage key is made of at the call's value
 /// and keeps the other symbolic: `capped(4, 7)` reads `caps[4 % 3]`, so `x` lies in `[0, 80]`,
 /// exactly, with `id` at 4. Its answer isn't complete: another `id` may pass where this one
-/// doesn't.
+/// doesn't. Asked again knowing `id` keys storage, it skips the exploration that finds it.
 #[test]
 fn a_request_fixes_the_argument_a_storage_key_is_made_of() {
     let (root, index) = build_fixture("basic", "fuzz_keyed_argument");
@@ -2701,6 +2701,7 @@ fn a_request_fixes_the_argument_a_storage_key_is_made_of() {
                 target,
                 &function,
                 (&args, probe.senders()[0], U256::ZERO),
+                &[],
                 Budget::default(),
             )
             .unwrap();
@@ -2730,6 +2731,85 @@ fn a_request_fixes_the_argument_a_storage_key_is_made_of() {
                 vec![(U256::ZERO, U256::from(80))]
             ]
         );
+        // `caps[id % 3]` is no entry keyed by `id` itself: `id` stays at the call's value.
+        let keyed = [Keyed {
+            at: 0,
+            mapping: None,
+        }];
+        assert_eq!(answer.keyed, keyed);
+        // Told that `id` keys storage, the next request fixes it up front: one exploration,
+        // the same domain.
+        let again = probe
+            .domains_at(
+                target,
+                &function,
+                (&args, probe.senders()[0], U256::ZERO),
+                &answer.keyed,
+                Budget::default(),
+            )
+            .unwrap();
+        assert_eq!((again.spent.fixed, again.keyed.as_slice()), (1, &keyed[..]));
+        assert!(again.spent.machines < answer.spent.machines, "{again:?}");
+        assert_eq!(again.found.len(), 1);
+        assert_eq!(again.found[0].leaves, found.leaves);
+    })
+    .unwrap();
+}
+
+/// An argument that keys a mapping by itself is fixed at the call's value if the mapping
+/// lists it, else at a key it lists, the one the value picks: `caps` lists 0, 1 and 2, so
+/// `listedCap(7, _)` asks at `id` 1 (7 mod 3), where `x` lies in `[0, 80]`, and
+/// `listedCap(2, _)` at 2, `[0, 120]`. Told up front, a request makes the same choice.
+#[test]
+fn a_request_fixes_an_unlisted_key_at_one_its_mapping_lists() {
+    let (root, index) = build_fixture("basic", "fuzz_listed_key");
+    let mut options = Options::default();
+    ouroboros_forge::settings::load(&root, &mut options).unwrap();
+    let artifact = index
+        .artifacts()
+        .iter()
+        .find(|artifact| artifact.name == "DomainsTest")
+        .unwrap();
+    with_probe(artifact, &index, &options, |probe| {
+        let (target, function) = probe
+            .handlers()
+            .find(|(contract, _, function)| {
+                *contract == "DomainGuards" && function.name == "listedCap"
+            })
+            .map(|(_, address, function)| (address, function.clone()))
+            .unwrap();
+        let word = Scalar::Uint(Width::WORD);
+        let ask = |id: u64, keyed: &[Keyed]| {
+            let args = [
+                ArgValue::Scalar(word, U256::from(id)),
+                ArgValue::Scalar(word, U256::from(5)),
+            ];
+            probe
+                .domains_at(
+                    target,
+                    &function,
+                    (&args, probe.senders()[0], U256::ZERO),
+                    keyed,
+                    Budget::default(),
+                )
+                .unwrap()
+        };
+        let point = |value: u64| vec![(U256::from(value), U256::from(value))];
+        let up_to = |value: u64| vec![(U256::ZERO, U256::from(value))];
+        let answer = ask(7, &[]);
+        assert_eq!(ranges(&answer), [[point(1), up_to(80)]], "{answer:?}");
+        let [keyed] = answer.keyed.as_slice() else {
+            panic!("{answer:?}");
+        };
+        assert_eq!(
+            (keyed.at, keyed.mapping.map(|(_, slot)| slot.is_zero())),
+            (0, Some(false))
+        );
+        let answer = ask(2, &[]);
+        assert_eq!(ranges(&answer), [[point(2), up_to(120)]], "{answer:?}");
+        let again = ask(7, &[*keyed]);
+        assert_eq!(ranges(&again), [[point(1), up_to(80)]], "{again:?}");
+        assert_eq!(again.keyed, [*keyed]);
     })
     .unwrap();
 }
@@ -4141,6 +4221,7 @@ fn a_request_on_a_fork_reads_the_slots_no_call_fetched() {
                 target,
                 &take,
                 (&[ArgValue::Scalar(word, U256::from(7))], sender, U256::ZERO),
+                &[],
                 Budget::default(),
             )
             .unwrap();
@@ -4182,7 +4263,9 @@ fn ranges(answer: &ouroboros_forge::runner::domain::Answer) -> Vec<Vec<Vec<(U256
 
 /// A request asked at a call keeps that call's sender and accounts and its numbers symbolic:
 /// `spend` from `0x20000` may spend up to 200, that sender's allowance, and `spendFor(0x10000, _)`
-/// up to 100, that account's; `spendIf(true, _)` up to 100, its flag fixed; `deposit(7)` sending 7 ties the value to `x`, so the value's box
+/// up to 100, that account's, while `spendFor(0xdead, _)`, an address outside the pool, asks at
+/// an account `allowed` lists, and `payOwner(0xdead, _)` and `payOwner(0x10000, _)` at the owner;
+/// `spendIf(true, _)` up to 100, its flag fixed; `deposit(7)` sending 7 ties the value to `x`, so the value's box
 /// is `x`'s and Exact, while sending 3 leaves the value a number of its own.
 #[test]
 fn a_request_asked_at_a_call_keeps_its_caller_and_accounts() {
@@ -4220,6 +4303,7 @@ fn a_request_asked_at_a_call_keeps_its_caller_and_accounts() {
                 target,
                 &spend,
                 (&args, sender, U256::ZERO),
+                &[],
                 Budget::default(),
             )
             .unwrap();
@@ -4249,12 +4333,69 @@ fn a_request_asked_at_a_call_keeps_its_caller_and_accounts() {
                 target,
                 &spend_for,
                 (&args, sender, U256::ZERO),
+                &[],
                 Budget::default(),
             )
             .unwrap();
         assert_eq!(
             ranges(&answer),
             [[point(other), vec![(U256::ZERO, U256::from(100))]]],
+            "{answer:?}"
+        );
+        // An address outside the pool that keys a mapping is fixed at a key the mapping
+        // lists, the one it picks: of 0x10000 and 0x20000, which the campaign hashed.
+        let args = [
+            ArgValue::Scalar(Scalar::Address, U256::from(0xdead)),
+            ArgValue::Scalar(word, U256::from(5)),
+        ];
+        let answer = probe
+            .domains_at(
+                target,
+                &spend_for,
+                (&args, sender, U256::ZERO),
+                &[],
+                Budget::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            ranges(&answer),
+            [[point(sender), vec![(U256::ZERO, U256::from(200))]]],
+            "{answer:?}"
+        );
+        assert_eq!(answer.spent.fixed, 1, "{answer:?}");
+        // One that keys nothing stays a pool member or a fresh address: here the owner.
+        let (target, pay_owner) = handler("payOwner");
+        let answer = probe
+            .domains_at(
+                target,
+                &pay_owner,
+                (&args, sender, U256::ZERO),
+                &[],
+                Budget::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            ranges(&answer),
+            [[point(TEST_CONTRACT), vec![(U256::ZERO, U256::from(10))]]],
+            "{answer:?}"
+        );
+        // A member every path reverts with is given back to the pool, and asked again.
+        let args = [
+            ArgValue::Scalar(Scalar::Address, U256::from_be_slice(other.as_slice())),
+            ArgValue::Scalar(word, U256::from(5)),
+        ];
+        let answer = probe
+            .domains_at(
+                target,
+                &pay_owner,
+                (&args, sender, U256::ZERO),
+                &[],
+                Budget::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            ranges(&answer),
+            [[point(TEST_CONTRACT), vec![(U256::ZERO, U256::from(10))]]],
             "{answer:?}"
         );
         // A flag no storage key is made of is fixed too: one path, the open one.
@@ -4268,6 +4409,7 @@ fn a_request_asked_at_a_call_keeps_its_caller_and_accounts() {
                 target,
                 &spend_if,
                 (&args, sender, U256::ZERO),
+                &[],
                 Budget::default(),
             )
             .unwrap();
@@ -4286,6 +4428,7 @@ fn a_request_asked_at_a_call_keeps_its_caller_and_accounts() {
                 target,
                 &deposit,
                 (&args, sender, U256::from(7)),
+                &[],
                 Budget::default(),
             )
             .unwrap();
@@ -4311,6 +4454,7 @@ fn a_request_asked_at_a_call_keeps_its_caller_and_accounts() {
                 target,
                 &deposit,
                 (&args, sender, U256::from(3)),
+                &[],
                 Budget::default(),
             )
             .unwrap();

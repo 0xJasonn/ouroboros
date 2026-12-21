@@ -136,7 +136,8 @@ impl Probe<'_, '_> {
     }
 
     /// The domains of `function` at `target`, as the campaign asks at a call of it with `args`
-    /// from `sender` sending `value`: the most value is the sender's balance.
+    /// from `sender` sending `value`, the arguments at `keyed` known to key storage: the most
+    /// value is the sender's balance.
     ///
     /// # Errors
     ///
@@ -146,6 +147,7 @@ impl Probe<'_, '_> {
         target: Address,
         function: &Function,
         (args, sender, value): (&[ArgValue<U256>], Address, U256),
+        keyed: &[domain::Keyed],
         budget: Budget,
     ) -> Result<Answer, String> {
         let interp = self
@@ -164,7 +166,8 @@ impl Probe<'_, '_> {
             budget,
         )?
         .at(args)
-        .from(sender, value);
+        .from(sender, value)
+        .keyed(keyed);
         job.run(self.index, self.artifact, self.options, &self.senders)
     }
 
@@ -659,6 +662,8 @@ pub(super) struct Job {
     args: Option<Vec<ArgValue<U256>>>,
     /// That call's sender and value ([`domain::Request::caller`]).
     caller: Option<(Address, U256)>,
+    /// The arguments known to key storage ([`domain::Request::keyed`]).
+    keyed: Vec<domain::Keyed>,
     /// The branch a gap request aims at ([`domain::Request::goal`]).
     goal: Option<domain::Goal>,
 }
@@ -687,6 +692,7 @@ impl Job {
             budget,
             args: None,
             caller: None,
+            keyed: Vec::new(),
             goal: None,
         })
     }
@@ -703,6 +709,14 @@ impl Job {
     pub(super) fn from(self, sender: Address, value: U256) -> Self {
         Self {
             caller: Some((sender, value)),
+            ..self
+        }
+    }
+
+    /// The request with the arguments at `keyed` fixed up front ([`domain::Request::keyed`]).
+    pub(super) fn keyed(self, keyed: &[domain::Keyed]) -> Self {
+        Self {
+            keyed: keyed.to_vec(),
             ..self
         }
     }
@@ -734,6 +748,7 @@ impl Job {
             budget: self.budget,
             args: self.args.as_deref(),
             caller: self.caller,
+            keyed: &self.keyed,
             goal: self.goal.as_ref(),
         };
         domain::request(index, artifact, options, &request).map_err(|error| error.to_string())
@@ -840,7 +855,7 @@ pub(super) fn send(
         budget,
     )
     .map_err(|error| diagnose::event("domains-error", &[&target.name(), &error]))
-    .is_ok_and(|job| helper.send(job.at(args).from(caller.0, caller.1)));
+    .is_ok_and(|job| helper.send(job.at(args).from(caller.0, caller.1).keyed(book.keyed(at))));
     if !sent {
         book.answered(at, 0, false);
     } else if runner::coverage::enabled()
@@ -931,6 +946,7 @@ pub(super) fn absorb<'a>(
         calldata: calldata(target, &found.witness.args),
         reverts: false,
     };
+    book.learn_keyed(at, &answer.keyed);
     let (spent, cut, exhausted) = (answer.spent, answer.cut, answer.exhausted);
     let returned = answer.found.len();
     let staging = runner::coverage::enabled();
@@ -1065,6 +1081,8 @@ pub(super) struct Book {
     pub(super) stats: Stats,
     /// By callee, the requests in a row that found no domain.
     empty: Vec<u32>,
+    /// By callee, the arguments its requests found a storage key made of, by index.
+    keyed: Vec<Vec<domain::Keyed>>,
     /// Callees and the storages (by [`storage_key`]) where a complete exploration found no
     /// input that succeeds: asked again only from another storage.
     refuted: BTreeSet<(usize, u64)>,
@@ -1232,6 +1250,7 @@ impl Book {
             groups: (0..callees).map(|_| Vec::new()).collect(),
             stats: Stats::default(),
             empty: vec![0; callees],
+            keyed: vec![Vec::new(); callees],
             refuted: BTreeSet::new(),
             lookups: (0..callees).map(|_| Lookups::default()).collect(),
             stages: Stages::default(),
@@ -1429,6 +1448,31 @@ impl Book {
             found,
             features,
         });
+    }
+
+    /// Notes that callee `at`'s request found storage keys made of the arguments `keyed`,
+    /// so its later requests fix them up front. An argument known to key a mapping stays
+    /// known to.
+    pub(super) fn learn_keyed(&mut self, at: usize, keyed: &[domain::Keyed]) {
+        let Some(known) = self.keyed.get_mut(at) else {
+            return;
+        };
+        for &new in keyed {
+            match known.iter_mut().find(|old| old.at == new.at) {
+                Some(old) => {
+                    if old.mapping.is_none() {
+                        *old = new;
+                    }
+                }
+                None => known.push(new),
+            }
+        }
+        known.sort_unstable_by_key(|keyed| keyed.at);
+    }
+
+    /// The arguments callee `at`'s requests found storage keys made of.
+    pub(super) fn keyed(&self, at: usize) -> &[domain::Keyed] {
+        self.keyed.get(at).map_or(&[], Vec::as_slice)
     }
 }
 
@@ -2136,6 +2180,25 @@ mod tests {
         let open = one_leaf(Vec::new(), domain::Label::Exact);
         let kept = caller(&open, (A, U256::from(3), &[]), &[A, B], plenty, &mut rng);
         assert_eq!(kept, (A, U256::from(3)));
+    }
+
+    /// The arguments a callee's requests found storage keys made of add up, by index and
+    /// once each, apart from other callees': one found keying a mapping stays so.
+    #[test]
+    fn a_book_remembers_each_callees_keyed_arguments() {
+        let keyed = |at, mapping: Option<u8>| domain::Keyed {
+            at,
+            mapping: mapping.map(|slot| (A, U256::from(slot))),
+        };
+        let mut book = Book::new(2);
+        assert_eq!(book.keyed(0), []);
+        book.learn_keyed(0, &[keyed(2, Some(5))]);
+        book.learn_keyed(0, &[keyed(0, None), keyed(2, None)]);
+        book.learn_keyed(0, &[keyed(0, Some(7))]);
+        book.learn_keyed(1, &[]);
+        assert_eq!(book.keyed(0), [keyed(0, Some(7)), keyed(2, Some(5))]);
+        assert_eq!(book.keyed(1), []);
+        assert_eq!(book.keyed(5), []);
     }
 
     /// A domain whose value is tied to an argument sends that argument's value, up to what

@@ -103,6 +103,12 @@ contract DomainGuards {
         hits += 1;
     }
 
+    /// An unclamped id keying a mapping that lists three: any other id reverts.
+    function listedCap(uint256 id, uint256 x) external {
+        require(caps[id] != 0 && x <= caps[id]);
+        hits += 1;
+    }
+
     function branches(uint8 x) external {
         if (x < 100) {
             hits += 1;
@@ -207,6 +213,7 @@ contract DomainsStraightTest {
 contract DomainCallers {
     mapping(address => uint256) public allowed;
     uint256 public hits;
+    address public owner = msg.sender;
 
     constructor() {
         allowed[address(0x10000)] = 100;
@@ -220,6 +227,11 @@ contract DomainCallers {
 
     function spendFor(address who, uint256 x) external {
         require(x <= allowed[who]);
+        hits += 1;
+    }
+
+    function payOwner(address to, uint256 x) external {
+        require(to == owner && x <= 10);
         hits += 1;
     }
 

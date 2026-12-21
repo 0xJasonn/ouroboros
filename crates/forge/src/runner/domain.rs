@@ -15,15 +15,17 @@
 use std::time::{Duration, Instant};
 
 use alloy_json_abi::{Function, StateMutability};
-use alloy_primitives::{Address, U256};
+use alloy_primitives::{Address, U256, keccak256};
 use ouroboros_branch::{Abs, Bounds, Budget as BranchBudget, Feasibility};
 use ouroboros_concrete::Novelty;
 use ouroboros_evm::abi::{ArgValue, Scalar};
 use ouroboros_evm::{
-    Byte, Calldata, Config, Env, Halt, Input, Opcode, Outcome, Path, Program, State, To, TxInput,
-    Word, explore_tx_until,
+    Byte, Calldata, Config, Env, Halt, InitialStorage, Input, Opcode, Outcome, Path, Program,
+    State, To, TxInput, Word, explore_tx_until,
 };
-use ouroboros_expr::{ExprId, ExprPool, Model, Node, Sort, Value, VarId, Width, eval};
+use ouroboros_expr::{
+    BinOp, ExprId, ExprPool, Interpretation, Model, Node, Sort, Value, VarId, Width, eval,
+};
 use ouroboros_smt::{
     Solver, SolverError, Verdict as SolverVerdict, crypto_axioms, keccak_axioms, print,
 };
@@ -90,13 +92,22 @@ pub struct Request<'a> {
     pub args: Option<&'a [ArgValue<U256>]>,
     /// The sender and value of the call the request was asked at. With them, and `args`,
     /// the request keeps only the call's numbers symbolic: the sender is this one, each
-    /// top-level argument that isn't an integer is fixed at its value in `args`, and a payable
+    /// top-level argument that isn't an integer is fixed at its value in `args` (an address
+    /// only if it is in the address pool: else it stays a pool member or a fresh one, as in
+    /// a raw handler the fuzzer's own address is rarely the account the call needs, such as
+    /// Aave's `onBehalfOf`, which must be the actor), and a payable
     /// handler's value is the `uint` argument it equalled, as the fuzzer couples them, or else
     /// a number of its own. A symbolic sender or address keys each mapping read it reaches with
     /// a hash of a variable, compared with every slot of the mapping: on AlkemiEarn's `borrow`,
     /// with one sender in the pool, 120 s without finishing, against 18 ms with it fixed.
     /// So a domain is the range of the call's numbers for this caller and these accounts.
     pub caller: Option<(Address, U256)>,
+    /// The top-level scalar arguments earlier requests for the handler found a storage key
+    /// made of ([`Answer::keyed`]): fixed before exploring ([`Keyed`] says at what), which
+    /// spares the exploration that would find them again. On Aave's
+    /// `updateDynamicReserveConfig`, whose two clamped ids key every read, that was the first
+    /// of two explorations of each request.
+    pub keyed: &'a [Keyed],
     /// For a gap request, the branch to reach: the exploration stops at the first path that
     /// runs it, which is the answer's one domain, whatever its outcome, as a gap may end in a
     /// revert.
@@ -209,6 +220,21 @@ pub struct Answer {
     /// Whether the request's time stopped its exploration or left a path undecided.
     pub timed_out: bool,
     pub spent: Spent,
+    /// The top-level arguments fixed because a storage key was made of them, found by
+    /// watching or given ([`Request::keyed`]).
+    pub keyed: Vec<Keyed>,
+}
+
+/// A top-level scalar argument a storage key was made of, and, when the key was a mapping's
+/// key and the argument itself, the account and slot of that mapping. Such an argument is
+/// fixed at its value in the call unless the mapping lists other keys and not that one:
+/// then at one of those. In a raw handler the fuzzer's id is rarely a listed one, so every
+/// path of a request fixed at it reverts: on the unclamped Aave suite, `supply`, `borrow`,
+/// `withdraw`, `repay` and `liquidationCall` found no domain in 300 s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Keyed {
+    pub at: usize,
+    pub mapping: Option<(Address, U256)>,
 }
 
 /// How a goal request ended, for the symbolic worker's tally: answered with a path that
@@ -356,120 +382,172 @@ pub fn request(
     // for code that can read it.
     let mut narrowed =
         request.caller.is_some() && request.senders.len() > 1 && reads_sender(request.code);
-    'calls: for mut call in calls {
-        if request.caller.is_some()
-            && let Some(values) = request.args
-        {
-            let others = not_integers(&call.args);
-            narrowed |= !others.is_empty();
-            call = fix(&mut pool, call, &others, values);
-        }
-        let value_arg = match (request.caller, request.args) {
-            (Some((_, value)), Some(values)) if payable && !value.is_zero() => {
-                equal_uint(&call.args, values, value)
+    let most = request.budget.paths;
+    let machines = request.budget.machines;
+    'calls: for symbolic in calls {
+        // The addresses fixed at the call's values given back to the pool, once no path
+        // returned with them: the fuzzer's address may be a member but the wrong one, as
+        // Aave's `onBehalfOf`, which must be the actor or a manager the actor approved, else
+        // every path reverts with `Unauthorized()`.
+        let mut released: Vec<usize> = Vec::new();
+        let (call, mut exploration, over, late, hit, value_arg) = loop {
+            let mut call = symbolic.clone();
+            let others: Vec<usize> = match (request.caller, request.args) {
+                (Some(_), Some(values)) => taken(&call.args, values, &addresses)
+                    .into_iter()
+                    .filter(|at| !released.contains(at))
+                    .collect(),
+                (Some(_) | None, _) => Vec::new(),
+            };
+            if let Some(values) = request.args {
+                narrowed |= !others.is_empty();
+                call = fix(&mut pool, call, &others, values);
             }
-            _ => None,
-        };
-        // The scalar arguments a storage key may be made of: each top-level one the request
-        // has a value for, with its variable.
-        let mut watched = request
-            .args
-            .map_or_else(Vec::new, |values| fixable(&pool, &call.args, values));
-        let most = request.budget.paths;
-        let machines = request.budget.machines;
-        let (mut exploration, over, late, hit) = loop {
-            let value = sent(&mut pool, &call, value_arg, free_value);
-            let mut from = start.clone();
-            if let Some(in_pool) = addresses.condition(&mut pool, &call.args) {
-                from.assume(&pool, in_pool, &[]);
+            if let Some(values) = request.args {
+                let known: Vec<Keyed> = unfixed(&pool, &call.args, request.keyed)
+                    .into_iter()
+                    .filter(|keyed| !released.contains(&keyed.at))
+                    .collect();
+                answer.spent.fixed += known.len();
+                answer.keyed.extend(&known);
+                let at: Vec<usize> = known.iter().map(|keyed| keyed.at).collect();
+                call = fix(
+                    &mut pool,
+                    call,
+                    &at,
+                    &listed_values(request, &known, values),
+                );
             }
-            if payable {
-                let max = pool.word(request.max_value);
-                let over = sorted(pool.ult(max, value));
-                let within = sorted(pool.not(over));
-                from.assume(&pool, within, &[]);
-                if from
-                    .send_value(&mut pool, (sender, request.target), value, &[])
-                    .is_err()
-                {
-                    answer.cut = Some("the sender's balance is past the storage slot limit".into());
-                    continue 'calls;
+            let value_arg = match (request.caller, request.args) {
+                (Some((_, value)), Some(values)) if payable && !value.is_zero() => {
+                    equal_uint(&call.args, values, value)
                 }
-            }
-            let tx = TxInput {
-                caller: Input::Given(sender),
-                origin: Input::Given(sender),
-                callvalue: if payable {
-                    Input::Given(value)
-                } else {
-                    Input::Concrete(U256::ZERO)
-                },
-                gasprice: U256::ZERO,
-                to: To::Call {
-                    address: request.target,
-                    calldata: Calldata::Bytes(call.calldata.clone()),
-                },
+                _ => None,
             };
-            let mut followed = 0;
-            let (mut over, mut late) = (false, false);
-            // Watching for a key made of an argument needs each path's storage reads. The
-            // campaign wants one input per side, and an answer it can call complete, so
-            // diamonds fork here whatever the proofs do.
-            let config = Config {
-                access: options.config.access || !watched.is_empty() || request.goal.is_some(),
-                merge_diamonds: false,
-                ..options.config
-            };
-            let (mut seen, mut keyed) = (0, Vec::new());
-            let (mut looked, mut hit) = (0, None);
-            let started = Instant::now();
-            let exploration = explore_tx_until(
-                &mut pool,
-                &from,
-                &tx,
-                &config,
-                &host,
-                // Asked before each machine runs; the first always does.
-                &mut |pool, paths| {
-                    // A path that reached the goal is the answer, whatever else it read.
-                    if let Some(goal) = request.goal {
-                        hit = reached(goal, paths, looked);
-                        looked = paths.len();
-                        if hit.is_some() {
-                            return true;
+            // The scalar arguments a storage key may be made of: each top-level one the request
+            // has a value for, with its variable.
+            let mut watched = request
+                .args
+                .map_or_else(Vec::new, |values| fixable(&pool, &call.args, values));
+            watched.retain(|(at, _)| !released.contains(at));
+            let (exploration, over, late, hit) = loop {
+                let value = sent(&mut pool, &call, value_arg, free_value);
+                let mut from = start.clone();
+                if let Some(in_pool) = addresses.condition(&mut pool, &call.args) {
+                    from.assume(&pool, in_pool, &[]);
+                }
+                if payable {
+                    let max = pool.word(request.max_value);
+                    let over = sorted(pool.ult(max, value));
+                    let within = sorted(pool.not(over));
+                    from.assume(&pool, within, &[]);
+                    if from
+                        .send_value(&mut pool, (sender, request.target), value, &[])
+                        .is_err()
+                    {
+                        answer.cut =
+                            Some("the sender's balance is past the storage slot limit".into());
+                        continue 'calls;
+                    }
+                }
+                let tx = TxInput {
+                    caller: Input::Given(sender),
+                    origin: Input::Given(sender),
+                    callvalue: if payable {
+                        Input::Given(value)
+                    } else {
+                        Input::Concrete(U256::ZERO)
+                    },
+                    gasprice: U256::ZERO,
+                    to: To::Call {
+                        address: request.target,
+                        calldata: Calldata::Bytes(call.calldata.clone()),
+                    },
+                };
+                let mut followed = 0;
+                let (mut over, mut late) = (false, false);
+                // Watching for a key made of an argument needs each path's storage reads. The
+                // campaign wants one input per side, and an answer it can call complete, so
+                // diamonds fork here whatever the proofs do.
+                let config = Config {
+                    access: options.config.access || !watched.is_empty() || request.goal.is_some(),
+                    merge_diamonds: false,
+                    ..options.config
+                };
+                let (mut seen, mut keyed) = (0, Vec::new());
+                let (mut looked, mut hit) = (0, None);
+                let started = Instant::now();
+                let exploration = explore_tx_until(
+                    &mut pool,
+                    &from,
+                    &tx,
+                    &config,
+                    &host,
+                    // Asked before each machine runs; the first always does.
+                    &mut |pool, paths| {
+                        // A path that reached the goal is the answer, whatever else it read.
+                        if let Some(goal) = request.goal {
+                            hit = reached(goal, paths, looked);
+                            looked = paths.len();
+                            if hit.is_some() {
+                                return true;
+                            }
                         }
-                    }
-                    if !watched.is_empty() {
-                        keyed = keyed_by(pool, paths.get(seen..).unwrap_or_default(), &watched);
-                        seen = paths.len();
-                        if !keyed.is_empty() {
-                            return true;
+                        if !watched.is_empty() {
+                            keyed = keyed_by(pool, paths.get(seen..).unwrap_or_default(), &watched);
+                            seen = paths.len();
+                            if !keyed.is_empty() {
+                                return true;
+                            }
                         }
-                    }
-                    over = followed >= machines;
-                    late = followed > 0 && Instant::now() >= deadline;
-                    let stop = paths.len() >= most || over || late;
-                    if !stop {
-                        followed += 1;
-                    }
-                    stop
-                },
-            );
-            answer.spent.explore += started.elapsed();
-            answer.spent.machines += followed;
-            // The last path ends after the last time the exploration asks.
-            let hit = match request.goal {
-                Some(goal) if hit.is_none() => reached(goal, &exploration.paths, looked),
-                Some(_) | None => hit,
+                        over = followed >= machines;
+                        late = followed > 0 && Instant::now() >= deadline;
+                        let stop = paths.len() >= most || over || late;
+                        if !stop {
+                            followed += 1;
+                        }
+                        stop
+                    },
+                );
+                answer.spent.explore += started.elapsed();
+                answer.spent.machines += followed;
+                // The last path ends after the last time the exploration asks.
+                let hit = match request.goal {
+                    Some(goal) if hit.is_none() => reached(goal, &exploration.paths, looked),
+                    Some(_) | None => hit,
+                };
+                if keyed.is_empty() || hit.is_some() {
+                    break (exploration, over, late, hit);
+                }
+                // Once: the arguments fixed, no other is watched.
+                let values = request.args.unwrap_or_default();
+                answer.spent.fixed += keyed.len();
+                answer.keyed.extend(&keyed);
+                let at: Vec<usize> = keyed.iter().map(|keyed| keyed.at).collect();
+                call = fix(
+                    &mut pool,
+                    call,
+                    &at,
+                    &listed_values(request, &keyed, values),
+                );
+                watched.clear();
             };
-            if keyed.is_empty() || hit.is_some() {
-                break (exploration, over, late, hit);
+            let returned = exploration
+                .paths
+                .iter()
+                .any(|path| matches!(path.outcome, Outcome::Halted(Halt::Stop | Halt::Return(_))));
+            let accounts: Vec<usize> = others
+                .into_iter()
+                .filter(|&at| {
+                    call.args.get(at).is_some_and(|arg| {
+                        matches!(arg.value, ArgValue::Scalar(Scalar::Address, _))
+                    })
+                })
+                .collect();
+            if returned || hit.is_some() || !released.is_empty() || accounts.is_empty() {
+                break (call, exploration, over, late, hit, value_arg);
             }
-            // Once: the arguments fixed, no other is watched.
-            let values = request.args.unwrap_or_default();
-            answer.spent.fixed += keyed.len();
-            call = fix(&mut pool, call, &keyed, values);
-            watched.clear();
+            released = accounts;
         };
         let full = exploration.paths.len() >= most;
         answer.exhausted |= over || full;
@@ -560,6 +638,8 @@ pub fn request(
         answer.spent.solve += started.elapsed();
     }
     answer.spent.queries = request.budget.queries - queries;
+    answer.keyed.sort_unstable_by_key(|keyed| keyed.at);
+    answer.keyed.dedup();
     // With an input fixed, a path no input runs may have one at another value.
     answer.complete = answer.cut.is_none()
         && !narrowed
@@ -597,13 +677,20 @@ fn reads_sender(code: &[u8]) -> bool {
     })
 }
 
-/// The top-level scalar arguments of `args` that aren't integers: addresses, booleans and
-/// fixed bytes, which a request asked at a call fixes at the call's values.
-fn not_integers(args: &[Arg]) -> Vec<usize> {
+/// The top-level scalar arguments of `args` a request asked at a call fixes at their
+/// `values`: booleans, fixed bytes, and addresses whose value is a member of `addresses`.
+fn taken(args: &[Arg], values: &[ArgValue<U256>], addresses: &AddressPool) -> Vec<usize> {
     args.iter()
+        .zip(values)
         .enumerate()
-        .filter(|(_, arg)| match arg.value {
-            ArgValue::Scalar(Scalar::Address | Scalar::Bool | Scalar::FixedBytes(_), _) => true,
+        .filter(|(_, (arg, value))| match arg.value {
+            ArgValue::Scalar(Scalar::Address, _) => match **value {
+                ArgValue::Scalar(_, word) => {
+                    addresses.members.contains(&Address::from_word(word.into()))
+                }
+                ArgValue::Bytes { .. } | ArgValue::Array { .. } | ArgValue::Tuple(_) => false,
+            },
+            ArgValue::Scalar(Scalar::Bool | Scalar::FixedBytes(_), _) => true,
             ArgValue::Scalar(Scalar::Uint(_) | Scalar::Int(_), _)
             | ArgValue::Bytes { .. }
             | ArgValue::Array { .. }
@@ -611,6 +698,112 @@ fn not_integers(args: &[Arg]) -> Vec<usize> {
         })
         .map(|(at, _)| at)
         .collect()
+}
+
+/// Of `keyed`, those whose argument in `args` is a scalar still symbolic.
+fn unfixed(pool: &ExprPool, args: &[Arg], keyed: &[Keyed]) -> Vec<Keyed> {
+    keyed
+        .iter()
+        .copied()
+        .filter(|keyed| {
+            args.get(keyed.at).is_some_and(|arg| {
+                matches!(arg.value, ArgValue::Scalar(_, leaf) if matches!(pool.node(leaf), Node::Var(_)))
+            })
+        })
+        .collect()
+}
+
+/// `values` with each argument of `keyed` whose mapping lists keys, none of them its value,
+/// at one of those keys: the one its value picks, so calls at different values spread over
+/// them.
+fn listed_values(
+    request: &Request<'_>,
+    keyed: &[Keyed],
+    values: &[ArgValue<U256>],
+) -> Vec<ArgValue<U256>> {
+    let mut values = values.to_vec();
+    for keyed in keyed {
+        let Some((account, base)) = keyed.mapping else {
+            continue;
+        };
+        let Some(ArgValue::Scalar(_, value)) = values.get_mut(keyed.at) else {
+            continue;
+        };
+        let listed = listed(request, account, base);
+        if listed.is_empty() || listed.contains(value) {
+            continue;
+        }
+        let pick = *value % U256::from(listed.len());
+        if let Some(&key) = usize::try_from(pick).ok().and_then(|at| listed.get(at)) {
+            *value = key;
+        }
+    }
+    values
+}
+
+/// The keys the mapping at slot `base` of `account` holds a value for, as far as its storage
+/// before the request shows: those of the keys below 256 and of the keys the campaign hashed
+/// with `base` whose value, or a field of it, isn't zero. A fork account's slots no call has
+/// fetched aren't known, so its keys may be missing.
+fn listed(request: &Request<'_>, account: Address, base: U256) -> Vec<U256> {
+    /// Fields of a mapping's value looked at, as a struct's.
+    const FIELDS: u8 = 16;
+    let storage = if account == request.env.address {
+        Some(&request.env.storage)
+    } else {
+        request
+            .env
+            .accounts
+            .get(&account)
+            .map(|account| &account.storage)
+    };
+    let slots = match storage {
+        Some(InitialStorage::Concrete(slots) | InitialStorage::Fork(slots)) => slots,
+        Some(InitialStorage::Symbolic) | None => return Vec::new(),
+    };
+    let hashed = request.preimages.iter().filter_map(|preimage| {
+        let (key, slot) = preimage.split_at_checked(32)?;
+        (slot.len() == 32 && U256::from_be_slice(slot) == base).then(|| U256::from_be_slice(key))
+    });
+    let mut keys: Vec<U256> = (0..256u64).map(U256::from).chain(hashed).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys.retain(|key| {
+        let mut bytes = key.to_be_bytes::<32>().to_vec();
+        bytes.extend(base.to_be_bytes::<32>());
+        let slot = U256::from_be_bytes(keccak256(bytes).0);
+        let last = slot.saturating_add(U256::from(FIELDS - 1));
+        slots.range(slot..=last).any(|(_, value)| !value.is_zero())
+    });
+    keys
+}
+
+/// The slot of the mapping `key` reads an entry of, when its key is `var` itself (or `var`
+/// widened to a word): `key` is `keccak256(var . slot)`, plus a field's offset perhaps.
+fn mapping_of(pool: &ExprPool, key: ExprId, var: VarId) -> Option<U256> {
+    let mut entry = key;
+    if let &Node::Bin(BinOp::Add, a, b) = pool.node(key) {
+        if pool.const_value(a).is_some() {
+            entry = b;
+        } else if pool.const_value(b).is_some() {
+            entry = a;
+        }
+    }
+    let &Node::Apply { fun, args } = pool.node(entry) else {
+        return None;
+    };
+    if pool.fun(fun).interpretation != Some(Interpretation::Keccak) {
+        return None;
+    }
+    let &[mut word, slot] = pool.args(args) else {
+        return None;
+    };
+    if let &Node::ZeroExtend { by: _, arg } = pool.node(word) {
+        word = arg;
+    }
+    (*pool.node(word) == Node::Var(var))
+        .then(|| pool.const_value(slot))
+        .flatten()
 }
 
 /// The first top-level `uint` argument whose value in `values` is `value`.
@@ -659,27 +852,33 @@ fn fixable(pool: &ExprPool, args: &[Arg], values: &[ArgValue<U256>]) -> Vec<(usi
         .collect()
 }
 
-/// The arguments of `watched` a storage key one of `paths` read is made of.
-fn keyed_by(pool: &ExprPool, paths: &[Path], watched: &[(usize, VarId)]) -> Vec<usize> {
-    let mut vars = FxHashSet::default();
+/// The arguments of `watched` a storage key one of `paths` read is made of, each with the
+/// mapping of the first such key, if it was one keyed by the argument itself.
+fn keyed_by(pool: &ExprPool, paths: &[Path], watched: &[(usize, VarId)]) -> Vec<Keyed> {
+    let mut keyed: Vec<Keyed> = Vec::new();
     let mut keys = FxHashSet::default();
     for path in paths {
         let Some(access) = &path.access else {
             continue;
         };
         for read in &access.reads {
-            if let Word::Symbolic(key) = read.key
-                && keys.insert(key)
-            {
-                vars.extend(pool.free_vars(key));
+            let Word::Symbolic(key) = read.key else {
+                continue;
+            };
+            if !keys.insert(key) {
+                continue;
+            }
+            let vars = pool.free_vars(key);
+            for &(at, var) in watched {
+                if vars.contains(&var) && keyed.iter().all(|keyed| keyed.at != at) {
+                    let mapping = mapping_of(pool, key, var).map(|base| (read.account, base));
+                    keyed.push(Keyed { at, mapping });
+                }
             }
         }
     }
-    watched
-        .iter()
-        .filter(|(_, var)| vars.contains(var))
-        .map(|&(at, _)| at)
-        .collect()
+    keyed.sort_unstable_by_key(|keyed| keyed.at);
+    keyed
 }
 
 /// Whether `path` changes storage: a failed transaction lists no writes.

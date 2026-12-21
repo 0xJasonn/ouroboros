@@ -3154,7 +3154,7 @@ mod tests {
     }
 
     #[test]
-    fn a_payable_call_sends_an_argument_or_a_word_a_third_of_the_time_within_its_most() {
+    fn a_payable_call_sends_an_argument_half_the_time_or_a_word_within_its_most() {
         let uint = |x: u64| ArgValue::Scalar(Scalar::Uint(Width::WORD), U256::from(x));
         let args = [
             ArgValue::Scalar(Scalar::Address, U256::from(77u8)),
@@ -3187,8 +3187,8 @@ mod tests {
             "{coupled:?}"
         );
         assert!(coupled.contains(&U256::from(1234u16)) && coupled.contains(&most));
-        // 15% of 4000.
-        assert!((450..750).contains(&coupled.len()), "{}", coupled.len());
+        // COUPLED_PERCENT, 50% of 4000.
+        assert!((1800..2200).contains(&coupled.len()), "{}", coupled.len());
         let worded = from("value-dictionary");
         assert!(
             worded
@@ -3196,8 +3196,8 @@ mod tests {
                 .all(|&value| value == U256::from(3u8) || value == U256::from(999u16)),
             "{worded:?}"
         );
-        // 25% of the other 85%: 850.
-        assert!((700..1000).contains(&worded.len()), "{}", worded.len());
+        // 25% of the other 50%: 500.
+        assert!((400..600).contains(&worded.len()), "{}", worded.len());
         // A call that may be sent nothing is sent nothing.
         assert!((0..50).all(|_| sent(&mut rng, U256::ZERO, &args, &words) == (U256::ZERO, None)));
         // One with no uint argument and no word that fits takes the plain draw.

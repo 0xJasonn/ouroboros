@@ -3629,6 +3629,8 @@ impl<R: Recorder> Interp<'_, R> {
         // The stream's own instructions, before its padding: every jump target is below this.
         let end = insts.len().saturating_sub(PAD);
         let limit = self.config.memory_limit;
+        // The fork can't change while a frame runs.
+        let schedule = self.gas();
         // The index into the stream run of a jump target, an index into `insts`.
         macro_rules! fast {
             ($orig:expr) => {{
@@ -3927,11 +3929,11 @@ impl<R: Recorder> Interp<'_, R> {
         macro_rules! sload {
             ($key:expr) => {{
                 let key: U256 = $key;
-                record!(key, false, self.gas().sload);
+                record!(key, false, schedule.sload);
                 storage_cheats!(key, Access::Sload);
                 let (value, cold) = self.world.sload(frame.account, key);
                 if cold {
-                    charge!(self.gas().cold_sload);
+                    charge!(schedule.cold_sload);
                 }
                 // Once paid for: a read that runs out of gas recorded nothing.
                 paid!();
@@ -3946,7 +3948,7 @@ impl<R: Recorder> Interp<'_, R> {
             ($word:expr) => {{
                 let address = address_of($word);
                 if self.touch(address) {
-                    charge!(self.gas().cold_account);
+                    charge!(schedule.cold_account);
                 }
                 address
             }};
@@ -4125,7 +4127,6 @@ impl<R: Recorder> Interp<'_, R> {
                 if transfers {
                     charge!(CALL_VALUE);
                 }
-                let schedule = self.gas();
                 // Before EIP-161 the account's existence decides, before the touch makes it.
                 let new_account = matches!(kind, Kind::Call)
                     && if schedule.empty_is_absent {
@@ -4278,7 +4279,7 @@ impl<R: Recorder> Interp<'_, R> {
                 }
                 Op::Exp => {
                     let (a, b) = (in0!(), in1!());
-                    charge!(exp_gas(b, self.gas().exp_byte));
+                    charge!(exp_gas(b, schedule.exp_byte));
                     out!(a.wrapping_pow(b));
                 }
                 Op::SignExtend => bin!(word::signextend),
@@ -4466,7 +4467,7 @@ impl<R: Recorder> Interp<'_, R> {
                     let (key, value) = (in0!(), in1!());
                     record!(key, true, 0);
                     no_writes!();
-                    let priced = &self.gas().sstore;
+                    let priced = &schedule.sstore;
                     if priced.net && gas + rest!() <= SSTORE_SENTRY {
                         exit!(Exit::Halt(Halt::OutOfGas));
                     }
@@ -4691,7 +4692,7 @@ impl<R: Recorder> Interp<'_, R> {
                     };
                     let left = u64::try_from(gas).unwrap_or(0);
                     // Before EIP-150 all of it.
-                    let given = if self.gas().all_but_64th {
+                    let given = if schedule.all_but_64th {
                         left - left / 64
                     } else {
                         left
@@ -4713,7 +4714,6 @@ impl<R: Recorder> Interp<'_, R> {
                     let balance = self.world.balance_at(frame.account);
                     // evm2's `GasParams::selfdestruct_cost`, with a new account for value sent
                     // to an empty one.
-                    let schedule = self.gas();
                     let new_account = if schedule.empty_is_absent {
                         !is_zero(balance) && self.world.is_empty(target)
                     } else {

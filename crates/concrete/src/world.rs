@@ -22,7 +22,7 @@ use alloy_primitives::{Address, U256};
 use indexmap::IndexMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
 use ouroboros_evm::Hardfork;
 use ouroboros_fork::{FetchError, Fork};
@@ -205,6 +205,14 @@ enum Undo {
     MarkedCreated,
     /// The last account [`World::destroyed`] lists was added.
     Destroyed,
+    /// Before EIP-161, the end of a transaction deleted the account ([`World::gone`]).
+    Gone {
+        account: usize,
+    },
+    /// The deleted account was made again.
+    Revived {
+        account: usize,
+    },
 }
 
 /// What one transaction changed between two states, both ways ([`World::delta`]): applied
@@ -219,6 +227,8 @@ pub struct Delta {
     balances: Vec<(usize, U256, U256)>,
     nonces: Vec<(usize, u64, u64)>,
     codes: Vec<(usize, Rc<Code>, Rc<Code>)>,
+    /// (account, whether it is gone after): those deleted or made again ([`World::gone`]).
+    gone: Vec<(usize, bool)>,
 }
 
 impl Delta {
@@ -235,6 +245,7 @@ impl Delta {
             + self.balances.len()
             + self.nonces.len()
             + self.codes.len()
+            + self.gone.len()
     }
 
     /// The bytes it holds on the heap, by capacity: its entries, and the storage and code of
@@ -330,6 +341,10 @@ pub struct World {
     created: Vec<usize>,
     /// The accounts `SELFDESTRUCT` deletes when the transaction ends, by index.
     destroyed: Vec<usize>,
+    /// Before EIP-161, where an account that exists empty differs from none, the accounts
+    /// the end of a transaction deleted, by index: their entries stay, empty, so that
+    /// indices hold, until something makes the account again. Looked up, never iterated.
+    gone: FxHashSet<usize>,
     /// What stays warm through [`World::mark_cold`]: by account, whether it is warm, and its
     /// warm slots; what was warm in the earlier transaction a revert went back to, as forge
     /// 1.10.1's prewarm set.
@@ -382,10 +397,14 @@ impl World {
     }
 
     /// Ends a transaction: the accounts `SELFDESTRUCT` destroyed lose their code, storage,
-    /// nonce and balance, through the journal so that [`World::delta`] has them, then the
-    /// zero slots it touched leave storage.
-    pub(crate) fn commit(&mut self, empty: &Rc<Code>) {
+    /// nonce and balance, through the journal so that [`World::delta`] has them, and with
+    /// `delete`, before EIP-161, are [`World::gone`]; then the zero slots it touched leave
+    /// storage.
+    pub(crate) fn commit(&mut self, empty: &Rc<Code>, delete: bool) {
         for id in std::mem::take(&mut self.destroyed) {
+            if delete && self.gone.insert(id) {
+                self.journal.push(Undo::Gone { account: id });
+            }
             self.set_balance_at(id, |_| U256::ZERO);
             self.set_nonce_at(id, 0);
             self.set_code_at(id, Rc::clone(empty));
@@ -426,6 +445,12 @@ impl World {
                 Undo::Created | Undo::Fetched => {
                     self.accounts.pop();
                     self.stamps.truncate(self.accounts.len());
+                }
+                Undo::Gone { account } => {
+                    self.gone.remove(&account);
+                }
+                Undo::Revived { account } => {
+                    self.gone.insert(account);
                 }
                 Undo::Slot { account, key, old } => {
                     if let Some(slot) = self.storage_slot(account, key) {
@@ -521,6 +546,7 @@ impl World {
         let mut balances: IndexMap<usize, U256, FxBuildHasher> = IndexMap::default();
         let mut nonces: IndexMap<usize, u64, FxBuildHasher> = IndexMap::default();
         let mut codes: IndexMap<usize, Rc<Code>, FxBuildHasher> = IndexMap::default();
+        let mut gone: IndexMap<usize, bool, FxBuildHasher> = IndexMap::default();
         for undo in &self.journal {
             match undo {
                 Undo::Slot { account, key, old } if *account < base => {
@@ -537,6 +563,10 @@ impl World {
                 }
                 Undo::Code { account, old } if *account < base => {
                     codes.entry(*account).or_insert_with(|| Rc::clone(old));
+                }
+                // Created accounts too: their entries don't carry it.
+                Undo::Gone { account } | Undo::Revived { account } => {
+                    gone.insert(*account, self.gone.contains(account));
                 }
                 // Created accounts are kept whole; warmth and transient storage end with
                 // the transaction.
@@ -595,6 +625,7 @@ impl World {
                         .then_some((id, old, new))
                 })
                 .collect(),
+            gone: gone.into_iter().collect(),
         }
     }
 
@@ -624,6 +655,13 @@ impl World {
         for (address, account) in &delta.created {
             self.accounts.insert(*address, account.clone());
         }
+        for &(id, gone) in &delta.gone {
+            if gone {
+                self.gone.insert(id);
+            } else {
+                self.gone.remove(&id);
+            }
+        }
     }
 
     /// Undoes the changes of `delta`, the last one applied or taken here.
@@ -635,6 +673,13 @@ impl World {
         );
         self.journal.clear();
         self.accounts.truncate(delta.base);
+        for &(id, gone) in &delta.gone {
+            if gone || id >= delta.base {
+                self.gone.remove(&id);
+            } else {
+                self.gone.insert(id);
+            }
+        }
         for &(id, key, old, _) in &delta.slots {
             self.set_slot(id, key, old);
         }
@@ -732,6 +777,9 @@ impl World {
     /// The index of the account at `address`, created with `empty` code if there is none.
     pub(crate) fn id(&mut self, address: Address, empty: &Rc<Code>) -> usize {
         if let Some(id) = self.load(address) {
+            if !self.gone.is_empty() && self.gone.remove(&id) {
+                self.journal.push(Undo::Revived { account: id });
+            }
             return id;
         }
         self.journal.push(Undo::Created);
@@ -1032,6 +1080,13 @@ impl World {
         }
         self.journal.push(Undo::Warm { account, old });
         true
+    }
+
+    /// Whether an account is at `address`: one that exists empty counts, which only tells
+    /// before EIP-161, and one a transaction's end deleted doesn't ([`World::gone`]).
+    pub fn exists(&self, address: Address) -> bool {
+        self.find(address)
+            .is_some_and(|id| !self.gone.contains(&id))
     }
 
     /// Whether the account at `address` is empty (EIP-161), as one that doesn't exist is.
@@ -1336,7 +1391,7 @@ mod tests {
 
     /// The account's storage once the transaction ends.
     fn slots(world: &mut World, address: Address) -> Vec<(U256, U256)> {
-        world.commit(&Rc::new(Code::new(&[], Hardfork::Osaka)));
+        world.commit(&Rc::new(Code::new(&[], Hardfork::Osaka)), false);
         let mut slots: Vec<_> = world.accounts[&address]
             .storage
             .iter()
@@ -1422,7 +1477,7 @@ mod tests {
         let destroyed = deploy(&mut world, 0xc);
         world.set_code_at(destroyed, Rc::clone(&empty));
         deploy(&mut world, 0x1);
-        world.commit(&empty);
+        world.commit(&empty, false);
         assert_eq!(
             world.deployed().collect::<Vec<_>>(),
             [Address::with_last_byte(0xd), Address::with_last_byte(0x1)]

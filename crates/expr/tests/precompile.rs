@@ -20,7 +20,15 @@ use ouroboros_expr::precompile::{
 use proptest::prelude::*;
 use revm::precompile::{PrecompileStatus, Precompiles as RevmPrecompiles};
 
-const SETS: [Set; 4] = [Set::Berlin, Set::Cancun, Set::Prague, Set::Osaka];
+const SETS: [Set; 7] = [
+    Set::Frontier,
+    Set::Byzantium,
+    Set::Istanbul,
+    Set::Berlin,
+    Set::Cancun,
+    Set::Prague,
+    Set::Osaka,
+];
 
 /// Every address a precompile has in some set.
 const ADDRESSES: [u16; 18] = [
@@ -34,6 +42,9 @@ fn at(address: u16) -> Address {
 
 fn spec(set: Set) -> SpecId {
     match set {
+        Set::Frontier => SpecId::FRONTIER,
+        Set::Byzantium => SpecId::BYZANTIUM,
+        Set::Istanbul => SpecId::ISTANBUL,
         Set::Berlin => SpecId::BERLIN,
         Set::Cancun => SpecId::CANCUN,
         Set::Prague => SpecId::PRAGUE,
@@ -43,6 +54,9 @@ fn spec(set: Set) -> SpecId {
 
 fn revm_precompiles(set: Set) -> &'static RevmPrecompiles {
     match set {
+        Set::Frontier => RevmPrecompiles::homestead(),
+        Set::Byzantium => RevmPrecompiles::byzantium(),
+        Set::Istanbul => RevmPrecompiles::istanbul(),
         Set::Berlin => RevmPrecompiles::berlin(),
         Set::Cancun => RevmPrecompiles::cancun(),
         Set::Prague => RevmPrecompiles::prague(),
@@ -209,7 +223,8 @@ fn a_modexp_no_call_can_pay_for_fails() {
         .concat(),
     ];
     for input in unpayable {
-        for set in SETS {
+        // Frontier has no modexp.
+        for set in SETS.into_iter().filter(|set| *set != Set::Frontier) {
             assert_eq!(cost(set, at(0x05), &input), None, "{set:?}");
             assert_eq!(
                 call(set, at(0x05), &input, GAS_LIMIT),

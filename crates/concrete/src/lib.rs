@@ -13,6 +13,7 @@ mod cover;
 mod emit;
 mod expect;
 mod fast;
+mod gas;
 mod hook;
 pub mod input;
 mod interp;

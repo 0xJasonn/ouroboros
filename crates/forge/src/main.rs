@@ -127,7 +127,7 @@
 //!
 //! The fork is the project's `evm_version`, as `forge config` reports it: an instruction the
 //! fork doesn't have halts as `INVALID` does, and a call to a precompile it doesn't have
-//! calls an empty account. Berlin is the oldest fork supported.
+//! calls an empty account. Every fork from Homestead to Osaka is supported.
 //!
 //! A project's `code_size_limit` bounds the code a create may deploy, and twice it the init
 //! code (from Shanghai); unset, there is no limit, as forge has none in tests. Its

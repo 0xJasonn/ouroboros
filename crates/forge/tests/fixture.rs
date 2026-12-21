@@ -1015,22 +1015,22 @@ fn the_binary_runs_the_projects_evm_version() {
 }
 
 #[test]
-fn an_evm_version_before_berlin_is_an_error() {
+fn an_evm_version_after_osaka_is_an_error() {
     let fixture = Path::new(FORGE).join("tests/fixtures/cancun");
-    let dir = tmp_dir().join("istanbul_binary");
-    build("cancun", "istanbul_binary");
+    let dir = tmp_dir().join("amsterdam_binary");
+    build("cancun", "amsterdam_binary");
     std::fs::copy(fixture.join("foundry.toml"), dir.join("foundry.toml")).unwrap();
     let output = binary()
         .arg("--root")
         .arg(&dir)
         .arg("--no-build")
-        .env("FOUNDRY_EVM_VERSION", "istanbul")
+        .env("FOUNDRY_EVM_VERSION", "amsterdam")
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
-        "evm_version istanbul isn't supported: the oldest supported is berlin\n"
+        "evm_version amsterdam isn't supported: the newest supported is osaka\n"
     );
 }
 

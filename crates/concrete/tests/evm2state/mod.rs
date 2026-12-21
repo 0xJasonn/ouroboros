@@ -30,6 +30,13 @@ pub(crate) type State = BTreeMap<Address, AccountState>;
 
 pub(crate) const fn spec(fork: Hardfork) -> SpecId {
     match fork {
+        Hardfork::Frontier => SpecId::FRONTIER,
+        Hardfork::Homestead => SpecId::HOMESTEAD,
+        Hardfork::TangerineWhistle => SpecId::TANGERINE,
+        Hardfork::SpuriousDragon => SpecId::SPURIOUS_DRAGON,
+        Hardfork::Byzantium => SpecId::BYZANTIUM,
+        Hardfork::Petersburg => SpecId::PETERSBURG,
+        Hardfork::Istanbul => SpecId::ISTANBUL,
         Hardfork::Berlin => SpecId::BERLIN,
         Hardfork::London => SpecId::LONDON,
         Hardfork::Paris => SpecId::MERGE,

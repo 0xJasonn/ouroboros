@@ -2081,7 +2081,9 @@ fn inputs(
                         Err(Outcome::Halted(Halt::CreateCollision))
                     } else {
                         world.nonces.insert(sender, nonce.saturating_add(1));
-                        world.nonces.insert(address, 1);
+                        world
+                            .nonces
+                            .insert(address, config.hardfork.created_nonce());
                         world.code.insert(address, Rc::new(Program::decode(&[])));
                         // Credited, not moved from the caller, as for a call.
                         let key = address_word(address);
@@ -2233,10 +2235,12 @@ fn deployed_code(data: &[Byte]) -> Option<Program> {
     Some(Program::from_bytes(data))
 }
 
-/// Whether `code` may be deployed: the configured size limit (EIP-170's by default) and
-/// EIP-3541's ban on a leading `0xef`.
+/// Whether `code` may be deployed: from Spurious Dragon the configured size limit (EIP-170's by
+/// default), and from London EIP-3541's ban on a leading `0xef`.
 fn deployable(config: &Config, code: &[u8]) -> bool {
-    code.len() <= config.code_size_limit && code.first() != Some(&0xef)
+    let fork = config.hardfork;
+    (fork < Hardfork::SpuriousDragon || code.len() <= config.code_size_limit)
+        && (fork < Hardfork::London || code.first() != Some(&0xef))
 }
 
 /// A `vm.prank` or `vm.startPrank`: calls and creates that `setter` makes from the frame
@@ -5205,7 +5209,9 @@ impl Machine {
         if let Some(symbolic) = symbolic {
             self.world.symbolic.insert(address, symbolic);
         }
-        self.world.nonces.insert(address, 1);
+        self.world
+            .nonces
+            .insert(address, self.hardfork.created_nonce());
         self.world.created.insert(address);
         self.world
             .code

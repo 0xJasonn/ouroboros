@@ -977,10 +977,9 @@ fn lower(op: &Opcode, fork: Hardfork) -> (Op, u32) {
     }
 }
 
-/// The gas `op` costs before it runs: evm2's static table (`OpcodeConfig::static_gas`), the
-/// same for every fork from Berlin on. What depends on operands or state is charged by the
-/// instruction.
-fn static_gas(op: &Opcode) -> u16 {
+/// The gas `op` costs before it runs in `fork`: evm2's static table (`OpcodeConfig::static_gas`).
+/// What depends on operands or state is charged by the instruction.
+fn static_gas(op: &Opcode, fork: Hardfork) -> u16 {
     match op {
         Opcode::Stop
         | Opcode::SStore
@@ -1052,19 +1051,37 @@ fn static_gas(op: &Opcode) -> u16 {
         Opcode::Exp | Opcode::JumpI => 10,
         Opcode::BlockHash => 20,
         Opcode::Keccak256 => 30,
-        Opcode::Balance
-        | Opcode::ExtCodeSize
-        | Opcode::ExtCodeCopy
-        | Opcode::ExtCodeHash
-        | Opcode::SLoad
-        | Opcode::TLoad
-        | Opcode::TStore
-        | Opcode::Call
-        | Opcode::CallCode
-        | Opcode::DelegateCall
-        | Opcode::StaticCall => 100,
+        Opcode::Balance => access(fork, 20, 400, 700),
+        Opcode::ExtCodeSize | Opcode::ExtCodeCopy => access(fork, 20, 700, 700),
+        Opcode::ExtCodeHash => access(fork, 0, 400, 700),
+        Opcode::SLoad => access(fork, 50, 200, 800),
+        Opcode::Call | Opcode::CallCode | Opcode::DelegateCall | Opcode::StaticCall => {
+            access(fork, 40, 700, 700)
+        }
+        Opcode::TLoad | Opcode::TStore => 100,
         Opcode::Log { topics: _ } => 375,
-        Opcode::SelfDestruct => 5000,
+        Opcode::SelfDestruct => {
+            if fork >= Hardfork::TangerineWhistle {
+                5000
+            } else {
+                0
+            }
+        }
+    }
+}
+
+/// The static gas of an instruction that reads an account or slot: from Berlin a warm read
+/// (EIP-2929), the cold part charged by the instruction; before it the same each time, at
+/// Frontier's price, then Tangerine Whistle's (EIP-150) and Istanbul's (EIP-1884).
+fn access(fork: Hardfork, frontier: u16, tangerine: u16, istanbul: u16) -> u16 {
+    if fork >= Hardfork::Berlin {
+        100
+    } else if fork >= Hardfork::Istanbul {
+        istanbul
+    } else if fork >= Hardfork::TangerineWhistle {
+        tangerine
+    } else {
+        frontier
     }
 }
 
@@ -1792,17 +1809,8 @@ struct Entry {
 
 /// The entries for `fork`, one per opcode byte, from the engine's decoding of that byte alone.
 fn table(fork: Hardfork) -> &'static [Entry; 256] {
-    static TABLES: LazyLock<[[Entry; 256]; 7]> = LazyLock::new(|| {
-        let forks = [
-            Hardfork::Berlin,
-            Hardfork::London,
-            Hardfork::Paris,
-            Hardfork::Shanghai,
-            Hardfork::Cancun,
-            Hardfork::Prague,
-            Hardfork::Osaka,
-        ];
-        forks.map(|fork| {
+    static TABLES: LazyLock<[[Entry; 256]; Hardfork::ALL.len()]> = LazyLock::new(|| {
+        Hardfork::ALL.map(|fork| {
             std::array::from_fn(|byte| {
                 let byte = u8::try_from(byte).unwrap_or(0xfe);
                 let program = Program::decode(&[byte]);
@@ -1832,7 +1840,7 @@ fn table(fork: Hardfork) -> &'static [Entry; 256] {
                     gas: if op == Op::Invalid {
                         0
                     } else {
-                        static_gas(&opcode)
+                        static_gas(&opcode, fork)
                     },
                     width,
                     ends: halts || leaves_run(op),
@@ -1840,16 +1848,9 @@ fn table(fork: Hardfork) -> &'static [Entry; 256] {
             })
         })
     });
-    let [berlin, london, paris, shanghai, cancun, prague, osaka] = &*TABLES;
-    match fork {
-        Hardfork::Berlin => berlin,
-        Hardfork::London => london,
-        Hardfork::Paris => paris,
-        Hardfork::Shanghai => shanghai,
-        Hardfork::Cancun => cancun,
-        Hardfork::Prague => prague,
-        Hardfork::Osaka => osaka,
-    }
+    TABLES
+        .get(fork as usize)
+        .unwrap_or_else(|| unreachable!("a table for every fork"))
 }
 
 /// The entry for `byte`; a byte always has one.
@@ -1978,7 +1979,7 @@ mod tests {
                 if inst.op == Op::Invalid {
                     0
                 } else {
-                    static_gas(&instr.op)
+                    static_gas(&instr.op, fork)
                 }
             })
             .collect();

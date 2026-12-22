@@ -8026,6 +8026,21 @@ fn signed_product_checks_by_either_factor_agree() {
     );
 }
 
+/// Negative `int24` quotients times their divisor: the integer lifting multiplies their
+/// magnitudes, where no solver finished on the wrapped words of Uniswap V3's `compress`.
+#[test]
+fn rounded_ticks_multiply_back_within_a_spacing() {
+    let results = run_fixture("basic", "TickRoundingTest");
+    expect_verdicts(
+        &results,
+        &[
+            ("check_compress_rounds_down(int24,int24)", true),
+            ("check_compress_is_within_one_spacing(int24,int24)", true),
+            ("check_division_rounds_down_fails(int24,int24)", false),
+        ],
+    );
+}
+
 #[test]
 fn ratios_order_their_terms_and_bound_a_share() {
     let results = run_fixture("basic", "RatioOrderTest");

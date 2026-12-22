@@ -25,22 +25,22 @@ const WORD: Sort = Sort::BitVec(Width::WORD);
 const BYTE: Sort = Sort::BitVec(Width::BYTE);
 
 /// Operations the encoding takes exactly, with a variable second operand.
-const EXACT: [BinOp; 6] = [
+const EXACT: [BinOp; 7] = [
     BinOp::Add,
     BinOp::Sub,
     BinOp::Mul,
     BinOp::Div,
     BinOp::SDiv,
     BinOp::Mod,
+    BinOp::SMod,
 ];
 
 /// Operations encoded exactly only with a constant second operand, or by fresh values
 /// with bounds.
-const BOUNDED: [BinOp; 10] = [
+const BOUNDED: [BinOp; 9] = [
     BinOp::And,
     BinOp::Or,
     BinOp::Xor,
-    BinOp::SMod,
     BinOp::Exp,
     BinOp::Shl,
     BinOp::Shr,
@@ -162,6 +162,34 @@ fn cases(pool: &mut ExprPool, a: U256, b: U256) -> (Vec<ExprId>, Vec<(String, Ex
     let expr = pool.bin(BinOp::SignExtend, index, x).unwrap();
     let value = word(pool, evm::signextend(byte, a));
     out.push((format!("SignExtend const {byte}"), expr, value));
+    // Products whose signed values fit where the words' product wraps: `intN` factors, and each
+    // operation a signed bound passes through, against a factor of either sign.
+    let narrow = byte % w(14);
+    let index = pool.word(narrow);
+    let [sx, sy] = [x, y].map(|v| pool.bin(BinOp::SignExtend, index, v).unwrap());
+    let (sa, sb) = (evm::signextend(narrow, a), evm::signextend(narrow, b));
+    let mut factors = vec![("extended", sx, sa)];
+    for (name, op) in [
+        ("sum", BinOp::Add),
+        ("difference", BinOp::Sub),
+        ("quotient", BinOp::SDiv),
+    ] {
+        let factor = pool.bin(op, sx, sy).unwrap();
+        factors.push((name, factor, evm::bin(op, sa, sb, Width::WORD)));
+    }
+    let less = pool.ult(x, y).unwrap();
+    let chosen = pool.ite(less, sx, sy).unwrap();
+    factors.push(("choice", chosen, if a < b { sa } else { sb }));
+    for (name, factor, value) in factors {
+        let expr = pool.bin(BinOp::Mul, factor, sy).unwrap();
+        let value = word(pool, evm::bin(BinOp::Mul, value, sb, Width::WORD));
+        out.push((format!("Mul signed {name} {narrow}"), expr, value));
+    }
+    let remainder = pool.bin(BinOp::SMod, sx, sy).unwrap();
+    let expr = pool.bin(BinOp::Mul, remainder, sy).unwrap();
+    let value = evm::bin(BinOp::SMod, sa, sb, Width::WORD);
+    let value = word(pool, evm::bin(BinOp::Mul, value, sb, Width::WORD));
+    out.push((format!("SMod signed product {narrow}"), expr, value));
     let comparisons = [
         ("Ult", pool.ult(x, y).unwrap(), evm::ult(a, b)),
         ("Slt", pool.slt(x, y).unwrap(), evm::slt(a, b, Width::WORD)),
@@ -235,7 +263,7 @@ fn exact(name: &str) -> bool {
     let amount_constant = name.contains(" const ");
     match op {
         "Add" | "Sub" | "Ult" | "Slt" | "Not" | "Extract" | "Concat" | "ZeroExtend" | "Ite"
-        | "BoolOr" | "BoolIte" | "BoolEq" | "Mul" | "Div" | "SDiv" | "Mod" => true,
+        | "BoolOr" | "BoolIte" | "BoolEq" | "Mul" | "Div" | "SDiv" | "Mod" | "SMod" => true,
         "Shl" | "Shr" | "SignExtend" => amount_constant,
         "And" | "Or" | "Xor" => {
             name.contains(" disjoint ")
@@ -861,10 +889,10 @@ fn a_rejected_model_whose_words_satisfy_the_query_is_sat() {
     assert!(matches!(answer, Lifted::Sat(_)), "{answer:?} {work:?}");
 }
 
-/// `1 ≤ x ≤ 10` and `x·10^18 smod x ≠ 0`: unsatisfiable, but the signed remainder is a fresh
-/// value in the lifting, whose model the query rejects. That model must not come back as `Sat`.
+/// `1 ≤ x ≤ 10` and `x·10^18 smod x ≠ 0`, and the same for `−x`: a multiple's signed remainder
+/// is zero, whatever the divisor's sign.
 #[test]
-fn a_model_of_the_lifting_that_fails_the_query_is_spurious() {
+fn a_signed_remainder_of_a_multiple_is_zero() {
     let mut pool = ExprPool::new();
     let x = pool.var("x", WORD).unwrap();
     let (zero, ten, wad) = (
@@ -876,9 +904,28 @@ fn a_model_of_the_lifting_that_fails_the_query_is_spurious() {
     let above_ten = pool.ult(ten, x).unwrap();
     let at_most_ten = pool.not(above_ten).unwrap();
     let scaled = pool.bin(BinOp::Mul, x, wad).unwrap();
-    let remainder = pool.bin(BinOp::SMod, scaled, x).unwrap();
-    let divides = pool.eq(remainder, zero).unwrap();
-    let query = [positive, at_most_ten, pool.not(divides).unwrap()];
+    let negated = pool.bin(BinOp::Sub, zero, x).unwrap();
+    for divisor in [x, negated] {
+        let remainder = pool.bin(BinOp::SMod, scaled, divisor).unwrap();
+        let divides = pool.eq(remainder, zero).unwrap();
+        let query = [positive, at_most_ten, pool.not(divides).unwrap()];
+        assert_eq!(check(&pool, &query, LIMITS).0, Lifted::Unsat);
+    }
+}
+
+/// `x ≤ 10` and `x >>s y > 10`: unsatisfiable, but the shift is a fresh value in the lifting,
+/// whose model the query rejects. That model must not come back as `Sat`.
+#[test]
+fn a_model_of_the_lifting_that_fails_the_query_is_spurious() {
+    let mut pool = ExprPool::new();
+    let (x, y) = (pool.var("x", WORD).unwrap(), pool.var("y", WORD).unwrap());
+    let ten = pool.word(w(10));
+    let above_ten = pool.ult(ten, x).unwrap();
+    let shifted = pool.bin(BinOp::Sar, y, x).unwrap();
+    let query = [
+        pool.not(above_ten).unwrap(),
+        pool.ult(ten, shifted).unwrap(),
+    ];
     assert_eq!(check(&pool, &query, LIMITS).0, Lifted::Spurious);
 }
 

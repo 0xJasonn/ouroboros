@@ -646,4 +646,42 @@ mod tests {
             assert_eq!(evaluator.eval(c), Value::Bool(true));
         }
     }
+
+    /// `t < 0 < s` and `(t / s − 1)·s > t` over `int24`s, Uniswap V3's tick `compress`: each
+    /// racer ran out of work on it while the product multiplied two's-complement words.
+    #[test]
+    fn every_racer_refutes_a_rounded_down_tick_above_the_tick() {
+        let mut pool = ExprPool::new();
+        let (zero, one) = (pool.word(U256::ZERO), pool.word(U256::from(1u8)));
+        let byte = pool.word(U256::from(2u8));
+        let [t, s] = ["t", "s"].map(|name| {
+            let word = pool.var(name, Sort::BitVec(Width::WORD)).unwrap();
+            pool.bin(BinOp::SignExtend, byte, word).unwrap()
+        });
+        let quotient = pool.bin(BinOp::SDiv, t, s).unwrap();
+        let compressed = pool.bin(BinOp::Sub, quotient, one).unwrap();
+        let product = pool.bin(BinOp::Mul, compressed, s).unwrap();
+        let conjuncts = [
+            pool.slt(zero, s).unwrap(),
+            pool.slt(t, zero).unwrap(),
+            pool.slt(t, product).unwrap(),
+        ];
+        for racer in RACERS {
+            let answer = race(&pool, &conjuncts, racer, &Stop::default());
+            assert_eq!(answer, Some(Answer::Unsat(racer)));
+        }
+        // The other side of `compress`: with no remainder the quotient needs no rounding.
+        let remainder = pool.bin(BinOp::SMod, t, s).unwrap();
+        let exact = pool.bin(BinOp::Mul, quotient, s).unwrap();
+        let conjuncts = [
+            pool.slt(zero, s).unwrap(),
+            pool.slt(t, zero).unwrap(),
+            pool.eq(remainder, zero).unwrap(),
+            pool.slt(t, exact).unwrap(),
+        ];
+        for racer in RACERS {
+            let answer = race(&pool, &conjuncts, racer, &Stop::default());
+            assert_eq!(answer, Some(Answer::Unsat(racer)));
+        }
+    }
 }

@@ -286,6 +286,15 @@ pub(crate) struct Lifter<'a, B: Backend> {
     monomials: FxHashMap<ExprId, BTreeMap<ExprId, U256>>,
     /// The word lifted for each monomial, by width (see `BinOp::Mul` in [`Lifter::bin`]).
     by_monomial: FxHashMap<(u32, BTreeMap<ExprId, U256>), Lin>,
+    /// Each word's magnitude and whether it is negative, by its sum and width. A signed division
+    /// and a signed product by one divisor each ask for it, and share the product `|b|·q` only
+    /// if they share `|b|`.
+    magnitudes: FxHashMap<(Sum, u32), (Lin, Lit)>,
+    /// Bounds on the magnitudes of the signed results lifted so far (see [`Lifter::limit`]).
+    limits: FxHashMap<ExprId, Rat>,
+    /// Each quotient by a variable, by its dividend's and divisor's sums: `SDIV` and `SMOD` of
+    /// one pair of words divide the same magnitudes.
+    divided: FxHashMap<(Sum, Sum), Lin>,
 }
 
 fn rat(value: U256) -> Rat {
@@ -328,6 +337,17 @@ fn pow2(bits: u32) -> Rat {
     Rat::pow2(bits)
 }
 
+/// The magnitude of the `bits`-wide two's-complement constant `d`, and whether `d` is negative.
+fn constant_magnitude(d: U256, bits: u32) -> (Rat, bool) {
+    let negative = d.bit(bits as usize - 1);
+    let magnitude = if negative {
+        &pow2(bits) - &rat(d)
+    } else {
+        rat(d)
+    };
+    (magnitude, negative)
+}
+
 fn width_of(pool: &ExprPool, id: ExprId) -> u32 {
     match pool.sort(id) {
         Sort::BitVec(width) => u32::from(width.bits()),
@@ -354,6 +374,9 @@ impl<'a, B: Backend> Lifter<'a, B> {
             constant_divisions: Vec::new(),
             monomials: FxHashMap::default(),
             by_monomial: FxHashMap::default(),
+            magnitudes: FxHashMap::default(),
+            limits: FxHashMap::default(),
+            divided: FxHashMap::default(),
         }
     }
 
@@ -366,6 +389,9 @@ impl<'a, B: Backend> Lifter<'a, B> {
         for id in order {
             let term = self.translate(id);
             self.terms.insert(id, term);
+            if let Some(limit) = self.signed_limit(id) {
+                self.limits.insert(id, limit);
+            }
         }
         self.distribute();
         self.pair_divisions();
@@ -391,6 +417,81 @@ impl<'a, B: Backend> Lifter<'a, B> {
         self.bounds
             .upper(self.pool, id)
             .map_or(own, |bound| bound.min(own))
+    }
+
+    /// A bound below `2^(w−1)` on the magnitude of `id` as a two's-complement word, if one is
+    /// known: from its unsigned range when that lies on one side of the sign, and from the
+    /// signed operation that made it.
+    fn limit(&mut self, id: ExprId) -> Option<Rat> {
+        let bits = width_of(self.pool, id);
+        let half = pow2(bits.checked_sub(1)?);
+        let upper = rat(self.upper(id));
+        let ranged = if upper < half {
+            Some(upper)
+        } else {
+            let lower = self.bounds.lower(self.pool, id).map(rat);
+            lower
+                .filter(|lower| *lower > half)
+                .map(|lower| &pow2(bits) - &lower)
+        };
+        // Both hold: `0 < s` bounds an `int24` word only by 2^255, its extension by 2^23.
+        ranged
+            .into_iter()
+            .chain(self.limits.get(&id).cloned())
+            .min()
+    }
+
+    /// [`Self::limit`] for a word of either sign, from its operands' limits, which are recorded
+    /// before it. A sum or product whose limit stays below `2^(w−1)` can't overflow.
+    fn signed_limit(&mut self, id: ExprId) -> Option<Rat> {
+        let limit = match *self.pool.node(id) {
+            Node::Bin(BinOp::SignExtend, byte, _) => {
+                let byte = u32::try_from(self.pool.const_value(byte)?).ok()?;
+                pow2(byte.checked_mul(8)?.checked_add(7)?)
+            }
+            // A quotient or remainder is no larger than its dividend.
+            Node::Bin(BinOp::SDiv | BinOp::SMod, a, _) => self.limit(a)?,
+            Node::Bin(BinOp::Add | BinOp::Sub, a, b) => &self.limit(a)? + &self.limit(b)?,
+            Node::Bin(BinOp::Mul, a, b) => &self.limit(a)? * &self.limit(b)?,
+            Node::Ite(_, a, b) => self.limit(a)?.max(self.limit(b)?),
+            Node::Bin(
+                BinOp::Div
+                | BinOp::Mod
+                | BinOp::Exp
+                | BinOp::And
+                | BinOp::Or
+                | BinOp::Xor
+                | BinOp::Shl
+                | BinOp::Shr
+                | BinOp::Sar
+                | BinOp::Byte,
+                _,
+                _,
+            )
+            | Node::Bool(_)
+            | Node::Const { .. }
+            | Node::Var(_)
+            | Node::Not(_)
+            | Node::And(..)
+            | Node::Or(..)
+            | Node::Eq(..)
+            | Node::Ult(..)
+            | Node::Slt(..)
+            | Node::BvNot(_)
+            | Node::Clz(_)
+            | Node::AddMod(..)
+            | Node::MulMod(..)
+            | Node::MulHigh(..)
+            | Node::MulDiv(..)
+            | Node::Concat(..)
+            | Node::Extract { .. }
+            | Node::ZeroExtend { .. }
+            | Node::ConstArray { .. }
+            | Node::Select { .. }
+            | Node::Store { .. }
+            | Node::Apply { .. } => return None,
+        };
+        (limit < pow2(width_of(self.pool, id).checked_sub(1)?)).then_some(limit)
     }
 
     /// A fresh integer variable in `[lo, hi]`.
@@ -463,6 +564,10 @@ impl<'a, B: Backend> Lifter<'a, B> {
     /// `x / y` for `x` in `[0, upper]` and an unknown `y`: `y = 0` → `q = 0`; otherwise
     /// `y·q ≤ x < y·q + y`, with `y·q` a product.
     fn quotient(&mut self, x: &Lin, y: &Lin, upper: &Rat) -> Lin {
+        let key = (x.canonical(), y.canonical());
+        if let Some(q) = self.divided.get(&key) {
+            return q.clone();
+        }
         let q = self.var(&Rat::ZERO, upper);
         let zero = Lin::constant(Rat::ZERO);
         let y_zero = self.atom(y, Rel::Le, &zero);
@@ -474,6 +579,7 @@ impl<'a, B: Backend> Lifter<'a, B> {
         self.backend.add_clause(&[y_zero, below]);
         self.backend.add_clause(&[y_zero, above]);
         self.divisions.push((x.clone(), y.clone(), q.clone()));
+        self.divided.insert(key, q.clone());
         q
     }
 
@@ -606,12 +712,52 @@ impl<'a, B: Backend> Lifter<'a, B> {
     /// The magnitude of `x`, a `bits`-wide two's-complement word, and whether `x` is negative:
     /// `2^bits − x` when it is, else `x`.
     fn magnitude(&mut self, x: &Lin, bits: u32) -> (Lin, Lit) {
+        let key = (x.canonical(), bits);
+        if let Some(known) = self.magnitudes.get(&key) {
+            return known.clone();
+        }
         let half = pow2(bits - 1);
         let negative = self.atom(x, Rel::Ge, &Lin::constant(half.clone()));
         let m = self.var(&Rat::ZERO, &half);
         self.eq_when(negative, &m, &Lin::constant(pow2(bits)).minus(x));
         self.eq_when(!negative, &m, x);
+        self.magnitudes.insert(key, (m.clone(), negative));
         (m, negative)
+    }
+
+    /// The `bits`-wide word of `magnitude`, at most `2^(bits−1)`, negated where `negative` holds.
+    fn with_sign(&mut self, magnitude: &Lin, negative: Lit, bits: u32) -> Lin {
+        // Negated, r = 2^w·k − m: k is 0 when m is 0 and 1 otherwise, as r is a word.
+        let r = self.word(bits);
+        let k = self.var(&Rat::ZERO, &Rat::ONE);
+        self.eq_when(!negative, &r, magnitude);
+        self.eq_when(negative, &r, &k.scaled(&pow2(bits)).minus(magnitude));
+        r
+    }
+
+    /// `a·b` from the factors' magnitudes, when the words can wrap but their signed values can't
+    /// overflow. Multiplied as words, a negative factor brings a carry of up to `2^w − 1`
+    /// multiples of `2^w`, which hid `(t / s − 1)·s ≤ t` for `t < 0` from every racer of
+    /// [`crate::nia`] (Uniswap V3's tick `compress`).
+    fn signed_product(
+        &mut self,
+        (a, lhs): (ExprId, &Lin),
+        (b, rhs): (ExprId, &Lin),
+        upper: &Rat,
+        bits: u32,
+    ) -> Option<Lin> {
+        if *upper < pow2(bits) {
+            return None;
+        }
+        let limit = &self.limit(a)? * &self.limit(b)?;
+        if limit >= pow2(bits - 1) {
+            return None;
+        }
+        let (x, x_negative) = self.magnitude(lhs, bits);
+        let (y, y_negative) = self.magnitude(rhs, bits);
+        let differ = self.ite_lit(x_negative, !y_negative, y_negative);
+        let magnitude = self.product(&x, &y, &limit);
+        Some(self.with_sign(&magnitude, differ, bits))
     }
 
     /// `x = d·q + r` with `0 ≤ r < d`, for `x` in `[0, upper]` and `d > 0`. A sum divided before
@@ -1095,8 +1241,14 @@ impl<'a, B: Backend> Lifter<'a, B> {
                             }
                             return Some(Term::from(word));
                         }
-                        let product = self.product(&lhs, &rhs, &upper);
-                        let word = self.wrapped(&product, &upper, width);
+                        let word = if let Some(word) =
+                            self.signed_product((left, &lhs), (right, &rhs), &upper, width)
+                        {
+                            word
+                        } else {
+                            let product = self.product(&lhs, &rhs, &upper);
+                            self.wrapped(&product, &upper, width)
+                        };
                         // A square is its root's parity mod 4, as `x² ≡ x (mod 2)` and an
                         // even square is a multiple of 4; wrapping mod 2^w keeps that. The
                         // product lemmas never derive it, so without it nothing here refutes
@@ -1129,12 +1281,7 @@ impl<'a, B: Backend> Lifter<'a, B> {
                 let (q, differ) = match known_right {
                     Some(d) if d.is_zero() => return Some(Term::from(Lin::constant(Rat::ZERO))),
                     Some(d) => {
-                        let negative = d.bit(width as usize - 1);
-                        let d = if negative {
-                            &pow2(width) - &rat(d)
-                        } else {
-                            rat(d)
-                        };
+                        let (d, negative) = constant_magnitude(d, width);
                         let q = self.divmod(&a, &d, &half).0;
                         (q, if negative { !a_negative } else { a_negative })
                     }
@@ -1144,12 +1291,29 @@ impl<'a, B: Backend> Lifter<'a, B> {
                         (q, self.ite_lit(a_negative, !b_negative, b_negative))
                     }
                 };
-                // Negated, r = 2^w·k − q: k is 0 when q is 0 and 1 otherwise, as r is a word.
-                let r = self.word(width);
-                let k = self.var(&Rat::ZERO, &Rat::ONE);
-                self.eq_when(!differ, &r, &q);
-                self.eq_when(differ, &r, &k.scaled(&pow2(width)).minus(&q));
-                r
+                self.with_sign(&q, differ, width)
+            }
+            BinOp::SMod => {
+                // |a| mod |b| with the sign of a, and 0 for b = 0. The remainder is what the
+                // quotient leaves, so `t % s == 0` says `t / s · s` is `t`.
+                let half = pow2(width - 1);
+                let (a, a_negative) = self.magnitude(&lhs, width);
+                let r = match known_right {
+                    Some(d) if d.is_zero() => return Some(Term::from(Lin::constant(Rat::ZERO))),
+                    Some(d) => self.divmod(&a, &constant_magnitude(d, width).0, &half).1,
+                    None => {
+                        let (b, _) = self.magnitude(&rhs, width);
+                        let q = self.quotient(&a, &b, &half);
+                        let product = self.product(&b, &q, &half);
+                        let r = self.var(&Rat::ZERO, &half);
+                        let zero = Lin::constant(Rat::ZERO);
+                        let b_zero = self.atom(&b, Rel::Le, &zero);
+                        self.eq_when(b_zero, &r, &zero);
+                        self.eq_when(!b_zero, &r, &a.minus(&product));
+                        r
+                    }
+                };
+                self.with_sign(&r, a_negative, width)
             }
             BinOp::Mod => self.remainder(&lhs, &upper_left, &rhs, known_right),
             BinOp::Shl | BinOp::Shr => {
@@ -1225,7 +1389,7 @@ impl<'a, B: Backend> Lifter<'a, B> {
                 let (sign, _) = self.divmod(&low, &pow2(bits - 1), &(&pow2(bits) - &Rat::ONE));
                 low.plus(&sign.scaled(&(&pow2(width) - &pow2(bits))))
             }
-            BinOp::SMod | BinOp::Exp | BinOp::Sar | BinOp::Byte => return None,
+            BinOp::Exp | BinOp::Sar | BinOp::Byte => return None,
         };
         Some(Term::from(result))
     }

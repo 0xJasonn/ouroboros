@@ -1928,22 +1928,16 @@ fn what_the_in_house_solver_cannot_decide_is_inconclusive() {
     );
 }
 
-/// `x·10^18 smod x ≠ 0` for `1 ≤ x < 2^30`: the lifting's remainder is a fresh value whose
-/// model the query rejects.
+/// `byte(y, x) > 10` for `x ≤ 10`: the lifting's byte is a fresh value whose model the query
+/// rejects.
 #[test]
 fn a_spurious_model_is_inconclusive() {
     let mut pool = ExprPool::new();
-    let x = pool.var("x", WORD).unwrap();
-    let (zero, bound, wad) = (
-        pool.word(w(0)),
-        pool.word(w(1 << 30)),
-        pool.word(w(10u64.pow(18))),
-    );
-    let path = [pool.ult(zero, x).unwrap(), pool.ult(x, bound).unwrap()];
-    let scaled = pool.bin(BinOp::Mul, x, wad).unwrap();
-    let remainder = pool.bin(BinOp::SMod, scaled, x).unwrap();
-    let divides = pool.eq(remainder, zero).unwrap();
-    let cond = pool.not(divides).unwrap();
+    let (x, y) = (pool.var("x", WORD).unwrap(), pool.var("y", WORD).unwrap());
+    let (ten, eleven) = (pool.word(w(10)), pool.word(w(11)));
+    let path = [pool.ult(x, eleven).unwrap()];
+    let byte = pool.bin(BinOp::Byte, y, x).unwrap();
+    let cond = pool.ult(ten, byte).unwrap();
     let (result, stage2) = counted(&pool, &path, &Model::new(), cond, Budget::default());
     assert!(matches!(result, Feasibility::Inconclusive), "{result:?}");
     assert_eq!((stage2.exact, stage2.exact_sat), (1, 0), "{stage2:?}");

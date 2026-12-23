@@ -9913,3 +9913,21 @@ fn a_cheat_argument_with_few_values_splits_the_path() {
         "{stuck:?}"
     );
 }
+
+#[test]
+fn signed_fixed_point_products_round_down() {
+    let results = run_fixture("basic", "SignedFixedPointTest");
+    expect_verdicts(
+        &results,
+        &[
+            (
+                "check_magnitudes_multiply_within_a_unit(int128,int128)",
+                true,
+            ),
+            (
+                "check_magnitudes_multiply_exactly_fails(int128,int128)",
+                false,
+            ),
+        ],
+    );
+}

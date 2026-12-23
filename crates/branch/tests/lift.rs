@@ -16,9 +16,11 @@
 
 use alloy_primitives::U256;
 use ouroboros_arith::Limits;
+use ouroboros_branch::cuts::Stop;
 use ouroboros_branch::exact_limits;
 use ouroboros_branch::lift::{Lifted, check};
-use ouroboros_expr::{BinOp, ExprId, ExprPool, Sort, Width, evm};
+use ouroboros_branch::nia::{Answer, Racer, race};
+use ouroboros_expr::{BinOp, Evaluator, ExprId, ExprPool, Model, Node, Sort, Value, Width, evm};
 use proptest::prelude::*;
 
 const WORD: Sort = Sort::BitVec(Width::WORD);
@@ -363,6 +365,93 @@ fn a_shift_is_the_composition_of_smaller_shifts() {
     let (answer, work) = check(&pool, &query, LIMITS);
     assert_eq!(answer, Lifted::Unsat);
     assert_eq!((work.conflicts, work.pivots), (0, 0));
+}
+
+/// One step of a random signed computation: the operation, which earlier values it takes, a
+/// constant for its other operand, and what a comparison with it says of the result.
+type Step = (usize, usize, usize, U256, usize);
+
+/// Terms built by `steps` from `x` and `y`, and conditions on them that hold where `x` is `a`
+/// and `y` is `b`: signed and unsigned comparisons with constants and with each other, which the
+/// encoding takes ranges and signs from.
+fn signed_steps(pool: &mut ExprPool, a: U256, b: U256, steps: &[Step]) -> Vec<ExprId> {
+    let mut model = Model::new();
+    let mut terms = Vec::new();
+    for (name, value) in [("x", a), ("y", b)] {
+        let var = pool.var(name, WORD).unwrap();
+        let Node::Var(id) = *pool.node(var) else {
+            panic!("a variable");
+        };
+        let width = Width::WORD;
+        model.assign(pool, id, Value::Bv { value, width }).unwrap();
+        let byte = pool.word(w(15));
+        terms.push(pool.bin(BinOp::SignExtend, byte, var).unwrap());
+    }
+    let mut held = Vec::new();
+    for &(op, i, j, constant, compare) in steps {
+        let (p, q) = (terms[i % terms.len()], terms[j % terms.len()]);
+        let small = pool.word(constant % w(260));
+        let constant = pool.word(constant);
+        let zero = pool.word(U256::ZERO);
+        let term = match op {
+            0 => pool.bin(BinOp::Add, p, q),
+            1 => pool.bin(BinOp::Sub, p, q),
+            2 => pool.bin(BinOp::Mul, p, q),
+            3 => pool.bin(BinOp::SDiv, p, q),
+            4 => pool.bin(BinOp::SMod, p, q),
+            5 => pool.bin(BinOp::Sar, small, p),
+            6 => pool.bin(BinOp::SignExtend, small, p),
+            7 => pool.bin(BinOp::SDiv, constant, p),
+            8 => pool.bin(BinOp::SDiv, p, constant),
+            9 => pool.bin(BinOp::SMod, p, constant),
+            10 => pool.bin(BinOp::Mul, p, constant),
+            11 => pool.bin(BinOp::Sub, zero, p),
+            _ => {
+                let less = pool.slt(p, q).unwrap();
+                pool.ite(less, p, q)
+            }
+        }
+        .unwrap();
+        terms.push(term);
+        let compared = match compare {
+            0 => pool.slt(term, zero),
+            1 => pool.slt(zero, term),
+            2 => pool.slt(term, constant),
+            3 => pool.slt(constant, term),
+            4 => pool.ult(term, constant),
+            5 => pool.eq(term, zero),
+            6 => pool.slt(p, term),
+            7 => pool.ult(term, q),
+            _ => pool.eq(term, q),
+        }
+        .unwrap();
+        let holds = Evaluator::new(pool, &model).eval(compared) == Value::Bool(true);
+        held.push(if holds {
+            compared
+        } else {
+            pool.not(compared).unwrap()
+        });
+    }
+    held
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(96))]
+
+    /// Chains of signed operations, with the ranges and signs that comparisons give their
+    /// results, are never refuted by conditions that hold at some input.
+    #[test]
+    fn signed_values_within_known_ranges_are_never_refuted(
+        a in word(),
+        b in word(),
+        steps in prop::collection::vec((0usize..13, 0usize..8, 0usize..8, word(), 0usize..9), 1..7),
+    ) {
+        let mut pool = ExprPool::new();
+        let held = signed_steps(&mut pool, a, b, &steps);
+        prop_assert!(!refuted(&pool, &held));
+        let answer = race(&pool, &held, Racer::Default, &Stop::default());
+        prop_assert!(!matches!(answer, Some(Answer::Unsat(_))), "{answer:?}");
+    }
 }
 
 proptest! {

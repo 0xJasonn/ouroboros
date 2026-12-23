@@ -475,6 +475,104 @@ mod tests {
         }
     }
 
+    /// ABDK's `mul` of signed 64.64 numbers, `(x·y) >> 64` rounded down: with `x ≥ 0 > y` it is
+    /// `−(x·−y >> 64)` or one less. As a fresh word, the shift took any value.
+    #[test]
+    fn every_racer_rounds_a_negative_fixed_point_product_down() {
+        let mut pool = ExprPool::new();
+        let (zero, one) = (pool.word(U256::ZERO), pool.word(U256::from(1u8)));
+        let (byte, amount) = (pool.word(U256::from(15u8)), pool.word(U256::from(64u8)));
+        let [x, y] = ["x", "y"].map(|name| {
+            let word = pool.var(name, Sort::BitVec(Width::WORD)).unwrap();
+            pool.bin(BinOp::SignExtend, byte, word).unwrap()
+        });
+        let product = pool.bin(BinOp::Mul, x, y).unwrap();
+        let rounded = pool.bin(BinOp::Sar, amount, product).unwrap();
+        let negated = pool.bin(BinOp::Sub, zero, y).unwrap();
+        let positive = pool.bin(BinOp::Mul, x, negated).unwrap();
+        let magnitude = pool.bin(BinOp::Sar, amount, positive).unwrap();
+        let sum = pool.bin(BinOp::Add, rounded, magnitude).unwrap();
+        let below = pool.bin(BinOp::Add, sum, one).unwrap();
+        let negative_x = pool.slt(x, zero).unwrap();
+        let exact = pool.eq(sum, zero).unwrap();
+        let one_less = pool.eq(below, zero).unwrap();
+        let conjuncts = [
+            pool.not(negative_x).unwrap(),
+            pool.slt(y, zero).unwrap(),
+            pool.not(exact).unwrap(),
+            pool.not(one_less).unwrap(),
+        ];
+        for racer in RACERS {
+            let answer = race(&pool, &conjuncts, racer, &Stop::default());
+            assert_eq!(answer, Some(Answer::Unsat(racer)));
+        }
+    }
+
+    /// `SAR` by amounts below, at and past the width, constant and chosen by the path, gives
+    /// the interpreter's result and no other, for words of both signs.
+    #[test]
+    fn arithmetic_shifts_give_the_evms_words() {
+        let minus = |n: u64| U256::ZERO - U256::from(n);
+        let min = U256::from(1u8) << 255;
+        for value in [U256::from(7u8), minus(7), minus(1), min, U256::MAX >> 1] {
+            for (amount, chosen) in [(0u64, false), (64, false), (255, false), (256, false)]
+                .into_iter()
+                .chain([(1, true), (1000, true)])
+            {
+                let mut pool = ExprPool::new();
+                let x = pool.var("x", Sort::BitVec(Width::WORD)).unwrap();
+                let long = pool.var("long", Sort::Bool).unwrap();
+                let mut by = pool.word(U256::from(amount));
+                if chosen {
+                    let other = pool.word(U256::from(3u8));
+                    by = pool.ite(long, by, other).unwrap();
+                }
+                let shifted = pool.bin(BinOp::Sar, by, x).unwrap();
+                let expected = pool.word(evm::sar(U256::from(amount), value));
+                let value = pool.word(value);
+                let right = pool.eq(shifted, expected).unwrap();
+                let wrong = pool.not(right).unwrap();
+                let is = pool.eq(x, value).unwrap();
+                let answer =
+                    |last| race(&pool, &[is, long, last], Racer::Default, &Stop::default());
+                let found = answer(right);
+                assert!(
+                    matches!(found, Some(Answer::Sat(..))),
+                    "{amount}: {found:?}"
+                );
+                let found = answer(wrong);
+                assert!(
+                    matches!(found, Some(Answer::Unsat(_))),
+                    "{amount}: {found:?}"
+                );
+            }
+        }
+    }
+
+    /// ABDK's `inv(inv(x))` is `x` for a negative 64.64 number of magnitude below 1: with
+    /// `a = 2^128 / |x|`, `a·(2^128 / a − |x|) < |x| ≤ a`. The word of each quotient, and the
+    /// case for each sign, hid this from every racer, though the path fixes both signs.
+    #[test]
+    fn a_small_negative_number_is_the_inverse_of_its_inverse() {
+        let mut pool = ExprPool::new();
+        let zero = pool.word(U256::ZERO);
+        let byte = pool.word(U256::from(15u8));
+        let one = pool.word(U256::from(1u8) << 128);
+        let least = pool.word(U256::ZERO - (U256::from(1u8) << 64));
+        let word = pool.var("x", Sort::BitVec(Width::WORD)).unwrap();
+        let x = pool.bin(BinOp::SignExtend, byte, word).unwrap();
+        let inverse = pool.bin(BinOp::SDiv, one, x).unwrap();
+        let back = pool.bin(BinOp::SDiv, one, inverse).unwrap();
+        let same = pool.eq(back, x).unwrap();
+        let conjuncts = [
+            pool.slt(x, zero).unwrap(),
+            pool.slt(least, x).unwrap(),
+            pool.not(same).unwrap(),
+        ];
+        let answer = check(&pool, &conjuncts, &Stop::default());
+        assert!(matches!(answer, Answer::Unsat(_)), "{answer:?}");
+    }
+
     /// Factors below `2^128` have no high word.
     #[test]
     fn small_factors_have_no_high_word() {

@@ -30,8 +30,9 @@ use ouroboros_expr::{
 
 use super::{Block, State};
 use crate::alias::PathFacts;
+use crate::memory::Byte;
 use crate::storage::Storage;
-use crate::word::{Word, well_sorted};
+use crate::word::{self, Word, well_sorted};
 
 /// How many times a state is renamed at most, each time in the order its last renaming
 /// gives.
@@ -489,6 +490,40 @@ fn decided_terms(pool: &mut ExprPool, constraints: &[ExprId]) -> FxHashMap<ExprI
         }
     }
     decided
+}
+
+/// `bytes` with what `constraints` decide replaced in them, as [`State::pinned`] does.
+pub(super) fn decided_bytes(
+    pool: &mut ExprPool,
+    constraints: &[ExprId],
+    bytes: &[Byte],
+) -> Result<Vec<Byte>, SortError> {
+    let roots: Vec<ExprId> = bytes
+        .iter()
+        .filter_map(|byte| match *byte {
+            Byte::Symbolic(id) => Some(id),
+            Byte::Concrete(_) => None,
+        })
+        .collect();
+    let pins = pool.constant_vars(constraints)?;
+    let pinned = pool.substitute(&roots, &pins)?;
+    let decided = decided_terms(pool, constraints);
+    let images: Vec<ExprId> = roots
+        .iter()
+        .map(|root| pinned.get(root).copied().unwrap_or(*root))
+        .collect();
+    let settled = pool.replace(&images, &decided)?;
+    let image = |id: ExprId| {
+        let id = pinned.get(&id).copied().unwrap_or(id);
+        settled.get(&id).copied().unwrap_or(id)
+    };
+    Ok(bytes
+        .iter()
+        .map(|byte| match *byte {
+            Byte::Symbolic(id) => word::byte_of(pool, image(id)),
+            Byte::Concrete(_) => *byte,
+        })
+        .collect())
 }
 
 /// `constraints` sorted, each once.

@@ -912,7 +912,12 @@ impl ExprPool {
             self.var_ids.insert(name.to_owned(), var);
             var
         };
-        Ok(self.intern(Node::Var(var), sort))
+        Ok(self.var_expr(var))
+    }
+
+    /// The expression that reads `var`, a fresh one included.
+    pub fn var_expr(&mut self, var: VarId) -> ExprId {
+        self.intern(Node::Var(var), self.var_sort(var))
     }
 
     /// A new variable that no other call returns, named `prefix#n` for display. It is

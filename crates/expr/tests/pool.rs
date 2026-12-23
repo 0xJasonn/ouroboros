@@ -2070,3 +2070,17 @@ fn solar_forms_near_misses_stay() {
     let back = pool.bin(Shl, k96, down).unwrap();
     assert!(matches!(pool.node(back), Node::Bin(Shl, _, _)));
 }
+
+/// A name finds only a variable declared by it, so a fresh one is read by its ID.
+#[test]
+fn a_fresh_variable_is_read_by_its_id() {
+    let mut pool = ExprPool::new();
+    let fresh = pool.fresh_var("x", Sort::BitVec(Width::WORD));
+    let &Node::Var(var) = pool.node(fresh) else {
+        panic!("a variable");
+    };
+    assert_eq!(pool.var_expr(var), fresh);
+    let name = pool.var_name(var).to_owned();
+    let named = pool.var(&name, Sort::BitVec(Width::WORD)).unwrap();
+    assert_ne!(named, fresh);
+}

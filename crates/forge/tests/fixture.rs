@@ -9890,3 +9890,26 @@ fn a_high_word_written_from_halves_is_the_products() {
         ],
     );
 }
+
+#[test]
+fn a_cheat_argument_with_few_values_splits_the_path() {
+    let results = run_fixture("basic", "CheatArgumentValuesTest");
+    expect_verdicts(
+        &results,
+        &[
+            ("check_a_size_chosen_by_a_condition(bool)", true),
+            ("check_a_bounded_array_length(uint8)", true),
+            ("check_a_bounded_array_length_fails(uint8)", false),
+            ("check_a_nonce_chosen_with_its_account(bool,bool)", true),
+        ],
+    );
+    let Verdict::Stuck(stuck) = verdict(&results, "check_an_open_size(uint16)") else {
+        panic!("{:?}", verdict(&results, "check_an_open_size(uint16)"));
+    };
+    assert!(
+        stuck
+            .iter()
+            .all(|at| at.reason == StuckReason::SymbolicCheatArgument),
+        "{stuck:?}"
+    );
+}

@@ -1047,6 +1047,9 @@ pub struct Inconclusive {
 enum Exit {
     Halt(Halt),
     Stuck(StuckReason),
+    /// A cheat needs this argument's value, which the path leaves open. The call splits on its
+    /// values ([`Machine::cheat_with_values`]), so nothing past it sees one.
+    Open(ExprId),
 }
 
 impl From<OverLimit> for Exit {
@@ -1461,6 +1464,10 @@ pub fn explore_tx_until(
                         Err(Exit::Stuck(reason)) => {
                             paths.push(side.finish(Outcome::Stuck(Stuck { pc, reason })));
                         }
+                        Err(Exit::Open(_)) => {
+                            let reason = StuckReason::SymbolicCheatArgument;
+                            paths.push(side.finish(Outcome::Stuck(Stuck { pc, reason })));
+                        }
                     }
                 }
                 pending.extend(sides.into_iter().rev());
@@ -1513,6 +1520,10 @@ pub fn explore_tx_until(
                         None => pending.push(jumped),
                     },
                     Err(Exit::Stuck(reason)) => {
+                        paths.push(jumped.finish(Outcome::Stuck(Stuck { pc, reason })));
+                    }
+                    Err(Exit::Open(_)) => {
+                        let reason = StuckReason::SymbolicCheatArgument;
                         paths.push(jumped.finish(Outcome::Stuck(Stuck { pc, reason })));
                     }
                 }
@@ -3222,6 +3233,12 @@ impl Machine {
                         reason,
                     }));
                 }
+                Err(Exit::Open(_)) => {
+                    return Pause::Ended(Outcome::Stuck(Stuck {
+                        pc: instr.pc,
+                        reason: StuckReason::SymbolicCheatArgument,
+                    }));
+                }
             }
         }
     }
@@ -4733,7 +4750,8 @@ impl Machine {
             };
             // forge refuses a `deployCode` in a static context, the call's own included.
             let is_static = self.frame.call.is_static || kind == CallKind::StaticCall;
-            let next = self.cheat(pool, config, host, (cheats, is_static), &input, ret, pc)?;
+            let callee = (cheats, is_static);
+            let next = self.cheat_with_values(pool, config, host, callee, &input, ret, pc)?;
             if matches!(next, Next::Split { .. } | Next::Restrict { .. }) {
                 for word in popped {
                     self.push(word)?;

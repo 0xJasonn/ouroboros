@@ -465,7 +465,7 @@ struct RunArgs {
     /// Let the solver choose hash preimages.
     #[arg(long, help_heading = "Symbolic execution")]
     allow_chosen_preimages: bool,
-    /// Experimental: before a check test's symbolic run, run it on N drawn arguments.
+    /// Run a check test on N drawn arguments first (experimental).
     #[arg(long, value_name = "N", value_parser = |value: &str| natspec_option("sample", value), help_heading = "Symbolic execution")]
     sample: Option<Overrides>,
 

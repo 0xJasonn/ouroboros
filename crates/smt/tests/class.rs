@@ -44,6 +44,19 @@ fn a_product_of_two_unknowns_is_nonlinear() {
 }
 
 #[test]
+fn a_constant_divided_by_an_unknown_is_nonlinear() {
+    for op in [BinOp::Div, BinOp::SDiv, BinOp::Mod, BinOp::SMod] {
+        let mut pool = ExprPool::new();
+        let (x, _) = vars(&mut pool);
+        let seven = pool.word(U256::from(7u8));
+        let by_unknown = pool.bin(op, seven, x).unwrap();
+        assert!(class_of(&mut pool, by_unknown).nonlinear, "{op:?}");
+        let by_constant = pool.bin(op, x, seven).unwrap();
+        assert!(!class_of(&mut pool, by_constant).nonlinear, "{op:?}");
+    }
+}
+
+#[test]
 fn modulo_an_unknown_is_nonlinear() {
     let mut pool = ExprPool::new();
     let (x, y) = vars(&mut pool);

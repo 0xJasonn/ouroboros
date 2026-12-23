@@ -337,22 +337,26 @@ pub fn print_terms(pool: &ExprPool, roots: &[(String, ExprId)]) -> String {
 fn classify(pool: &ExprPool, id: ExprId, class: &mut QueryClass) {
     let unknown = |child: &ExprId| !matches!(pool.node(*child), Node::Const { value: _, width: _ });
     match pool.node(id) {
-        Node::Bin(op, a, b) if unknown(a) && unknown(b) => match op {
-            BinOp::Mul | BinOp::Div | BinOp::SDiv | BinOp::Mod | BinOp::SMod => {
-                class.nonlinear = true;
+        Node::Bin(op, a, b) => {
+            let both = unknown(a) && unknown(b);
+            match op {
+                BinOp::Mul => class.nonlinear |= both,
+                // By an unknown, a constant's quotient is as nonlinear as another's:
+                // `q = 2^128 / x` bounds `q * x`.
+                BinOp::Div | BinOp::SDiv | BinOp::Mod | BinOp::SMod => {
+                    class.nonlinear |= unknown(b);
+                }
+                BinOp::Exp => class.functions |= both,
+                BinOp::And
+                | BinOp::Or
+                | BinOp::Xor
+                | BinOp::Shl
+                | BinOp::Shr
+                | BinOp::Sar
+                | BinOp::Byte => class.bitwise |= both,
+                BinOp::Add | BinOp::Sub | BinOp::SignExtend => {}
             }
-            BinOp::Exp => class.functions = true,
-            BinOp::And
-            | BinOp::Or
-            | BinOp::Xor
-            | BinOp::Shl
-            | BinOp::Shr
-            | BinOp::Sar
-            | BinOp::Byte => {
-                class.bitwise = true;
-            }
-            BinOp::Add | BinOp::Sub | BinOp::SignExtend => {}
-        },
+        }
         Node::AddMod(a, b, n) | Node::MulMod(a, b, n) => {
             let product =
                 matches!(pool.node(id), Node::MulMod(_, _, _)) && unknown(a) && unknown(b);
@@ -368,8 +372,7 @@ fn classify(pool: &ExprPool, id: ExprId, class: &mut QueryClass) {
             value: _,
         } => class.arrays = true,
         Node::Apply { fun: _, args: _ } => class.functions = true,
-        Node::Bin(_, _, _)
-        | Node::Bool(_)
+        Node::Bool(_)
         | Node::Const { value: _, width: _ }
         | Node::Var(_)
         | Node::Not(_)

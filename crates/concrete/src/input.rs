@@ -98,6 +98,12 @@ pub struct Domain {
     /// `bytes` or `string` argument takes one of its own kind half the time it takes a
     /// dictionary value.
     pub learned_bytes: [Vec<Vec<u8>>; 2],
+    /// With `Some(top)`, half the number draws that take no dictionary value are a digit
+    /// times a power of ten up to `10^top` ([`magnitude`]): amounts of every size, where
+    /// the other draws give edges, small numbers, powers of two and whole words. A check
+    /// test's `--sample` picks `top` afresh for each call, so its arguments share a scale,
+    /// as a pool's deposits do; the fuzzer leaves it `None`.
+    pub magnitudes: Option<usize>,
 }
 
 /// The longest dynamic array drawn.
@@ -126,6 +132,7 @@ impl Domain {
             tuples: Vec::new(),
             fixed: std::array::from_fn(|_| Vec::new()),
             learned_bytes: [Vec::new(), Vec::new()],
+            magnitudes: None,
         }
     }
 
@@ -521,6 +528,12 @@ fn draw_scalar(scalar: Scalar, domain: &Domain, rng: &mut Rng) -> U256 {
             return word;
         }
     }
+    if let Some(top) = domain.magnitudes
+        && let Scalar::Uint(_) | Scalar::Int(_) = scalar
+        && rng.one_in(2)
+    {
+        return magnitude(scalar, top, rng);
+    }
     match scalar {
         Scalar::Bool => U256::from(rng.next_u64() & 1),
         Scalar::Address => domain.address(rng),
@@ -549,6 +562,33 @@ fn draw_scalar(scalar: Scalar, domain: &Domain, rng: &mut Rng) -> U256 {
                 _ => rng.word() & mask,
             }
         }
+    }
+}
+
+/// A digit from 1 to 9 times a power of ten up to `10^top`, each such power that fits
+/// `scalar` as likely, at most its largest value; for `intN` either sign. Any other scalar
+/// draws 0.
+pub fn magnitude(scalar: Scalar, top: usize, rng: &mut Rng) -> U256 {
+    let ten = U256::from(10u8);
+    let (most, signed) = match scalar {
+        Scalar::Uint(_) => (mask(scalar), false),
+        Scalar::Int(_) => (mask(scalar) >> 1usize, true),
+        Scalar::Bool | Scalar::Address | Scalar::FixedBytes(_) => return U256::ZERO,
+    };
+    let digit = U256::from(1 + rng.below(9));
+    let mut powers = 0;
+    let mut power = U256::from(1u8);
+    while powers < top && power <= most / ten {
+        power *= ten;
+        powers += 1;
+    }
+    let value = digit
+        .saturating_mul(ten.pow(U256::from(rng.below(powers + 1))))
+        .min(most);
+    if signed && rng.one_in(2) {
+        U256::ZERO.wrapping_sub(value) & mask(scalar)
+    } else {
+        value
     }
 }
 

@@ -335,6 +335,49 @@ impl<'a> Replayer<'a> {
         }
         replayed.map_err(|disagreement| gas_first(interp.out_of_gas, disagreement))
     }
+
+    /// The world `setUp()` left.
+    pub(crate) fn world(&self) -> &ouroboros_concrete::World {
+        &self.interp.world
+    }
+
+    /// Runs `call` from the state `setUp()` left and says how it fails a check test, if it
+    /// does, as the engine's `test_ending` judges a path: an unmet `expectRevert` or
+    /// `expectEmit`, then by its outermost frame alone. `Err` for an outcome that ends a
+    /// replay, an assumption that doesn't hold among them.
+    pub(crate) fn check(
+        &mut self,
+        call: &Call,
+        codes: &PanicCodes,
+    ) -> Result<Option<Failure>, Disagreement> {
+        let Self {
+            interp,
+            tree,
+            values,
+            out_of_gas,
+        } = self;
+        interp.snapshot_failure = false;
+        interp.out_of_gas = *out_of_gas;
+        interp.path_values = Some(values.clone());
+        let outcome = run_call(interp, call);
+        // A call that ends the replay leaves the world as it was.
+        if outcome.is_ok() {
+            tree.keep(interp);
+        }
+        let failure = outcome.map(|outcome| {
+            if let Outcome::Halted(Halt::Revert(data)) = &outcome
+                && ouroboros_evm::expect::unmet(data)
+            {
+                Some(Failure::Unmet)
+            } else {
+                invariant_failure(interp, &outcome, codes)
+            }
+        });
+        while tree.loaded() != State::ROOT {
+            tree.forget(interp);
+        }
+        failure
+    }
 }
 
 /// Runs `calls` in `interp`, calling `ran` after each transaction, and judges whether the

@@ -133,6 +133,9 @@ pub struct Overrides {
     /// Ours, not halmos's: whether `profit()` searches on past its first FAIL for the most
     /// any sequence gains, from `--profit-max`, which implies `--profit`.
     pub profit_max: Option<bool>,
+    /// Ours, not halmos's: how many argument draws a check test runs on the concrete
+    /// interpreter before its symbolic run, from `--sample`.
+    pub sample: Option<usize>,
 }
 
 impl Overrides {
@@ -205,6 +208,13 @@ impl Overrides {
                 "invariant-depth" => {
                     let value = value()?;
                     overrides.invariant_depth = Some(count(&value, &value)?);
+                }
+                "sample" => {
+                    let value = value()?;
+                    let runs = value
+                        .parse()
+                        .map_err(|_| format!("`--sample {value}` isn't a count"))?;
+                    overrides.sample = Some(runs);
                 }
                 "invariant-max-states" => {
                     let value = value()?;
@@ -351,6 +361,7 @@ impl Overrides {
             profit: later.profit.or(self.profit),
             profit_threshold: later.profit_threshold.or(self.profit_threshold),
             profit_max: later.profit_max.or(self.profit_max),
+            sample: later.sample.or(self.sample),
         }
     }
 }

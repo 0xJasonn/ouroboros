@@ -209,6 +209,11 @@
 //! word or keep it, an exponent step such as TickMath's. `--no-merge-diamonds` forks at
 //! every one.
 //!
+//! With `--sample N` (experimental), each check test first runs on the concrete interpreter
+//! with N argument draws from the fuzzer's dictionary and digit-times-power-of-ten amounts
+//! sharing a scale; a draw that fails it is the verdict, and otherwise the symbolic run
+//! judges it.
+//!
 //! With `--concrete-first` (experimental), an invariant search extends one state at a
 //! time instead of a depth at a time: the one with the fewest symbolic values, then the
 //! deepest. Concrete states are followed to every depth before any symbolic one is
@@ -460,6 +465,9 @@ struct RunArgs {
     /// Let the solver choose hash preimages.
     #[arg(long, help_heading = "Symbolic execution")]
     allow_chosen_preimages: bool,
+    /// Experimental: before a check test's symbolic run, run it on N drawn arguments.
+    #[arg(long, value_name = "N", value_parser = |value: &str| natspec_option("sample", value), help_heading = "Symbolic execution")]
+    sample: Option<Overrides>,
 
     /// Longest call sequence explored [default: 2].
     #[arg(long, value_name = "N", value_parser = |value: &str| natspec_option("invariant-depth", value), help_heading = "Invariants")]
@@ -874,6 +882,7 @@ impl RunArgs {
             self.default_bytes_lengths,
             self.max_length_combinations,
             self.reentry_depth,
+            self.sample,
             self.invariant_depth,
             self.invariant_max_states,
             self.dataflow,

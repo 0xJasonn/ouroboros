@@ -128,6 +128,15 @@ function check_withdraw_never_exceeds_balance(address user, uint256 amount) exte
 
   Other reverts, checked-arithmetic panics included, only end the path. To find an overflow,
   write the arithmetic `unchecked` and assert on the result.
+- **`--sample N`** (experimental, also a `@custom:halmos` tag) first runs each check test on
+  the concrete interpreter with N argument draws, as the fuzzer draws a call's arguments
+  from the constants the deployed code reaches; half the number draws are a digit times a
+  power of ten, each call's up to a power picked for it, so its arguments share a scale.
+  A draw that fails the test, confirmed by a replay, is the verdict; otherwise the symbolic
+  run judges the test as without the flag. It finds failures whose inputs fill a wide
+  region but whose paths are slow to solve: yETH's first-deposit mint in 0.1 s, where the
+  symbolic run alone doesn't finish. A draw proves nothing, and the test contract's own
+  constants are in the dictionary, so a test that names its expected counterexample finds it.
 - **`vm.assume`** narrows a symbolic test's inputs, and `require` does the same.
 - **Code from solc before 0.8.0** compiles `assert` to `INVALID`, which counts as a revert
   (as in halmos), so such an assertion never fails a test.
@@ -419,7 +428,7 @@ Read: `--loop`, `--width`, `--step-limit`, `--invariant-depth`, `--invariant-max
 `--max-length-combinations`, `--panic-error-codes`, `--solver-timeout-assertion`,
 `--solver-race-deterministic`, `--no-branch-solver`, `--refinements`, `--reentry-depth`,
 `--early-exit`, `--early-exit-fastest`, `--no-merge-siblings`, `--concrete-first`,
-`--dataflow`, `--profit`, `--profit-max`, `--profit-threshold`. Other halmos options are
+`--dataflow`, `--profit`, `--profit-max`, `--profit-threshold`, `--sample`. Other halmos options are
 named in a warning and ignored.
 
 Of forge's inline `forge-config:` lines, `isolate` and `symbolic.array_lengths` are read;

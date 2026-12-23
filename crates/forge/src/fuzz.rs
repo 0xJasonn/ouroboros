@@ -16,7 +16,7 @@
 
 mod buckets;
 mod descent;
-mod dictionary;
+pub(crate) mod dictionary;
 mod directed;
 pub mod domains;
 pub mod found;

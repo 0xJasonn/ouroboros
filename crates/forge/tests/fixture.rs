@@ -9931,3 +9931,73 @@ fn signed_fixed_point_products_round_down() {
         ],
     );
 }
+
+/// `--sample`: a draw that fails the test is its verdict; without one, the symbolic run's
+/// stands. A test's own `@custom:halmos --sample` samples it without the flag.
+#[test]
+fn a_sampled_draw_that_fails_is_the_verdict() {
+    let count = "check_count(uint8)";
+    let fails = |n: &str| Verdict::Fail {
+        counterexample: vec![(String::from("n"), String::from(n))],
+    };
+    let plain = run_fixture("basic", "SampleTest");
+    for test in [count, "check_scaled(uint256[8])"] {
+        assert!(
+            matches!(verdict(&plain, test), Verdict::Bounded { .. }),
+            "{plain:?}"
+        );
+    }
+    assert_eq!(verdict(&plain, "check_tagged(uint8)"), &fails("9"));
+    assert!(
+        matches!(
+            verdict(&plain, "check_holds(uint256)"),
+            Verdict::Pass { .. }
+        ),
+        "{plain:?}"
+    );
+    let options = Options {
+        command_line: Overrides::parse("--sample 1000").unwrap(),
+        ..Options::default()
+    };
+    let sampled = run_fixture_with("basic", "SampleTest", "SampleTestSampled", &options);
+    assert_eq!(verdict(&sampled, count), &fails("7"));
+    assert!(
+        matches!(
+            verdict(&sampled, "check_scaled(uint256[8])"),
+            Verdict::Fail { .. }
+        ),
+        "{sampled:?}"
+    );
+    assert!(
+        matches!(
+            verdict(&sampled, "check_holds(uint256)"),
+            Verdict::Pass { .. }
+        ),
+        "{sampled:?}"
+    );
+}
+
+/// A setUp() the concrete interpreter can't run alone leaves the test to the symbolic run,
+/// and `-v` says why.
+#[test]
+fn sampling_skips_a_set_up_the_interpreter_cannot_run() {
+    let args = [
+        "--contract",
+        "SampleSymbolicSetUpTest",
+        "--sample",
+        "1000",
+        "-v",
+    ];
+    let (code, stdout, stderr) = ouroboros("sample_symbolic_set_up", &args);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert!(stdout.contains("[BOUNDED] check_count(uint8)"), "{stdout}");
+    assert!(
+        stderr.contains("sample: the concrete interpreter can't set the test up"),
+        "{stderr}"
+    );
+    let args = ["--contract", "SampleTest", "--sample", "1000", "-v"];
+    let (code, stdout, stderr) = ouroboros("sample_flag", &args);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(stdout.contains("[FAIL] check_count(uint8)"), "{stdout}");
+    assert!(stderr.contains("sample: draw "), "{stderr}");
+}

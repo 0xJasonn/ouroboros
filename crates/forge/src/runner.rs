@@ -52,6 +52,7 @@ pub mod domain;
 pub mod dump;
 pub mod flamegraph;
 mod invariant;
+mod sample;
 mod slots;
 
 /// The selector of `Panic(uint256)`, which a failing Solidity `assert` reverts with.
@@ -104,6 +105,9 @@ pub struct Options {
     /// it reaches the same states, in an order that finds a failure concrete states lead
     /// to sooner.
     pub concrete_first: bool,
+    /// How many argument draws a check test runs on the concrete interpreter before its
+    /// symbolic run (`runner::sample`); 0 runs none. Experimental.
+    pub sample: usize,
     /// Called after each replay of a counterexample with what it replayed and how it ended,
     /// so a test can replay the same inputs another way. `None` outside tests.
     pub replay_hook: Option<ReplayHook>,
@@ -280,6 +284,9 @@ impl Options {
         }
         if let Some(merge) = overrides.merge_diamonds {
             options.config.merge_diamonds = merge;
+        }
+        if let Some(runs) = overrides.sample {
+            options.sample = runs;
         }
         if let Some(first) = overrides.concrete_first {
             options.concrete_first = first;
@@ -486,6 +493,7 @@ impl Default for Options {
             profit_max: false,
             merge_siblings: true,
             concrete_first: false,
+            sample: 0,
             replay_hook: None,
             dataflow: None,
             match_test: None,
@@ -1536,7 +1544,15 @@ pub fn run_contract_reporting(
                             function,
                         };
                         race_fastest = options.solver.races_fastest();
-                        run_test(pool, &test, states, limits, options, &mut model_from)?
+                        let sampled = (options.sample > 0)
+                            .then(|| sample::sample(&test, options))
+                            .flatten();
+                        match sampled {
+                            Some(failure) => failure,
+                            None => {
+                                run_test(pool, &test, states, limits, options, &mut model_from)?
+                            }
+                        }
                     }
                     (Err(reason), _) | (Ok(_), Err(reason)) => Verdict::Error(reason.clone()),
                 }

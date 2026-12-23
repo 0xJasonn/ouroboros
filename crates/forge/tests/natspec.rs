@@ -331,3 +331,15 @@ fn a_panic_fails_a_test_when_its_code_is_listed_or_any_code_fails() {
     assert!(codes(&[0x11]).fails(seventeen));
     assert!(PanicCodes::Any.fails(seventeen));
 }
+
+#[test]
+fn sample_takes_a_count() {
+    assert_eq!(Overrides::parse("--sample 50").unwrap().sample, Some(50));
+    assert_eq!(Overrides::parse("--sample=0").unwrap().sample, Some(0));
+    assert!(Overrides::parse("--sample many").is_err(), "not a count");
+    assert!(Overrides::parse("--sample").is_err(), "no value");
+    let later = Overrides::parse("--sample 5")
+        .unwrap()
+        .then(Overrides::parse("--sample 9").unwrap());
+    assert_eq!(later.sample, Some(9));
+}

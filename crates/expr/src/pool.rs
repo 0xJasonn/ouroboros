@@ -3096,6 +3096,15 @@ impl ExprPool {
                         continue;
                     }
                 }
+                // A mask that keeps every bit read of a word joined from parts: solc's
+                // `abi.encodeCall` packs a word four bytes past a word boundary through
+                // `and(x, 2^224 - 1)`, and without this the word read back is another
+                // expression than the one written. Any other masked word is read whole, to
+                // join back into itself.
+                Node::Bin(BinOp::And, a, b) if let Some(kept) = self.kept_by_mask(a, b, hi, lo) => {
+                    arg = kept;
+                    continue;
+                }
                 Node::Bool(_)
                 | Node::Const { value: _, width: _ }
                 | Node::Var(_)
@@ -3134,6 +3143,17 @@ impl ExprPool {
             return Ok(self.mk_const(U256::ZERO, result));
         }
         Ok(self.intern(Node::Extract { hi, lo, arg }, Sort::BitVec(result)))
+    }
+
+    /// The operand of `a & b` that the other, a constant, leaves as it is in bits `hi` down to
+    /// `lo`, if it is a word joined from parts.
+    fn kept_by_mask(&self, a: ExprId, b: ExprId, hi: u16, lo: u16) -> Option<ExprId> {
+        let ones = Width::new(hi - lo + 1)?.mask();
+        [(a, b), (b, a)].into_iter().find_map(|(mask, kept)| {
+            let mask = self.const_value(mask)?;
+            let joined = matches!(self.node(kept), Node::Concat(_, _));
+            (joined && evm::extract(mask, hi, lo) == ones).then_some(kept)
+        })
     }
 
     /// Whether bits `hi` down to `lo` of `id` are known to be zero, from the bounded look

@@ -187,6 +187,27 @@ fn extract_sees_through_concat_and_zero_extend() {
 }
 
 #[test]
+fn extract_sees_through_a_mask_that_keeps_its_bits() {
+    let mut pool = ExprPool::new();
+    let x = pool.var("x", Sort::BitVec(Width::WORD)).unwrap();
+    let owner = pool
+        .var("owner", Sort::BitVec(Width::new(32).unwrap()))
+        .unwrap();
+    // `x` written four bytes past a word boundary, over another argument's low bytes.
+    let high = pool.extract(255, 32, x).unwrap();
+    let written = pool.concat(owner, high).unwrap();
+    let mask = pool.word((U256::from(1u8) << 224) - U256::from(1u8));
+    let masked = pool.bin(BinOp::And, written, mask).unwrap();
+    let read = pool.extract(223, 0, masked).unwrap();
+    let low = pool.extract(31, 0, x).unwrap();
+    assert_eq!(pool.concat(read, low), Ok(x));
+    // One bit past the mask is 0, whatever `owner` holds.
+    let past = pool.extract(224, 0, masked).unwrap();
+    let unmasked = pool.extract(224, 0, written).unwrap();
+    assert_ne!(past, unmasked);
+}
+
+#[test]
 fn extract_sees_known_zero_bits_through_masked_merges() {
     let mut pool = ExprPool::new();
     let old = pool.var("old", WORD).unwrap();

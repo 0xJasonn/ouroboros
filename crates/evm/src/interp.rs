@@ -38,6 +38,7 @@ use crate::access::{Access, Branch, Comparison, Relation, Slot};
 use crate::alias;
 use crate::calldata::{CallInput, padded};
 use crate::calldata::{as_array, byte_array};
+use crate::difference;
 use crate::env::{Calldata, Env, Input};
 use crate::flow::Join;
 use crate::hardfork::Hardfork;
@@ -3917,6 +3918,10 @@ impl Machine {
     /// After the path takes `cond`: a term `cond` equates with a constant is that constant
     /// on every input left, so the stacks hold the constant in its place. An offset, size
     /// or cheat argument that `vm.assume(x == c)` pins is then concrete where it must be.
+    /// A remainder is replaced only in words that become constant: `mulDiv` subtracts
+    /// `mulmod(a, b, d)` from the product, and without it the final query's laws
+    /// ([`ExprPool::unoptimize`]) no longer find the quotient the word computes. The path
+    /// keeps `cond`, so nothing it says is lost.
     fn pin(&mut self, pool: &mut ExprPool, cond: ExprId) {
         let Node::Eq(a, b) = *pool.node(cond) else {
             return;
@@ -3938,9 +3943,12 @@ impl Machine {
             return;
         }
         let terms = FxHashMap::from_iter([(term, constant)]);
-        let Ok(image) = pool.replace(&roots, &terms) else {
+        let Ok(mut image) = pool.replace(&roots, &terms) else {
             return;
         };
+        if let Node::MulMod(..) | Node::Bin(BinOp::Mod, _, _) = pool.node(term) {
+            image.retain(|_, replaced| pool.const_value(*replaced).is_some());
+        }
         let pinned = |pool: &ExprPool, word: &mut Word| {
             if let Word::Symbolic(id) = *word
                 && let Some(&replaced) = image.get(&id)
@@ -4174,6 +4182,18 @@ impl Machine {
         let a = self.pop()?;
         let b = self.pop()?;
         self.push(word::bin(pool, op, a, b))?;
+        Ok(Next::Continue)
+    }
+
+    /// `AND` and `SHR`, which casts to narrower types are written with, less a mask the path's
+    /// facts show changes nothing ([`difference::unmasked`]).
+    fn narrow(&mut self, pool: &mut ExprPool, op: BinOp) -> Result<Next, Exit> {
+        let a = self.pop()?;
+        let b = self.pop()?;
+        let word = word::bin(pool, op, a, b);
+        let facts = &mut alias::PathFacts::shared(&self.constraints, &self.bounds);
+        let word = difference::unmasked(pool, word, facts).unwrap_or(word);
+        self.push(word)?;
         Ok(Next::Continue)
     }
 
@@ -5562,12 +5582,12 @@ impl Machine {
             Opcode::SMod => self.binary(pool, BinOp::SMod),
             Opcode::Exp => self.binary(pool, BinOp::Exp),
             Opcode::SignExtend => self.binary(pool, BinOp::SignExtend),
-            Opcode::And => self.binary(pool, BinOp::And),
+            Opcode::And => self.narrow(pool, BinOp::And),
             Opcode::Or => self.binary(pool, BinOp::Or),
             Opcode::Xor => self.binary(pool, BinOp::Xor),
             Opcode::Byte => self.binary(pool, BinOp::Byte),
             Opcode::Shl => self.binary(pool, BinOp::Shl),
-            Opcode::Shr => self.binary(pool, BinOp::Shr),
+            Opcode::Shr => self.narrow(pool, BinOp::Shr),
             Opcode::Sar => self.binary(pool, BinOp::Sar),
             Opcode::AddMod | Opcode::MulMod => {
                 let a = self.pop()?;

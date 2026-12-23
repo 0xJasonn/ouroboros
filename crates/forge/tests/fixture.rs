@@ -8026,6 +8026,42 @@ fn signed_product_checks_by_either_factor_agree() {
     );
 }
 
+/// Uniswap's `mulDiv` followed by a test of `mulmod(x, y, d)`. Replacing the remainder by 0 in
+/// the finished quotient on the exact side hid what it computes, and no solver sees through
+/// its Newton steps. solc's and Solar's code spell the test differently.
+#[test]
+fn a_full_precision_quotient_rounds_the_same_under_solc_and_solar() {
+    for (into, args) in [
+        ("mul_div_solc", [].as_slice()),
+        ("mul_div_solar", &["--use", "solar"]),
+    ] {
+        let index = build_with("mul_div", into, args);
+        let built = tmp_dir()
+            .join(into)
+            .join("out/MulDivRounding.t.sol/MulDivRoundingTest.json");
+        let built = std::fs::read_to_string(built).unwrap();
+        assert_eq!(built.contains("solar"), !args.is_empty(), "{into}");
+        let test = (index.artifacts().iter())
+            .find(|artifact| artifact.name == "MulDivRoundingTest")
+            .unwrap();
+        let results =
+            run_contract(&mut ExprPool::new(), &index, test, &Options::default()).unwrap();
+        expect_verdicts(
+            &results,
+            &[
+                (
+                    "check_rounding_up_adds_one_unless_exact(uint256,uint256,uint256)",
+                    true,
+                ),
+                (
+                    "check_rounding_up_always_adds_one_fails(uint256,uint256,uint256)",
+                    false,
+                ),
+            ],
+        );
+    }
+}
+
 /// Negative `int24` quotients times their divisor: the integer lifting multiplies their
 /// magnitudes, where no solver finished on the wrapped words of Uniswap V3's `compress`.
 #[test]

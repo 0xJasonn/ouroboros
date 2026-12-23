@@ -50,6 +50,10 @@ pub(crate) trait Backend {
     /// many costs minutes before any work limit is reached.
     const PRODUCTS: usize;
 
+    /// Whether an axiom costs nothing until a model breaks it. Where each is asserted up front,
+    /// [`Lifter::pair_products`] states a pair's gap only for a division's `d·q`.
+    const LAZY_AXIOMS: bool;
+
     /// A fresh variable, integral when `integer` is set.
     fn new_var(&mut self, integer: bool) -> usize;
 
@@ -85,6 +89,7 @@ pub(crate) trait Backend {
 
 impl Backend for Solver {
     const PRODUCTS: usize = 64;
+    const LAZY_AXIOMS: bool = true;
 
     fn new_var(&mut self, integer: bool) -> usize {
         Solver::new_var(self, integer)
@@ -125,7 +130,7 @@ impl Backend for Solver {
 
 /// `Σ coefficient·x + constant` over solver variables, with the terms sorted by variable, one
 /// per variable, and no zero coefficients: so sums merge in one pass and compare as they are.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Lin {
     terms: Vec<(usize, Rat)>,
     constant: Rat,
@@ -853,7 +858,9 @@ impl<'a, B: Backend> Lifter<'a, B> {
     ///
     /// The other way round, `x ≥ 1 ∧ y₁ > y₂ → x·y₁ − x·y₂ ≥ x + (y₁ − y₂) − 1`, from
     /// `(x − 1)·(y₁ − y₂ − 1) ≥ 0`: a quotient that lost `d` or more to rounding costs its
-    /// dividend `d`, which bounds the loss of `mulDiv(mulDiv(x, y, d), d, y)`.
+    /// dividend `d`, which bounds the loss of `mulDiv(mulDiv(x, y, d), d, y)`. Z3 gets it only
+    /// where one of the products is a division's divisor times its quotient: asserted for every
+    /// pair, it doubled the time of Cetus's `get_delta_a` counterexample.
     fn pair_products(&mut self) {
         let mut products: Vec<((Sum, Sum), Lin)> = self
             .multiplied
@@ -890,6 +897,14 @@ impl<'a, B: Backend> Lifter<'a, B> {
                     y1.minus(&y2).against_zero(Rel::Gt),
                     p1.minus(p2).against_zero(Rel::Le),
                 ]);
+                let divides = || {
+                    self.divisions.iter().any(|(_, divisor, quotient)| {
+                        *divisor == x && (*quotient == y1 || *quotient == y2)
+                    })
+                };
+                if !B::LAZY_AXIOMS && !divides() {
+                    continue;
+                }
                 let gap = y1.minus(&y2);
                 let least = x.plus(&gap).minus(&Lin::constant(Rat::ONE));
                 self.backend.axiom(vec![

@@ -255,6 +255,7 @@ impl Ints {
 impl Backend for Ints {
     /// As many as the in-house solver: Z3 spends work it doesn't count on many (see `cuts`).
     const PRODUCTS: usize = 64;
+    const LAZY_AXIOMS: bool = false;
 
     fn new_var(&mut self, _integer: bool) -> usize {
         let x = self.vars.len();
@@ -345,6 +346,7 @@ fn parse(text: &str) -> Option<Rat> {
 
 #[cfg(test)]
 mod tests {
+    use ::z3::ast::Ast;
     use alloy_primitives::U256;
     use ouroboros_expr::{BinOp, Evaluator, Sort, Value, Width, evm};
 
@@ -819,5 +821,45 @@ mod tests {
         conjuncts.push(pool.not(grew).unwrap());
         let answer = check(&pool, &conjuncts, &Stop::default());
         assert!(matches!(answer, Answer::Sat(..)), "{answer:?}");
+    }
+
+    /// How many of Z3's assertions for `conjuncts` are clauses of three, as the axioms on a pair
+    /// of products are.
+    fn clauses_of_three(pool: &ExprPool, conjuncts: &[ExprId]) -> usize {
+        with_z3_config(&Config::new(), || {
+            let bounds = Bounds::new(pool, conjuncts);
+            let mut lifter = Lifter::new(pool, bounds, Ints::default(), false);
+            lifter.encode(conjuncts);
+            let assertions = &lifter.backend.assertions;
+            assertions
+                .iter()
+                .filter(|clause| clause.decl().name() == "or" && clause.num_children() == 3)
+                .count()
+        })
+    }
+
+    /// Z3 is told how far apart two products of one factor are only where one is a division's
+    /// divisor times its quotient: told it of every pair, it took twice as long on Cetus.
+    #[test]
+    fn only_a_divisions_product_gets_its_gap_up_front() {
+        let mut pool = ExprPool::new();
+        let [x, y, z] = ["x", "y", "z"].map(|name| {
+            let half = pool.var(name, Sort::BitVec(Width::new(128).unwrap()));
+            pool.zero_extend(128, half.unwrap()).unwrap()
+        });
+        let one = pool.bin(BinOp::Mul, x, y).unwrap();
+        let other = pool.bin(BinOp::Mul, x, z).unwrap();
+        let products = [pool.ult(one, other).unwrap()];
+        // Each order of the pair, without its gap.
+        assert_eq!(clauses_of_three(&pool, &products), 2);
+
+        let quotient = pool.bin(BinOp::Div, y, x).unwrap();
+        let alone = [pool.ult(quotient, z).unwrap()];
+        let beside = [alone[0], pool.ult(other, y).unwrap()];
+        // Beside the division's `x·q`: each order of the pair and its gap.
+        assert_eq!(
+            clauses_of_three(&pool, &beside),
+            clauses_of_three(&pool, &alone) + 4
+        );
     }
 }

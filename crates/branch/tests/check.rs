@@ -19,7 +19,10 @@ use std::hash::{Hash, Hasher};
 use std::io::Write;
 
 use alloy_primitives::U256;
-use ouroboros_branch::{Budget, Feasibility, Stage2, bisection_candidate, check, check_counting};
+use ouroboros_branch::{
+    Budget, Feasibility, PathIndex, Stage2, bisection_candidate, check, check_counting,
+    check_indexed,
+};
 use ouroboros_expr::{BinOp, Evaluator, ExprId, ExprPool, Model, Node, Sort, Value, Width, eval};
 use ouroboros_smt::{Solver, Verdict, print};
 use proptest::prelude::*;
@@ -2813,4 +2816,48 @@ fn the_sign_of_a_value_of_either_sign_proves_nothing() {
     let above = pool.ult(zero, sign).unwrap();
     let witness = model_of(&pool, &[(t, 0)]);
     assert_not_infeasible_from(&mut pool, &path, &witness, above, 0);
+}
+
+/// The high word of `a * b` as OpenZeppelin's `mulDiv` computes it is nonzero, on a path that
+/// keeps `a` and `b` below `2^bits`: the check's answer, and how many queries stage 2B refuted.
+fn a_library_high_word_is_nonzero(bits: usize) -> (Feasibility, u64) {
+    let mut pool = ExprPool::new();
+    let [a, b] = ["a", "b"].map(|name| pool.var(name, WORD).unwrap());
+    let limit = pool.word(U256::from(1u8) << bits);
+    let path = [pool.ult(a, limit).unwrap(), pool.ult(b, limit).unwrap()];
+    let max = pool.word(U256::MAX);
+    let remainder = pool.mulmod(a, b, max).unwrap();
+    let low = pool.bin(BinOp::Mul, a, b).unwrap();
+    let below = pool.ult(remainder, low).unwrap();
+    let (zero, one) = (pool.word(U256::ZERO), pool.word(w(1)));
+    let borrow = pool.ite(below, one, zero).unwrap();
+    let high = pool.bin(BinOp::Sub, remainder, low).unwrap();
+    let high = pool.bin(BinOp::Sub, high, borrow).unwrap();
+    let is_zero = pool.eq(high, zero).unwrap();
+    let cond = pool.not(is_zero).unwrap();
+    let mut index = PathIndex::default();
+    index.catch_up(&mut pool, &path);
+    let mut stage2 = Stage2::default();
+    let answer = check_indexed(
+        &mut pool,
+        &index,
+        &Model::new(),
+        cond,
+        Budget::default(),
+        &mut stage2,
+    );
+    if let Feasibility::Feasible(model) = &answer {
+        assert!(satisfies(&pool, model, &path, cond));
+    }
+    (answer, stage2.exact_unsat)
+}
+
+#[test]
+fn a_branch_on_a_library_high_word_is_checked_as_the_product_it_computes() {
+    let (answer, refuted) = a_library_high_word_is_nonzero(128);
+    assert!(matches!(answer, Feasibility::Infeasible), "{answer:?}");
+    assert_eq!(refuted, 1);
+    // One bit more and the product can pass the word.
+    let (answer, _) = a_library_high_word_is_nonzero(129);
+    assert!(!matches!(answer, Feasibility::Infeasible), "{answer:?}");
 }

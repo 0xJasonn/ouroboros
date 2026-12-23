@@ -2164,3 +2164,24 @@ fn a_choice_compared_with_its_own_arm_keeps_its_value() {
         }
     }
 }
+
+/// The two words a condition swaps give a commutative operation the same operands either way;
+/// others, and pairs swapped by different conditions, stay a choice.
+#[test]
+fn a_swapped_pair_combines_as_the_pair() {
+    let mut pool = ExprPool::new();
+    let [a, b] = ["a", "b"].map(|name| pool.var(name, WORD).unwrap());
+    let above = pool.ult(b, a).unwrap();
+    let other = pool.var("c", Sort::Bool).unwrap();
+    let low = pool.ite(above, b, a).unwrap();
+    let high = pool.ite(above, a, b).unwrap();
+    for op in [Add, Mul, And, Or, Xor] {
+        let pair = pool.bin(op, a, b).unwrap();
+        assert_eq!(pool.bin(op, low, high), Ok(pair));
+        assert_eq!(pool.bin(op, high, low), Ok(pair));
+        let unrelated = pool.ite(other, a, b).unwrap();
+        assert_ne!(pool.bin(op, low, unrelated), Ok(pair));
+    }
+    let pair = pool.bin(Sub, a, b).unwrap();
+    assert_ne!(pool.bin(Sub, high, low), Ok(pair));
+}

@@ -1991,6 +1991,14 @@ impl ExprPool {
         {
             return Ok(each);
         }
+        // A pair that one condition swaps, combined in either order: the sum, product or `XOR`
+        // of a sorted pair is that of the pair.
+        if op.is_commutative()
+            && let (&Node::Ite(c, p, q), &Node::Ite(d, r, s)) = (self.node(a), self.node(b))
+            && (c, p, q) == (d, s, r)
+        {
+            return self.bin(op, p, q);
+        }
         if let Some(rewritten) = self.rewritten_bin(op, a, b, width)? {
             return Ok(rewritten);
         }

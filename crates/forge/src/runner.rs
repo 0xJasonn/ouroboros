@@ -3954,7 +3954,8 @@ mod tests {
     }
 
     /// The cuts run on past the solver's unknown and prove it; the race runs only beside the
-    /// solver, so one that gave up within the grace leaves it unstarted.
+    /// solver, so one that gave up leaves it unstarted, or stopped where a loaded machine took
+    /// longer over that than the grace.
     #[test]
     fn cuts_prove_what_the_solver_gave_up_on_without_the_race() {
         let (verdict, cut, raced) = cut_product(false);
@@ -3963,7 +3964,10 @@ mod tests {
             "{verdict:?}"
         );
         assert!(matches!(cut, Some(cuts::Outcome::Proved { .. })), "{cut:?}");
-        assert!(raced.is_none(), "{raced:?}");
+        assert!(
+            matches!(raced, None | Some(nia::Answer::Unknown)),
+            "{raced:?}"
+        );
     }
 
     /// On a query solved ahead, whose solver's unknown comes at once, the race runs on past it

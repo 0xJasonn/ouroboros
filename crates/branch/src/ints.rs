@@ -441,9 +441,18 @@ impl<'a, B: Backend> Lifter<'a, B> {
             .min()
     }
 
-    /// [`Self::limit`] for a word of either sign, from its operands' limits, which are recorded
-    /// before it. A sum or product whose limit stays below `2^(w−1)` can't overflow.
+    /// [`Self::limit`] for the result of a signed operation, or of arithmetic on one, from its
+    /// operands' limits, which are recorded before it. A sum or product whose limit stays below
+    /// `2^(w−1)` can't overflow. A difference of unsigned words gets none: it could be read as
+    /// signed, but its product by magnitudes hid Uniswap V2's rounding loss from every racer.
     fn signed_limit(&mut self, id: ExprId) -> Option<Rat> {
+        if let Node::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul, a, b) | Node::Ite(_, a, b) =
+            *self.pool.node(id)
+            && !self.limits.contains_key(&a)
+            && !self.limits.contains_key(&b)
+        {
+            return None;
+        }
         let limit = match *self.pool.node(id) {
             Node::Bin(BinOp::SignExtend, byte, _) => {
                 let byte = u32::try_from(self.pool.const_value(byte)?).ok()?;

@@ -684,4 +684,42 @@ mod tests {
             assert_eq!(answer, Some(Answer::Unsat(racer)));
         }
     }
+
+    /// A Uniswap V2 swap that keeps `k` only up to rounding: `out = in·997·r1 / (r0·1000 +
+    /// in·997)` with a loss at `(r0·1000 + in·997)·(r1 − out) ≤ r0·r1·1000`, and Solidity's
+    /// overflow checks. No word of it is signed, and with `r1 − out` split into a sign and a
+    /// magnitude no racer found a model.
+    #[test]
+    fn a_product_of_an_unsigned_difference_has_a_model() {
+        let mut pool = ExprPool::new();
+        let zero = pool.word(U256::ZERO);
+        let [thousand, fee] = [1000u16, 997].map(|n| pool.word(U256::from(n)));
+        let [paid, r0, r1] = ["in", "r0", "r1"].map(|name| {
+            let narrow = pool
+                .var(name, Sort::BitVec(Width::new(112).unwrap()))
+                .unwrap();
+            pool.zero_extend(144, narrow).unwrap()
+        });
+        let paid_with_fee = pool.bin(BinOp::Mul, paid, fee).unwrap();
+        let numerator = pool.bin(BinOp::Mul, paid_with_fee, r1).unwrap();
+        let scaled = pool.bin(BinOp::Mul, r0, thousand).unwrap();
+        let denominator = pool.bin(BinOp::Add, scaled, paid_with_fee).unwrap();
+        let out = pool.bin(BinOp::Div, numerator, denominator).unwrap();
+        let left = pool.bin(BinOp::Sub, r1, out).unwrap();
+        let after = pool.bin(BinOp::Mul, denominator, left).unwrap();
+        let reserves = pool.bin(BinOp::Mul, r0, r1).unwrap();
+        let before = pool.bin(BinOp::Mul, reserves, thousand).unwrap();
+        let mut conjuncts = Vec::new();
+        for x in [paid, r0, r1] {
+            conjuncts.push(pool.ult(zero, x).unwrap());
+        }
+        let underflows = pool.ult(r1, out).unwrap();
+        conjuncts.push(pool.not(underflows).unwrap());
+        let divided_back = pool.bin(BinOp::Div, after, denominator).unwrap();
+        conjuncts.push(pool.eq(divided_back, left).unwrap());
+        let grew = pool.ult(before, after).unwrap();
+        conjuncts.push(pool.not(grew).unwrap());
+        let answer = check(&pool, &conjuncts, &Stop::default());
+        assert!(matches!(answer, Answer::Sat(..)), "{answer:?}");
+    }
 }

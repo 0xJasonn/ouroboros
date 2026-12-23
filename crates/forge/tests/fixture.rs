@@ -9877,3 +9877,16 @@ fn bisection_narrows_tickmath_to_the_tick_that_fails() {
         verdict(&alone, signature)
     );
 }
+
+#[test]
+fn a_high_word_written_from_halves_is_the_products() {
+    let results = run_fixture("basic", "SplitHighWordTest");
+    expect_verdicts(
+        &results,
+        &[
+            ("check_karatsuba(uint256,uint256)", true),
+            ("check_mulhu(uint256,uint256)", true),
+            ("check_a_lost_carry_fails(uint256,uint256)", false),
+        ],
+    );
+}

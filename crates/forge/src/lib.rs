@@ -19,5 +19,6 @@ pub mod replay;
 pub mod repro;
 pub mod runner;
 pub mod settings;
+mod shadow;
 pub mod sources;
 mod trace;

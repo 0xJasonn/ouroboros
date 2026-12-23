@@ -374,10 +374,13 @@ pub fn request(
             let (mut over, mut late) = (false, false);
             // Watching for a key made of an argument needs each path's storage reads. The
             // campaign wants one input per side, and an answer it can call complete, so
-            // diamonds fork here whatever the proofs do.
+            // diamonds fork here whatever the proofs do. A novel side is often the one only
+            // the exact stage or a solver opens: waiting it behind witnessed paths would
+            // answer with an easier, staler one.
             let config = Config {
                 access: options.config.access || !watched.is_empty() || request.goal.is_some(),
                 merge_diamonds: false,
+                defer_unwitnessed: false,
                 ..options.config
             };
             let (mut seen, mut keyed) = (0, Vec::new());
@@ -594,7 +597,7 @@ fn reached(goal: &Goal, paths: &[Path], from: usize) -> Option<usize> {
     clippy::expect_used,
     reason = "each variable is replaced by a constant of its own width"
 )]
-fn fix(
+pub(super) fn fix(
     pool: &mut ExprPool,
     mut call: abi::Call,
     fixed: &[usize],
@@ -908,7 +911,7 @@ fn one_of(pool: &mut ExprPool, var: ExprId, senders: &[Address]) -> ExprId {
 }
 
 /// The bitvector `id`'s value under `model`, zero for one it leaves out.
-fn bv(pool: &ExprPool, model: &Model, id: ExprId) -> U256 {
+pub(super) fn bv(pool: &ExprPool, model: &Model, id: ExprId) -> U256 {
     match eval(pool, model, id) {
         Value::Bv { value, width: _ } => value,
         Value::Bool(_) | Value::Array(_) => U256::ZERO,

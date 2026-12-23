@@ -1364,6 +1364,103 @@ fn a_query_the_solver_doesnt_decide_is_unknown_never_pass_or_fail() {
     );
 }
 
+/// `--panic-error-codes` names the codes that fail every test, as the tag does for one: the
+/// overflow that only ends a path by default fails the test with `0x11` and with `*`, and a
+/// code that isn't a number is an error before any test runs.
+#[test]
+fn the_panic_codes_flag_fails_a_test_on_a_checked_overflow() {
+    let test = [
+        "--contract",
+        "NatspecTest",
+        "--match-test",
+        "^check_overflow_reverts",
+    ];
+    let (code, stdout, stderr) = ouroboros("panic_flag", &test);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert!(stdout.contains("[PASS] check_overflow_reverts"), "{stdout}");
+    for codes in ["0x11", "*"] {
+        let args = [&test[..], &["--panic-error-codes", codes]].concat();
+        let (code, stdout, stderr) = ouroboros("panic_flag", &args);
+        assert_eq!(code, Some(1), "{codes}: {stdout}{stderr}");
+        assert!(
+            stdout.contains("[FAIL] check_overflow_reverts"),
+            "{codes}: {stdout}"
+        );
+    }
+    let args = [&test[..], &["--panic-error-codes", "0x1g"]].concat();
+    let (code, stdout, stderr) = ouroboros("panic_flag", &args);
+    assert_eq!(code, Some(2), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("`0x1g` in `--panic-error-codes 0x1g` isn't a code"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn the_unchecked_wraps_flag_fails_a_test_where_arithmetic_wraps() {
+    let verdicts = |stdout: &str| -> Vec<String> {
+        let mut lines: Vec<String> = (stdout.lines())
+            .filter_map(|line| line.strip_prefix('['))
+            .filter_map(|line| line.split_once('('))
+            .map(|(verdict, _)| verdict.replace("] ", " "))
+            .collect();
+        lines.sort();
+        lines
+    };
+    let test = ["--contract", "WrapsTest"];
+    let (code, stdout, stderr) = ouroboros("unchecked_wraps", &test);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    for (kind, failing) in [
+        (
+            "unsigned",
+            &[
+                "check_concrete_sub",
+                "check_small_signed_mul",
+                "check_unchecked_mul",
+            ][..],
+        ),
+        ("signed", &["check_unchecked_mul"][..]),
+    ] {
+        let args = [&test[..], &["--unchecked-wraps", kind]].concat();
+        let (code, stdout, stderr) = ouroboros("unchecked_wraps", &args);
+        assert_eq!(code, Some(1), "{kind}: {stdout}{stderr}");
+        let mut expected: Vec<String> = [
+            "check_abandoned_merge",
+            "check_caught_revert",
+            "check_checked_mul",
+            "check_compared_difference",
+            "check_concrete_sub",
+            "check_guarded_negated_add",
+            "check_guarded_sub",
+            "check_merged_side",
+            "check_newton_sqrt",
+            "check_small_signed_mul",
+            "check_unchecked_mul",
+        ]
+        .iter()
+        .map(|name| {
+            let verdict = if failing.contains(name) {
+                "FAIL"
+            } else {
+                "PASS"
+            };
+            format!("{verdict} {name}")
+        })
+        .collect();
+        expected.sort();
+        assert_eq!(verdicts(&stdout), expected, "{kind}: {stdout}");
+        assert!(stdout.contains("wraps = Mul at pc "), "{kind}: {stdout}");
+        assert!(!stdout.contains("REPLAY MISMATCH"), "{kind}: {stdout}");
+    }
+    let args = [&test[..], &["--unchecked-wraps", "both"]].concat();
+    let (code, stdout, stderr) = ouroboros("unchecked_wraps", &args);
+    assert_eq!(code, Some(2), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("is neither unsigned nor signed"),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn natspec_options_apply_per_contract_and_per_test() {
     let results = run_fixture("basic", "NatspecTest");
@@ -3327,6 +3424,8 @@ fn invariants_follow_forge() {
             | Verdict::Stuck(_)
             | Verdict::RevertAll
             | Verdict::Vacuous
+            | Verdict::Max { .. }
+            | Verdict::Rounding { .. }
             | Verdict::Error(_)
             | Verdict::NoFailure { .. } => panic!("{contract} {signature}: {verdict:?}"),
         };
@@ -4269,8 +4368,10 @@ fn solving_ahead_changes_no_result() {
         // for a model of the path when they split, which nothing prefetches either.
         // SymbolicCreatorTest's sender may be forge's library deployer, an account with a
         // balance, and the address it creates at is refined too. StorageAliasTest's
-        // counterexamples pin real Keccak values at the model's hash inputs.
+        // counterexamples pin real Keccak values at the model's hash inputs. An optimize
+        // test's bisection asks for a value above the last model's.
         if artifact.name.ends_with("RefineTest")
+            || artifact.name.starts_with("OptimizeTest")
             || artifact.name == "StorageAliasTest"
             || artifact.name == "UserProxyIdTest"
             || artifact.name == "SymbolicCreatorTest"
@@ -7310,6 +7411,8 @@ fn calls_from_the_test_run_as_transactions_of_their_own_as_in_forge() {
             | Verdict::Stuck(_)
             | Verdict::Bounded { .. }
             | Verdict::Vacuous
+            | Verdict::Max { .. }
+            | Verdict::Rounding { .. }
             | Verdict::Error(_)
             | Verdict::NoFailure { .. }) => panic!("{test}: {other:?}"),
         };
@@ -8803,6 +8906,36 @@ fn checked_xor_tests_get_the_verdicts_their_comments_give() {
     );
 }
 
+/// The constant sweep finds the one failing balance in a window too wide to enumerate,
+/// with no query to a solver.
+#[test]
+fn a_constant_of_the_assumption_fails_the_square_with_no_solver() {
+    let record = tmp_dir().join("constant_sweep_record");
+    if record.exists() {
+        std::fs::remove_dir_all(&record).unwrap();
+    }
+    let (code, stdout, stderr) = ouroboros(
+        "constant_sweep_cli",
+        &[
+            "--contract",
+            "ConstantSweepTest",
+            "--diagnose",
+            record.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(stdout.contains("8000000000000000000"), "{stdout}");
+    let events = std::fs::read_to_string(record.join("events.tsv")).unwrap();
+    for kind in ["prefetch", "race", "in-house", "nia", "cuts"] {
+        assert!(
+            !events
+                .lines()
+                .any(|line| line.split('\t').nth(1) == Some(kind)),
+            "{kind}: {events}"
+        );
+    }
+}
+
 /// XOR elimination decides every query of the benchmark: the branch checker drops the
 /// failing sides and gives the passing ones models, so no query reaches Bitwuzla, the
 /// in-house solver or a race.
@@ -9297,6 +9430,8 @@ fn profit_holds_where_only_privileged_actors_gain_or_no_one_does() {
             | Verdict::Stuck(_)
             | Verdict::RevertAll
             | Verdict::Vacuous
+            | Verdict::Max { .. }
+            | Verdict::Rounding { .. }
             | Verdict::Error(_)
             | Verdict::NoFailure { .. } => false,
         };
@@ -9327,6 +9462,8 @@ fn profit_is_made_without_the_chain_moving_on() {
         | Verdict::Stuck(_)
         | Verdict::RevertAll
         | Verdict::Vacuous
+        | Verdict::Max { .. }
+        | Verdict::Rounding { .. }
         | Verdict::Error(_)
         | Verdict::NoFailure { .. } => false,
     };
@@ -9617,17 +9754,6 @@ fn the_dumps_hold_each_paths_condition_and_each_solved_query() {
     assert_eq!(rows.next(), Some("n\tpurpose\tanswer\tby\tms\tfile"));
     let rows: Vec<Vec<&str>> = rows.map(|row| row.split('\t').collect()).collect();
     // Each row names its query's file, or `-` for an answer no script was printed for.
-    let solved: Vec<String> = rows
-        .iter()
-        .filter(|row| row[3] == "bitwuzla")
-        .map(|row| std::fs::read_to_string(test.join(row[5])).unwrap())
-        .collect();
-    assert!(
-        solved.iter().any(|text| text.starts_with(
-            "; reach: whether some input takes the path\n; answer: sat by bitwuzla in "
-        ) && text.contains("(check-sat)")),
-        "{decisions}"
-    );
     assert!(
         rows.iter()
             .any(|row| row[1..] == ["reach", "sat", "witness", "0", "-"]),
@@ -9635,6 +9761,31 @@ fn the_dumps_hold_each_paths_condition_and_each_solved_query() {
     );
     let numbers: Vec<usize> = rows.iter().map(|row| row[0].parse().unwrap()).collect();
     assert!(numbers.is_sorted(), "{decisions}");
+    // Odos's failure is confirmed by its path's witness, with no query asked; this path's
+    // query only Bitwuzla decides.
+    let args = [
+        "--contract",
+        "HashesTest",
+        "--match-test",
+        "check_distinct_inputs_xor",
+        "--dump-smt-queries",
+        queries.to_str().unwrap(),
+    ];
+    let (code, stdout, stderr) = ouroboros("dumps", &args);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    let test = queries.join("HashesTest/check_distinct_inputs_xor(bytes32,bytes32)");
+    let decisions = std::fs::read_to_string(test.join("decisions.tsv")).unwrap();
+    let solved: Vec<String> = (decisions.lines().skip(1))
+        .map(|row| row.split('\t').collect::<Vec<_>>())
+        .filter(|row| row[3] == "bitwuzla")
+        .map(|row| std::fs::read_to_string(test.join(row[5])).unwrap())
+        .collect();
+    assert!(
+        solved.iter().any(|text| text.starts_with(
+            "; reach: whether some input takes the path\n; answer: unsat by bitwuzla in "
+        ) && text.contains("(check-sat)")),
+        "{decisions}"
+    );
 }
 
 /// `ouroboros` on `contract` in `Clamp.t.sol`, at depth 2 with no delays.
@@ -9824,5 +9975,262 @@ fn bisection_narrows_tickmath_to_the_tick_that_fails() {
         matches!(verdict(&alone, signature), Verdict::Unknown { .. }),
         "{:?}",
         verdict(&alone, signature)
+    );
+}
+
+/// `--sample`: a draw that fails the test is its verdict; without one, the symbolic run's
+/// stands. A test's own `@custom:halmos --sample` samples it without the flag.
+#[test]
+fn a_sampled_draw_that_fails_is_the_verdict() {
+    let count = "check_count(uint8)";
+    let fails = |n: &str| Verdict::Fail {
+        counterexample: vec![(String::from("n"), String::from(n))],
+    };
+    let plain = run_fixture("basic", "SampleTest");
+    for test in [count, "check_scaled(uint256[8])"] {
+        assert!(
+            matches!(verdict(&plain, test), Verdict::Bounded { .. }),
+            "{plain:?}"
+        );
+    }
+    assert_eq!(verdict(&plain, "check_tagged(uint8)"), &fails("9"));
+    assert!(
+        matches!(
+            verdict(&plain, "check_holds(uint256)"),
+            Verdict::Pass { .. }
+        ),
+        "{plain:?}"
+    );
+    let options = Options {
+        command_line: Overrides::parse("--sample 1000").unwrap(),
+        ..Options::default()
+    };
+    let sampled = run_fixture_with("basic", "SampleTest", "SampleTestSampled", &options);
+    assert_eq!(verdict(&sampled, count), &fails("7"));
+    assert!(
+        matches!(
+            verdict(&sampled, "check_scaled(uint256[8])"),
+            Verdict::Fail { .. }
+        ),
+        "{sampled:?}"
+    );
+    assert!(
+        matches!(
+            verdict(&sampled, "check_holds(uint256)"),
+            Verdict::Pass { .. }
+        ),
+        "{sampled:?}"
+    );
+}
+
+/// A setUp() the concrete interpreter can't run alone leaves the test to the symbolic run,
+/// and `-v` says why.
+#[test]
+fn sampling_skips_a_set_up_the_interpreter_cannot_run() {
+    let args = [
+        "--contract",
+        "SampleSymbolicSetUpTest",
+        "--sample",
+        "1000",
+        "-v",
+    ];
+    let (code, stdout, stderr) = ouroboros("sample_symbolic_set_up", &args);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert!(stdout.contains("[BOUNDED] check_count(uint8)"), "{stdout}");
+    assert!(
+        stderr.contains("sample: the concrete interpreter can't set the test up"),
+        "{stderr}"
+    );
+    let args = ["--contract", "SampleTest", "--sample", "1000", "-v"];
+    let (code, stdout, stderr) = ouroboros("sample_flag", &args);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(stdout.contains("[FAIL] check_count(uint8)"), "{stdout}");
+    assert!(stderr.contains("sample: draw "), "{stderr}");
+}
+
+/// An `optimize…` test's verdict is the largest value it returns: proven when every path is
+/// bounded by it, the draws' best where the loop bound cuts the paths, the solver's where
+/// no draw takes the one input that returns it.
+#[test]
+fn an_optimize_test_reports_its_largest_value() {
+    let results = run_fixture("basic", "OptimizeTest");
+    let max = |test: &str| {
+        let Verdict::Max { value, open, .. } = verdict(&results, test) else {
+            panic!("{test}: {results:?}");
+        };
+        (value.to_string(), open.clone())
+    };
+    assert_eq!(
+        max("optimize_floor_error(uint64)"),
+        (String::from("6"), None)
+    );
+    assert_eq!(max("optimize_negative(uint8)"), (String::from("-5"), None));
+    assert_eq!(max("optimize_needle(uint256)"), (String::from("100"), None));
+    let Verdict::Max { inputs, .. } = verdict(&results, "optimize_needle(uint256)") else {
+        unreachable!("checked above");
+    };
+    assert_eq!(
+        inputs,
+        &[(
+            String::from("x"),
+            String::from(
+                "754455208733257273912639209562977594466258998279217530248697465039733064107"
+            )
+        )]
+    );
+    assert_eq!(
+        max("optimize_one_path(uint32)"),
+        (String::from("1000002"), None)
+    );
+    assert_eq!(
+        max("optimize_last_path(uint256,uint16)"),
+        (String::from("43453"), None)
+    );
+    let (value, open) = max("optimize_loop(uint8)");
+    assert_eq!(value, "255");
+    assert!(
+        open.is_some_and(|reason| reason.starts_with("the exploration was cut")),
+        "{results:?}"
+    );
+    assert!(
+        matches!(verdict(&results, "optimize_unsigned(uint8)"), Verdict::Error(reason) if reason.contains("one int256")),
+        "{results:?}"
+    );
+    assert_eq!(
+        verdict(&results, "optimize_reverts(uint8)"),
+        &Verdict::RevertAll
+    );
+}
+
+/// Past `--optimize-time` the symbolic search stops, and the draws' value is the verdict,
+/// not proven the largest.
+#[test]
+fn an_optimize_test_reports_what_it_found_when_its_time_runs_out() {
+    let options = Options {
+        command_line: Overrides::parse("--optimize-time 0").unwrap(),
+        ..Options::default()
+    };
+    let results = run_fixture_with("basic", "OptimizeTest", "OptimizeTestTimed", &options);
+    let Verdict::Max { value, open, .. } = verdict(&results, "optimize_floor_error(uint64)") else {
+        panic!("{results:?}");
+    };
+    assert_eq!(value.to_string(), "6");
+    assert_eq!(
+        open.as_deref(),
+        Some("the search stopped at --optimize-time, 0 s")
+    );
+}
+
+/// An objective without arguments is worth what calls make it, so its value after `setUp()`
+/// alone is no largest: the verdict says what searches further.
+#[test]
+fn an_objective_of_calls_is_not_proven_without_them() {
+    let results = run_fixture("basic", "DripperTest");
+    let Verdict::Max { value, open, .. } = verdict(&results, "optimize_taken()") else {
+        panic!("{results:?}");
+    };
+    assert_eq!(value.to_string(), "0");
+    assert_eq!(
+        open.as_deref(),
+        Some("no calls were made after setUp(): `ouroboros fuzz` searches for them")
+    );
+}
+
+/// Without the solver, an amount is climbed to the exact peak no draw or mutation hits.
+#[test]
+fn an_optimize_tests_amounts_are_climbed_before_the_solver() {
+    let options = Options {
+        command_line: Overrides::parse("--optimize-time 0").unwrap(),
+        ..Options::default()
+    };
+    let results = run_fixture_with("basic", "PeakTest", "PeakTestTimed", &options);
+    let Verdict::Max { value, .. } = verdict(&results, "optimize_peak(uint256)") else {
+        panic!("{results:?}");
+    };
+    assert_eq!(value.to_string(), "0");
+}
+
+/// A `rounding…` test reports the largest error it finds each way, the value returned minus
+/// the exact value of the same arithmetic: a floor is only below, the round-up idioms only
+/// above, dividing before multiplying scales the loss, and a 512-bit `mulDiv` floors.
+#[test]
+fn a_rounding_test_reports_its_largest_errors_each_way() {
+    let results = run_fixture("basic", "RoundingTest");
+    let ways = |test: &str| {
+        let Verdict::Rounding { above, below } = verdict(&results, test) else {
+            panic!("{test}: {results:?}");
+        };
+        (
+            above.as_ref().map(|rounded| rounded.error.clone()),
+            below.as_ref().map(|rounded| rounded.error.clone()),
+        )
+    };
+    let under_one = |error: &Option<String>, sign: &str| {
+        error
+            .as_deref()
+            .is_some_and(|error| error.starts_with(&format!("{sign}0.")))
+    };
+    for test in [
+        "rounding_mul_down(uint128,uint128)",
+        "rounding_full_mul_div(uint256,uint256,uint256)",
+    ] {
+        let (above, below) = ways(test);
+        assert!(
+            above.is_none() && under_one(&below, "-"),
+            "{test}: {results:?}"
+        );
+    }
+    for test in [
+        "rounding_mul_up(uint128,uint128)",
+        "rounding_div_up(uint96,uint96)",
+        "rounding_mul_div_up(uint96,uint96,uint96)",
+        "rounding_full_mul_div_up(uint256,uint256,uint256)",
+        "rounding_flag_last(uint96,uint96,uint96)",
+        "rounding_added_twice(uint128)",
+    ] {
+        let (above, below) = ways(test);
+        assert!(
+            under_one(&above, "") && below.is_none(),
+            "{test}: {results:?}"
+        );
+    }
+    assert_eq!(ways("rounding_exact(uint128,uint128)"), (None, None));
+    assert_eq!(ways("rounding_late_equal(uint8)"), (None, None));
+    assert_eq!(
+        ways("rounding_pinned(uint8)"),
+        (None, Some(String::from("-0.1")))
+    );
+    // Up to nearly 1e18 below: 18 digits before the point.
+    let (above, below) = ways("rounding_divide_first(uint128,uint128)");
+    assert!(above.is_none(), "{results:?}");
+    let below = below.unwrap();
+    assert_eq!(below.split('.').next().map(str::len), Some(19), "{below}");
+    // About 2^99 below: 30 digits.
+    let (above, below) = ways("rounding_full_mul_div_of_floor(uint128)");
+    assert!(above.is_none(), "{results:?}");
+    let below = below.unwrap();
+    assert_eq!(below.split('.').next().map(str::len), Some(31), "{below}");
+    let Verdict::Rounding {
+        below: Some(rounded),
+        ..
+    } = verdict(&results, "rounding_mul_down(uint128,uint128)")
+    else {
+        unreachable!("checked above");
+    };
+    assert_eq!(
+        rounded
+            .inputs
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    assert!(
+        matches!(verdict(&results, "rounding_two_values(uint8)"), Verdict::Error(reason) if reason.contains("one number")),
+        "{results:?}"
+    );
+    assert_eq!(
+        verdict(&results, "rounding_reverts(uint8)"),
+        &Verdict::RevertAll
     );
 }

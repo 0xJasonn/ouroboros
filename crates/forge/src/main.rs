@@ -142,12 +142,13 @@
 //! it, since almost every instruction costs at least 2 gas; test code, which forge runs
 //! with no real gas limit, can.
 //!
-//! A test fails on an assertion: `assert` (`Panic(0x01)`, plus any codes a
-//! `@custom:halmos --panic-error-codes` tag adds), a failing `vm.assert*`, or the ds-test
-//! fail flag. Other reverts don't fail it. For an invariant this differs from forge 1.8.5, which also fails
-//! one that reverts; it follows halmos and Echidna's and Medusa's assertion modes. An
-//! invariant's line counts the states it reverted on, and one that reverts on every state
-//! is REVERT_ALL. Likewise a `vm.assume` in an invariant doesn't fail it where its condition
+//! A test fails on an assertion: `assert` (`Panic(0x01)`, or the codes `--panic-error-codes`
+//! or a `@custom:halmos --panic-error-codes` tag names), a failing `vm.assert*`, or the
+//! ds-test fail flag, and under `--unchecked-wraps` arithmetic that wraps on a path that
+//! returns. Other reverts don't fail it. For an invariant this differs from forge
+//! 1.8.5, which also fails one that reverts; it follows halmos and Echidna's and Medusa's
+//! assertion modes. An invariant's line counts the states it reverted on, and one that
+//! reverts on every state is REVERT_ALL. Likewise a `vm.assume` in an invariant doesn't fail it where its condition
 //! is false, as it does in forge, but the line counts the states it assumed away, which the
 //! invariant never checked; one that assumes every state away is VACUOUS. In target calls and
 //! check tests, `vm.assume` narrows the inputs as intended. Code from solc before 0.8.0 compiles `assert` to the `INVALID` opcode,
@@ -208,6 +209,11 @@
 //! slower than the paths it saves. The exception is a test of one bit whose sides scale a
 //! word or keep it, an exponent step such as TickMath's. `--no-merge-diamonds` forks at
 //! every one.
+//!
+//! With `--sample N` (experimental), each check test first runs on the concrete interpreter
+//! with N argument draws from the fuzzer's dictionary and digit-times-power-of-ten amounts
+//! sharing a scale; a draw that fails it is the verdict, and otherwise the symbolic run
+//! judges it.
 //!
 //! With `--concrete-first` (experimental), an invariant search extends one state at a
 //! time instead of a depth at a time: the one with the fewest symbolic values, then the
@@ -296,7 +302,7 @@ use std::time::Duration;
 use alloy_primitives::Address;
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{ArgAction, Parser};
-use ouroboros_evm::Config;
+use ouroboros_evm::{Config, Wraps};
 use ouroboros_expr::ExprPool;
 use ouroboros_forge::artifacts::{self, Artifact, Index};
 use ouroboros_forge::chimera;
@@ -327,6 +333,8 @@ struct Args {
     solver_race: Vec<SolverKind>,
     /// Where `--diagnose` writes its record.
     diagnose: Option<PathBuf>,
+    /// Which unchecked arithmetic fails a test when it wraps, from `--unchecked-wraps`.
+    wraps: Option<Wraps>,
     /// Whether to show what the run is doing while it runs; `--no-status` turns it off.
     status: bool,
     /// Where `--coverage` writes its report.
@@ -460,6 +468,18 @@ struct RunArgs {
     /// Let the solver choose hash preimages.
     #[arg(long, help_heading = "Symbolic execution")]
     allow_chosen_preimages: bool,
+    /// Fail a test where an ADD, SUB or MUL can wrap (a prototype).
+    #[arg(long, value_name = "unsigned|signed", value_parser = unchecked_wraps, help_heading = "Symbolic execution")]
+    unchecked_wraps: Option<Wraps>,
+    /// Panic codes that fail a test, or * for all [default: 0x01].
+    #[arg(long, value_name = "CODE,...|*", value_parser = |value: &str| natspec_option("panic-error-codes", value), help_heading = "Symbolic execution")]
+    panic_error_codes: Option<Overrides>,
+    /// Experimental: before a check test's symbolic run, run it on N drawn arguments.
+    #[arg(long, value_name = "N", value_parser = |value: &str| natspec_option("sample", value), help_heading = "Symbolic execution")]
+    sample: Option<Overrides>,
+    /// Experimental: seconds an optimize test's symbolic search may run [default: 120].
+    #[arg(long, value_name = "S", value_parser = |value: &str| natspec_option("optimize-time", value), help_heading = "Symbolic execution")]
+    optimize_time: Option<Overrides>,
 
     /// Longest call sequence explored [default: 2].
     #[arg(long, value_name = "N", value_parser = |value: &str| natspec_option("invariant-depth", value), help_heading = "Invariants")]
@@ -511,6 +531,9 @@ struct RunArgs {
     /// A rival's sat waits for Bitwuzla's model.
     #[arg(long, help_heading = "Solvers")]
     solver_race_deterministic: bool,
+    /// One counterexample every run (and a deterministic race).
+    #[arg(long, help_heading = "Solvers")]
+    deterministic: bool,
     /// Turn the in-house solver off, for branches and final queries.
     #[arg(long, help_heading = "Solvers")]
     no_branch_solver: bool,
@@ -640,6 +663,15 @@ const FUZZ_FLAGS: [&str; 12] = [
     "--domains",
     "--domains-branch-only",
 ];
+
+/// `--unchecked-wraps`: which words an `ADD`, `SUB` or `MUL` wraps.
+fn unchecked_wraps(value: &str) -> Result<Wraps, String> {
+    match value {
+        "unsigned" => Ok(Wraps::Unsigned),
+        "signed" => Ok(Wraps::Signed),
+        _ => Err(String::from("is neither unsigned nor signed")),
+    }
+}
 
 fn or_none<T: std::str::FromStr>(value: &str) -> Result<OrNone<T>, String> {
     if value == "none" {
@@ -862,7 +894,9 @@ impl RunArgs {
             merge_diamonds: self.no_merge_diamonds.then_some(false),
             branch_solver: self.no_branch_solver.then_some(false),
             concrete_first: self.concrete_first.then_some(true),
-            solver_race_deterministic: self.solver_race_deterministic.then_some(true),
+            solver_race_deterministic: (self.solver_race_deterministic || self.deterministic)
+                .then_some(true),
+            deterministic: self.deterministic.then_some(true),
             ..Overrides::default()
         };
         // Each of these sets fields of its own, so the order they are taken in doesn't matter.
@@ -874,6 +908,9 @@ impl RunArgs {
             self.default_bytes_lengths,
             self.max_length_combinations,
             self.reentry_depth,
+            self.panic_error_codes,
+            self.sample,
+            self.optimize_time,
             self.invariant_depth,
             self.invariant_max_states,
             self.dataflow,
@@ -899,6 +936,7 @@ impl RunArgs {
                 .solver_race
                 .map_or_else(|| DEFAULT_RIVALS.to_vec(), |rivals| rivals.0),
             diagnose: self.diagnose,
+            wraps: self.unchecked_wraps,
             status: !self.no_status,
             coverage: self.coverage,
             corpus: self.corpus,
@@ -967,7 +1005,11 @@ fn build(root: &PathBuf) -> Result<(), String> {
 /// in the calls made; the summary line counts both.
 fn passed(verdict: &Verdict) -> bool {
     match verdict {
-        Verdict::Pass { .. } | Verdict::Bounded { .. } | Verdict::NoFailure { .. } => true,
+        Verdict::Pass { .. }
+        | Verdict::Bounded { .. }
+        | Verdict::NoFailure { .. }
+        | Verdict::Max { .. }
+        | Verdict::Rounding { .. } => true,
         Verdict::Fail { .. }
         | Verdict::ReplayMismatch { .. }
         | Verdict::Unknown { .. }
@@ -1083,6 +1125,7 @@ fn run() -> Result<bool, String> {
     ouroboros_forge::settings::load(&args.root, &mut options)?;
     options.config.record_inconclusive = args.diagnose.is_some();
     options.config.access = args.diagnose.is_some();
+    options.config.wraps = args.wraps;
     if let Some(url) = &args.fork_url {
         let fork = ouroboros_fork::Fork::open(url, args.fork_block, fork_cache_dir().as_deref())
             .map_err(|error| format!("--fork-url: {error}"))?;
@@ -1431,6 +1474,58 @@ fn result_line(result: &runner::TestResult) -> String {
     if let Verdict::Fail { counterexample } = &result.verdict {
         lines.push(format!("[{label}] {}", result.signature));
         lines.extend(counterexample_lines(counterexample));
+    } else if let Verdict::Rounding { above, below } = &result.verdict {
+        lines.push(format!("[{label}] {} {detail}", result.signature));
+        for (rounded, word) in [(above, "above"), (below, "below")] {
+            let Some(rounded) = rounded else {
+                continue;
+            };
+            lines.push(format!(
+                "  most {word}: returns {}, exact {}, error {}",
+                rounded.returned, rounded.exact, rounded.error
+            ));
+            lines.extend(
+                rounded
+                    .inputs
+                    .iter()
+                    .map(|(name, value)| format!("    {name} = {value}")),
+            );
+        }
+    } else if let Verdict::Max { value, inputs, .. } = &result.verdict
+        && let Some((_, called)) = inputs.last().filter(|(name, _)| name == "then")
+    {
+        lines.push(format!("[{label}] {} {detail}", result.signature));
+        let calls = inputs.len() - 1;
+        lines.push(if calls == 0 {
+            String::from("  No calls: setUp() leaves the largest value found.")
+        } else {
+            format!("  Call sequence ({}):", progress::calls(calls))
+        });
+        // The same call many times over is one line.
+        let mut at = 1;
+        for same in inputs
+            .get(..calls)
+            .unwrap_or_default()
+            .chunk_by(|a, b| a.1 == b.1)
+        {
+            let Some((_, call)) = same.first() else {
+                continue;
+            };
+            lines.push(match same.len() {
+                1 => format!("    {at}) {call}"),
+                times => format!("    {at}-{}) {call}, {times} times", at + times - 1),
+            });
+            at += same.len();
+        }
+        lines.push(format!("  then {called} returns {value}"));
+    } else if let Verdict::Max { inputs, .. } = &result.verdict {
+        lines.push(format!("[{label}] {} {detail}", result.signature));
+        lines.push(String::from("  Inputs:"));
+        lines.extend(
+            inputs
+                .iter()
+                .map(|(name, value)| format!("    {name} = {value}")),
+        );
     } else if let Verdict::ReplayMismatch {
         counterexample,
         reason,

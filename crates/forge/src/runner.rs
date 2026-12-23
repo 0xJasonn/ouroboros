@@ -12,12 +12,12 @@ use alloy_primitives::{Address, U256};
 use ouroboros_branch::enumerate::{self, Enumerated};
 use ouroboros_branch::lift::{self, Lifted};
 use ouroboros_branch::xor::{self, Solved};
-use ouroboros_branch::{Bounds, cuts, exact_limits, nia};
+use ouroboros_branch::{Bounds, Budget, Feasibility, cuts, exact_limits, nia};
 use ouroboros_evm::alias::PathFacts;
 use ouroboros_evm::{
     Account, Byte, Calldata, CalldataChoice, CalldataTarget, Config, Env, EnvOr, Exploration, Halt,
     Hardfork, Inconclusive, InitialStorage, Input, MemSize, Outcome, Path, Pc, Program, State,
-    Stuck, StuckReason, To, TxInput, Word, explore_tx, explore_tx_until,
+    Stuck, StuckReason, To, TxInput, Word, Wrap, Wraps, explore_tx, explore_tx_until,
 };
 use ouroboros_expr::{
     ArrayValue, ExprId, ExprPool, FunId, Model, Node, Sort, Value, VarId, Width, eval, snapshot,
@@ -25,9 +25,10 @@ use ouroboros_expr::{
 use ouroboros_smt::{
     Cancel, Checked, PrintError, Script, Solver, SolverError, SolverKind, Ticket,
     Verdict as SolverVerdict, crypto_axioms, held, keccak_axioms, pins, print, print_bounded,
-    print_named, query_hash,
+    print_named, query_hash, realized,
 };
 use regex::Regex;
+use rustc_hash::FxHashMap;
 
 use ouroboros_evm::forge_env::{
     CHEATCODES, CREATE2_DEPLOYER, GAS_LIMIT, INITIAL_BALANCE, LIBRARY_DEPLOYER, MEMORY_LIMIT,
@@ -52,6 +53,10 @@ pub mod domain;
 pub mod dump;
 pub mod flamegraph;
 mod invariant;
+mod optimize;
+pub(crate) mod raise;
+mod rounding;
+mod sample;
 mod slots;
 
 /// The selector of `Panic(uint256)`, which a failing Solidity `assert` reverts with.
@@ -86,6 +91,11 @@ pub struct Options {
     /// implies `early_exit`. Which failure, and the counts beside it, may differ between
     /// runs.
     pub early_exit_fastest: bool,
+    /// Whether a check test judges its failing paths in search order and reports the first
+    /// one that fails, the same every run. Otherwise it judges each as its query's answer
+    /// comes in, and the first confirmed failure ends the test: a hard query on an early
+    /// path no longer holds up a failure a later path's witness shows at once.
+    pub deterministic: bool,
     /// Whether an invariant search also checks `profit()`: that no sequence leaves the
     /// senders, less the test contract and the addresses setUp labelled, holding more
     /// native value together than they started with, by more than `profit_threshold` wei.
@@ -104,6 +114,12 @@ pub struct Options {
     /// it reaches the same states, in an order that finds a failure concrete states lead
     /// to sooner.
     pub concrete_first: bool,
+    /// How many argument draws a check test runs on the concrete interpreter before its
+    /// symbolic run (`runner::sample`); 0 runs none. Experimental.
+    pub sample: usize,
+    /// How long an `optimize…` test's symbolic search may run before the value found is
+    /// reported, not proven the largest. Experimental.
+    pub optimize_time: Duration,
     /// Called after each replay of a counterexample with what it replayed and how it ended,
     /// so a test can replay the same inputs another way. `None` outside tests.
     pub replay_hook: Option<ReplayHook>,
@@ -147,6 +163,8 @@ pub(crate) struct Asker<'a> {
     /// [`Options::verbosity`]: from `-v` a query that took [`SLOW_QUERY`] or longer is shown,
     /// from `-vvvv` every query.
     pub(crate) verbosity: u8,
+    /// [`Options::fork`], whose slots a witness that reads unfetched ones is checked at.
+    pub(crate) fork: Option<&'a ouroboros_fork::Fork>,
 }
 
 /// How long a final query takes before `-v` shows it.
@@ -204,6 +222,7 @@ impl Options {
             solver: &self.solver,
             in_house: self.config.branch_budget.exact,
             verbosity: self.verbosity,
+            fork: self.fork.as_deref(),
         }
     }
 
@@ -244,6 +263,12 @@ impl Options {
         if let Some(max) = overrides.invariant_max_states {
             options.invariant_max_states = max;
         }
+        if let Some(runs) = overrides.sample {
+            options.sample = runs;
+        }
+        if let Some(seconds) = overrides.optimize_time {
+            options.optimize_time = Duration::from_secs(seconds);
+        }
         if let Some(rounds) = overrides.refinements {
             options.refinements = rounds;
         }
@@ -265,6 +290,9 @@ impl Options {
         if let Some(fastest) = overrides.early_exit_fastest {
             options.early_exit_fastest = fastest;
             options.early_exit |= fastest;
+        }
+        if let Some(deterministic) = overrides.deterministic {
+            options.deterministic = deterministic;
         }
         if let Some(profit) = overrides.profit {
             options.profit = profit;
@@ -350,6 +378,27 @@ pub fn show(verdict: &Verdict) -> (&'static str, String) {
         } => (
             "NO_FAILURE",
             format!("(no failure in {calls} calls, {states} states kept, seed {seed})"),
+        ),
+        Verdict::Rounding { above, below } => {
+            let way = |rounded: &Option<Rounded>, word: &str| match rounded {
+                Some(rounded) => format!("up to {} {word}", rounded.error.trim_start_matches('-')),
+                None => format!("never {word}"),
+            };
+            (
+                "ROUNDING",
+                format!(
+                    "{}, {} the exact value",
+                    way(above, "above"),
+                    way(below, "below")
+                ),
+            )
+        }
+        Verdict::Max { value, open, .. } => (
+            "MAX",
+            match open {
+                None => format!("{value}, the largest: no path returns more"),
+                Some(reason) => format!("{value}, the largest found; not proven: {reason}"),
+            },
         ),
     }
 }
@@ -464,11 +513,16 @@ impl Default for Options {
             refinements: 8,
             early_exit: false,
             early_exit_fastest: false,
+            deterministic: false,
             profit: false,
             profit_threshold: U256::ZERO,
             profit_max: false,
             merge_siblings: true,
             concrete_first: false,
+            sample: 0,
+            // Enough for the bisection on paths the branch checker settles; a test whose
+            // paths are slow to explore reports its draws' value after it.
+            optimize_time: Duration::from_secs(120),
             replay_hook: None,
             dataflow: None,
             match_test: None,
@@ -519,6 +573,31 @@ pub enum Verdict {
         states: usize,
         seed: u64,
     },
+    /// An `optimize…` test's largest return value found, and the inputs that return it,
+    /// replayed. With `open: None` it is the largest any input returns: every path was
+    /// bounded by it. Otherwise why it may not be.
+    Max {
+        value: alloy_primitives::I256,
+        inputs: Vec<(String, String)>,
+        open: Option<String>,
+    },
+    /// A `rounding…` test's largest errors found, the value it returns minus the exact
+    /// value of its arithmetic: the most it returns above the exact value and the most
+    /// below, `None` where no run did. Measured, not proven.
+    Rounding {
+        above: Option<Rounded>,
+        below: Option<Rounded>,
+    },
+}
+
+/// One way's largest rounding error found, each number in decimal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rounded {
+    /// The value returned minus the exact value.
+    pub error: String,
+    pub returned: String,
+    pub exact: String,
+    pub inputs: Vec<(String, String)>,
 }
 
 /// A limit a test held only within, in the order verdicts list them.
@@ -1042,7 +1121,10 @@ fn has_set_up(artifact: &Artifact) -> bool {
 /// Whether `function` is a stateless test, by the names forge gives symbolic tests:
 /// `check…` or `prove…`, with or without an underscore.
 fn is_check(function: &Function) -> bool {
-    function.name.starts_with("check") || function.name.starts_with("prove")
+    function.name.starts_with("check")
+        || function.name.starts_with("prove")
+        || optimize::is_optimize(function)
+        || rounding::is_rounding(function)
 }
 
 /// Whether `artifact` has stateless tests, `check…` or `prove…` functions.
@@ -1519,14 +1601,28 @@ pub fn run_contract_reporting(
                             function,
                         };
                         race_fastest = options.solver.races_fastest();
-                        run_test(pool, &test, states, limits, options, &mut model_from)?
+                        if rounding::is_rounding(function) {
+                            rounding::rounding(&test, options)
+                        } else if optimize::is_optimize(function) {
+                            optimize::optimize(pool, &test, states, limits, options)?
+                        } else {
+                            match (options.sample > 0)
+                                .then(|| sample::sample(&test, options))
+                                .flatten()
+                            {
+                                Some(found) => found,
+                                None => {
+                                    run_test(pool, &test, states, limits, options, &mut model_from)?
+                                }
+                            }
+                        }
                     }
                     (Err(reason), _) | (Ok(_), Err(reason)) => Verdict::Error(reason.clone()),
                 }
             };
             // A test that returned at a failure leaves the queries after it unasked.
             options.solver.discard_prefetched();
-            let first_to_finish = race_fastest && may_differ(&verdict);
+            let first_to_finish = (race_fastest || !options.deterministic) && may_differ(&verdict);
             TestResult {
                 signature,
                 verdict,
@@ -1555,7 +1651,7 @@ pub fn run_contract_reporting(
 pub(crate) fn may_differ(verdict: &Verdict) -> bool {
     matches!(
         verdict,
-        Verdict::Fail { .. } | Verdict::ReplayMismatch { .. }
+        Verdict::Fail { .. } | Verdict::ReplayMismatch { .. } | Verdict::Max { open: Some(_), .. }
     )
 }
 
@@ -1567,9 +1663,19 @@ fn check_tests(artifact: &Artifact) -> impl Iterator<Item = &Function> {
         .filter(|function| is_check(function))
 }
 
-/// The `check_` tests that `options` selects.
+/// The `check_` tests that `options` selects. A Chimera tester's excluded prefix is no test
+/// either: Echidna's optimization mode names its objectives `optimize_`, which would
+/// otherwise run as `optimize…` tests.
 fn tests<'a>(artifact: &'a Artifact, options: &Options) -> impl Iterator<Item = &'a Function> {
-    check_tests(artifact).filter(|function| options.selects(function))
+    check_tests(artifact).filter(|function| {
+        options.selects(function)
+            && options.chimera.as_ref().is_none_or(|chimera| {
+                !chimera
+                    .excluded_prefixes
+                    .iter()
+                    .any(|prefix| function.name.starts_with(prefix.as_str()))
+            })
+    })
 }
 
 fn contract_overrides(artifact: &Artifact) -> Result<Overrides, String> {
@@ -1914,13 +2020,25 @@ fn run_test(
             address: test.address,
             calldata: Calldata::Bytes(call.calldata.clone()),
         });
-        // Each path's query goes to the workers as the path ends, and the failing paths are
-        // judged in path order as their answers come in, so the solvers work on many at
-        // once. The first FAIL stops the exploration: the paths after it would only be
-        // thrown away, as the verdict is the first FAIL.
+        // Each path's query goes to the workers as the path ends, so the solvers work on
+        // many at once, and a failing path is judged once its query is settled: judging
+        // one still solving would hold up the exploration. Deterministic, the failing paths
+        // are judged in path order and the verdict is the first FAIL; otherwise in the
+        // order their answers come in, and any confirmed FAIL is the verdict. Either way
+        // the FAIL stops the exploration.
         let mut tickets: Vec<Option<Ticket>> = Vec::new();
         let mut endings: Vec<Ending> = Vec::new();
         let mut judged: Vec<Option<Result<Judged, SolverError>>> = Vec::new();
+        // Whether each path is judged, or needs no judging.
+        let mut done: Vec<bool> = Vec::new();
+        // A wrap `--unchecked-wraps` found on a path that returns, judged as the path ends.
+        let mut wrap: Option<Result<Verdict, SolverError>> = None;
+        // A wrap the solvers couldn't decide or the replay didn't confirm: the verdict only
+        // if no path's wrap is confirmed, so the exploration goes on past it.
+        let mut wrap_open: Option<Judged> = None;
+        // The paths whose wraps wait for the solvers, judged again as their answers come in.
+        let mut wrap_left: Vec<usize> = Vec::new();
+        let mut wraps = WrapsAsked::default();
         let exploration = explore_tx_until(
             pool,
             state,
@@ -1948,20 +2066,58 @@ fn run_test(
                         dump::path(pool, path.state.constraints(), &name, &header);
                     }
                     tickets.push(prefetch_ending(pool, path, &ending, options.asker()));
+                    let passes = matches!(ending, Ending::Passes);
                     endings.push(ending);
+                    judged.push(None);
+                    done.push(false);
+                    if passes {
+                        wrap_left.push(endings.len() - 1);
+                    }
                 }
-                while let (Some(path), Some(ending)) =
-                    (paths.get(judged.len()), endings.get(judged.len()))
-                {
+                // A query the branch checker leaves open goes to the workers, and the path
+                // is judged once they have answered it, so a hard query holds up no other
+                // path.
+                let mut index = 0;
+                while let Some(&left) = wrap_left.get(index) {
+                    let Some(path) = paths.get(left) else {
+                        break;
+                    };
+                    match wrapped(pool, test, path, options, args, (&mut wraps, false)) {
+                        Ok(None) => {
+                            index += 1;
+                            continue;
+                        }
+                        Ok(Some(Judged::Holds)) => {}
+                        Ok(Some(Judged::Fail(found, _))) => wrap = Some(Ok(found)),
+                        Ok(Some(open @ (Judged::Mismatch(..) | Judged::Unknown(_)))) => {
+                            wrap_open.get_or_insert(open);
+                        }
+                        Err(error) => wrap = Some(Err(error)),
+                    }
+                    wrap_left.remove(index);
+                    if wrap.is_some() {
+                        return true;
+                    }
+                }
+                for index in 0..endings.len() {
+                    if done.get(index).copied().unwrap_or(true) {
+                        continue;
+                    }
+                    let (Some(path), Some(ending)) = (paths.get(index), endings.get(index)) else {
+                        break;
+                    };
                     let Ending::Fails(condition, check) = ending else {
-                        judged.push(None);
+                        if let Some(done) = done.get_mut(index) {
+                            *done = true;
+                        }
                         continue;
                     };
-                    let ticket = tickets.get(judged.len()).and_then(Option::as_ref);
-                    if ticket.is_some_and(|ticket| {
-                        !options.solver.answered(ticket) && options.solver.pending(ticket)
-                    }) {
-                        break;
+                    let ticket = tickets.get(index).and_then(Option::as_ref);
+                    if ticket.is_some_and(|ticket| !options.solver.settled(ticket)) {
+                        if options.deterministic {
+                            break;
+                        }
+                        continue;
                     }
                     let verdict = judge(
                         pool,
@@ -1972,7 +2128,10 @@ fn run_test(
                         |pool, model| confirm(pool, test, path, model, args, check, options),
                     );
                     let stop = matches!(verdict, Ok(Judged::Fail(..)) | Err(_));
-                    judged.push(Some(verdict));
+                    if let (Some(slot), Some(done)) = (judged.get_mut(index), done.get_mut(index)) {
+                        *slot = Some(verdict);
+                        *done = true;
+                    }
                     if stop {
                         return true;
                     }
@@ -1990,6 +2149,30 @@ fn run_test(
             &format!("{};{}", test.artifact.name, test.function.name),
             &exploration.paths,
         );
+        if let Some(found) = wrap {
+            return found;
+        }
+        match wrap_open {
+            Some(Judged::Mismatch(verdict, rival)) => {
+                mismatch.get_or_insert((verdict, rival));
+            }
+            Some(Judged::Unknown(verdict)) => {
+                unknown.get_or_insert(verdict);
+            }
+            Some(Judged::Fail(..) | Judged::Holds) | None => {}
+        }
+        let seen = endings.len();
+        // A FAIL judged out of path order is the verdict as it stands: the paths before
+        // it, still solving, would only hold it up.
+        if !options.deterministic
+            && let Some(slot) = judged
+                .iter_mut()
+                .find(|judged| matches!(judged, Some(Ok(Judged::Fail(..)))))
+            && let Some(Ok(Judged::Fail(verdict, rival))) = slot.take()
+        {
+            *model_from = rival;
+            return Ok(verdict);
+        }
         for path in exploration.paths.iter().skip(endings.len()) {
             let ending = test_ending(pool, path, &options.panic_codes);
             prefetch_ending(pool, path, &ending, options.asker());
@@ -2000,6 +2183,20 @@ fn run_test(
             assumptions.extend(assumed(path, 0));
             match ending {
                 Ending::Passes => {
+                    if index >= seen || wrap_left.contains(&index) {
+                        match wrapped(pool, test, path, options, args, (&mut wraps, true))?
+                            .unwrap_or(Judged::Holds)
+                        {
+                            Judged::Fail(verdict, _) => return Ok(verdict),
+                            Judged::Mismatch(verdict, rival) => {
+                                mismatch.get_or_insert((verdict, rival));
+                            }
+                            Judged::Unknown(verdict) => {
+                                unknown.get_or_insert(verdict);
+                            }
+                            Judged::Holds => {}
+                        }
+                    }
                     passes += 1;
                     passing.add(pool, path);
                 }
@@ -2146,13 +2343,9 @@ fn judge(
     counterexample: impl FnOnce(&ExprPool, &Model) -> Vec<(String, String)>,
     replay: impl Fn(&ExprPool, &Model) -> Result<Traces, replay::Disagreement>,
 ) -> Result<Judged, SolverError> {
-    let fork_slot = |pool: &ExprPool, fun: FunId, args: &[(U256, Width)]| {
-        let account = ouroboros_evm::fork_slots_account(pool, fun)?;
-        let &[(key, _)] = args else {
-            return None;
-        };
-        options.fork.as_ref()?.slot(account, key).ok()
-    };
+    let fork = options.fork.as_deref();
+    let fork_slot =
+        |pool: &ExprPool, fun: FunId, args: &[(U256, Width)]| fork_slot(fork, pool, fun, args);
     let (solver, refinements) = (options.asker(), options.refinements);
     let mut decision = decide(pool, path, condition, None, solver)?;
     let mut pinned = None;
@@ -2210,15 +2403,354 @@ fn judge(
     ))
 }
 
+/// FAIL where an arithmetic instruction on `path`, which returns, can wrap
+/// ([`ouroboros_evm::Config::wraps`]), named with its inputs; UNKNOWN where the solver can't
+/// tell. One query asks whether any of the path's instructions wraps, and its model names
+/// one. Signed, an instruction whose unsigned wrap the path rules out is dropped, and the
+/// query asked again without it: a guard checked it as unsigned, so its words aren't
+/// signed. Unsigned words are often small enough not to wrap as signed ones, so a path
+/// that rules that out says nothing. The wrap is a FAIL only once the test's replay with
+/// the model's inputs returns having wrapped there; otherwise a REPLAY MISMATCH.
+fn wrapped(
+    pool: &mut ExprPool,
+    test: &Test<'_>,
+    path: &Path,
+    options: &Options,
+    args: &[Arg],
+    (asked, now): (&mut WrapsAsked, bool),
+) -> Result<Option<Judged>, SolverError> {
+    // A wrap the branch checker's cheapest stages rule out is left out of the query that
+    // asks whether any fires: alone each is decided in milliseconds, but together Solady's
+    // `sqrt` Newton steps keep all three solvers past their time limit.
+    let witness = path.state.witness().cloned().unwrap_or_default();
+    let mut live: Vec<Wrap> = Vec::new();
+    for &wrap in &path.wraps {
+        let key = with_constraints(pool, path, wrap.cond);
+        let ruled_out = *asked.ruled_out.entry(key).or_insert_with(|| {
+            let constraints = path.state.constraints();
+            let cheap = std::env::var_os("TMP_EXACT").map_or(CHEAP, |_| Budget {
+                repairs: 0,
+                exact: true,
+            });
+            let checked = ouroboros_branch::check(pool, constraints, &witness, wrap.cond, cheap);
+            matches!(checked, Feasibility::Infeasible)
+        });
+        if !ruled_out {
+            live.push(wrap);
+        }
+    }
+    loop {
+        // Signed, an instruction a guard checks as unsigned is dropped once any path shows
+        // it.
+        if options.config.wraps == Some(Wraps::Signed) {
+            live.retain(|wrap| asked.guarded.get(&(wrap.code, wrap.pc)) != Some(&true));
+        }
+        if live.is_empty() {
+            return Ok(Some(Judged::Holds));
+        }
+        let model = if live.len() <= SPLIT {
+            match each_wraps(pool, path, &live, options, (asked, now))? {
+                Ok(model) => model,
+                Err(judged) => return Ok(judged),
+            }
+        } else {
+            let Some(any) =
+                (live.iter().map(|wrap| wrap.cond)).reduce(|any, cond| sorted(pool.or(any, cond)))
+            else {
+                return Ok(Some(Judged::Holds));
+            };
+            let checked = match checked(pool, path, any, options, (&mut asked.queries, now), false)
+            {
+                Answer::Known(checked) => checked,
+                Answer::Waiting(_) => return Ok(None),
+            };
+            match checked {
+                Feasibility::Feasible(model) => model,
+                Feasibility::Infeasible => return Ok(Some(Judged::Holds)),
+                Feasibility::Inconclusive => {
+                    match decide(pool, path, any, None, options.asker())? {
+                        Decision::Fails { model, .. } => model,
+                        Decision::Holds => return Ok(Some(Judged::Holds)),
+                        Decision::Unknown { reason, query } => {
+                            return Ok(Some(wraps_unknown(&reason, query)));
+                        }
+                    }
+                }
+            }
+        };
+        let firing: Vec<Wrap> = (live.iter().copied())
+            .filter(|wrap| eval(pool, &model, wrap.cond) == Value::Bool(true))
+            .collect();
+        let Some(&first) = firing.first() else {
+            return Ok(Some(Judged::Unknown(Verdict::Unknown {
+                reason: String::from("a model that wraps no arithmetic instruction"),
+                query: String::new(),
+            })));
+        };
+        let wrap = if options.config.wraps == Some(Wraps::Signed) {
+            // Every instruction the model wraps has its guard asked before any is waited
+            // for, so the workers answer them together.
+            let unguarded = loop {
+                let mut pending = false;
+                let mut unguarded = None;
+                for &wrap in &firing {
+                    match guard(pool, path, wrap, &model, options, asked)? {
+                        Some(false) => {
+                            unguarded.get_or_insert(wrap);
+                        }
+                        Some(true) => {}
+                        None => pending = true,
+                    }
+                }
+                if unguarded.is_some() || !pending {
+                    break unguarded;
+                }
+                if !now {
+                    return Ok(None);
+                }
+                std::thread::sleep(GUARD_POLL);
+            };
+            let Some(wrap) = unguarded else {
+                live.retain(|kept| asked.guarded.get(&(kept.code, kept.pc)) != Some(&true));
+                continue;
+            };
+            wrap
+        } else {
+            first
+        };
+        let mut counterexample = counterexample(pool, &model, args, path);
+        let at = format!("{:?} at pc {:#x} of {}", wrap.op, wrap.pc.get(), wrap.code);
+        counterexample.push((String::from("wraps"), at));
+        let calls = vec![replay::Call::test(abi::concrete_calldata(
+            pool,
+            &model,
+            test.function,
+            args,
+        ))];
+        let env = &options.env;
+        let mut inputs = replay_inputs(pool, &model, path, test.artifact, test.index, env, calls);
+        configure_replay(&mut inputs, test.artifact, test.index, options);
+        let at = replay::WrapAt {
+            code: wrap.code,
+            pc: u32::try_from(wrap.pc.get()).unwrap_or(u32::MAX),
+            signed: options.config.wraps == Some(Wraps::Signed),
+        };
+        return Ok(Some(match replay::replay_wrap(inputs, at) {
+            Ok(()) => Judged::Fail(Verdict::Fail { counterexample }, None),
+            Err(disagreement) => Judged::Mismatch(
+                Verdict::ReplayMismatch {
+                    counterexample,
+                    reason: disagreement.to_string(),
+                },
+                None,
+            ),
+        }));
+    }
+}
+
+/// UNKNOWN: the solvers couldn't tell whether an instruction wraps.
+fn wraps_unknown(reason: &str, query: String) -> Judged {
+    Judged::Unknown(Verdict::Unknown {
+        reason: format!("whether an arithmetic instruction wraps: {reason}"),
+        query,
+    })
+}
+
+/// The most wraps [`wrapped`] asks about one by one rather than in one disjunction: the
+/// disjunction of Solady's `sqrt` test's two last wraps keeps all three solvers past their
+/// time limit, and each alone takes them 65 ms. One query a wrap would be thousands over
+/// Curve's 70.
+const SPLIT: usize = 8;
+
+/// A model of `path` where one of `live` wraps, asking about each alone: `Err` with the
+/// verdict when none can, or with `None` while the workers' answers wait. A wrap the
+/// solvers show can't is remembered, so the path's next look doesn't ask again.
+fn each_wraps(
+    pool: &mut ExprPool,
+    path: &Path,
+    live: &[Wrap],
+    options: &Options,
+    (asked, now): (&mut WrapsAsked, bool),
+) -> Result<Result<Model, Option<Judged>>, SolverError> {
+    let mut pending = false;
+    let mut unknown = None;
+    for wrap in live {
+        let queries = (&mut asked.queries, now);
+        let decision = match checked(pool, path, wrap.cond, options, queries, false) {
+            Answer::Known(Feasibility::Feasible(model)) => return Ok(Ok(model)),
+            Answer::Known(Feasibility::Infeasible) => Decision::Holds,
+            Answer::Known(Feasibility::Inconclusive) => {
+                decide(pool, path, wrap.cond, None, options.asker())?
+            }
+            Answer::Waiting(_) => {
+                pending = true;
+                continue;
+            }
+        };
+        match decision {
+            Decision::Fails { model, .. } => return Ok(Ok(model)),
+            Decision::Holds => {
+                let key = with_constraints(pool, path, wrap.cond);
+                asked.ruled_out.insert(key, true);
+            }
+            Decision::Unknown { reason, query } => {
+                unknown.get_or_insert_with(|| wraps_unknown(&reason, query));
+            }
+        }
+    }
+    Ok(Err(if pending {
+        None
+    } else {
+        Some(unknown.unwrap_or(Judged::Holds))
+    }))
+}
+
+/// Whether a guard checks `wrap`'s instruction as unsigned, so its signed wrap isn't one:
+/// whether `path` rules out its unsigned wrap, by the branch checker, then by the workers.
+/// `None` while their answer waits; one not in after [`GUARD_WAIT`] doesn't rule it out.
+/// The answer is the instruction's, so one path at a time asks for it.
+fn guard(
+    pool: &mut ExprPool,
+    path: &Path,
+    wrap: Wrap,
+    model: &Model,
+    options: &Options,
+    asked: &mut WrapsAsked,
+) -> Result<Option<bool>, SolverError> {
+    let at = (wrap.code, wrap.pc);
+    if let Some(&known) = asked.guarded.get(&at) {
+        return Ok(Some(known));
+    }
+    let ruled = if eval(pool, model, wrap.other) == Value::Bool(true) {
+        // A model that wraps as unsigned too shows the path doesn't rule that out.
+        Some(false)
+    } else {
+        let key = with_constraints(pool, path, wrap.other);
+        match asked.asking.get(&at) {
+            // Another instruction's guard asked the same: one contract's copy of another's
+            // code.
+            _ if let Some(&ruled) = asked.answers.get(&key) => Some(ruled),
+            Some(other) if *other != key => {
+                let waited =
+                    (asked.queries.get(other)).map_or(Duration::MAX, |(_, since)| since.elapsed());
+                (waited >= GUARD_WAIT).then_some(false)
+            }
+            Some(_) | None => {
+                asked.asking.insert(at, key);
+                let queries = (&mut asked.queries, false);
+                match checked(pool, path, wrap.other, options, queries, true) {
+                    Answer::Known(Feasibility::Infeasible) => Some(true),
+                    Answer::Known(Feasibility::Feasible(_)) => Some(false),
+                    Answer::Known(Feasibility::Inconclusive) => {
+                        let ruled = matches!(
+                            decide(pool, path, wrap.other, None, options.asker())?,
+                            Decision::Holds
+                        );
+                        asked.answers.insert(key, ruled);
+                        Some(ruled)
+                    }
+                    Answer::Waiting(waited) => (waited >= GUARD_WAIT).then_some(false),
+                }
+            }
+        }
+    };
+    if let Some(ruled) = ruled {
+        asked.guarded.insert(at, ruled);
+    }
+    Ok(ruled)
+}
+
+/// How long the workers have to show a path rules out an instruction's unsigned wrap before
+/// its signed wrap is judged as if it didn't; the question goes ahead of their prefetches,
+/// and the replay still confirms the wrap. Uniswap's `getTickAtSqrtRatio` squares are shown
+/// guarded inside it; Curve's `get_y` product went unanswered past three minutes.
+const GUARD_WAIT: Duration = Duration::from_secs(10);
+
+/// The branch checker without its model search or in-house solver.
+const CHEAP: Budget = Budget {
+    repairs: 0,
+    exact: false,
+};
+
+/// How often a guard's question is looked at while waiting for its answer.
+const GUARD_POLL: Duration = Duration::from_millis(20);
+
+/// What judging one test's wraps keeps between its paths.
+#[derive(Default)]
+struct WrapsAsked {
+    /// The queries the branch checker left open, sent to the workers once, keyed by the
+    /// path's constraints with the condition, and when.
+    queries: FxHashMap<ExprId, (Option<Ticket>, Instant)>,
+    /// Whether a path ruled out each instruction's unsigned wrap: a guard checking it as
+    /// unsigned is the instruction's, not one path's.
+    guarded: FxHashMap<(Address, Pc), bool>,
+    /// The query that asks each instruction's guard while its answer waits.
+    asking: FxHashMap<(Address, Pc), ExprId>,
+    /// The solvers' answers to guards' queries, which the workers don't keep once taken.
+    answers: FxHashMap<ExprId, bool>,
+    /// Whether the branch checker's cheapest stages rule out each path's wrap, keyed by
+    /// the path's constraints with its condition.
+    ruled_out: FxHashMap<ExprId, bool>,
+}
+
+/// What [`checked`] knows of a query.
+enum Answer {
+    /// The branch checker's answer, or [`Feasibility::Inconclusive`] once the solvers' is in
+    /// or is to be waited for.
+    Known(Feasibility),
+    /// Sent to the workers this long ago, and not answered yet.
+    Waiting(Duration),
+}
+
+/// Whether `path` allows `cond`, by the branch checker first, as at a fork: its search
+/// around the points where a product or divisor changes kind finds wraps a solver times
+/// out on. A query it leaves open goes to the workers, once, ahead of their prefetches if
+/// `urgent`, and is waited for if `now`.
+fn checked(
+    pool: &mut ExprPool,
+    path: &Path,
+    cond: ExprId,
+    options: &Options,
+    (asked, now): (&mut FxHashMap<ExprId, (Option<Ticket>, Instant)>, bool),
+    urgent: bool,
+) -> Answer {
+    // Keyed by the path's constraints with `cond`: paths can share a condition.
+    let key = with_constraints(pool, path, cond);
+    let answer = |asked: &FxHashMap<ExprId, (Option<Ticket>, Instant)>| {
+        let (ticket, since) = asked.get(&key)?;
+        Some(match ticket {
+            Some(ticket) if !now && !options.solver.settled(ticket) => {
+                Answer::Waiting(since.elapsed())
+            }
+            Some(_) | None => Answer::Known(Feasibility::Inconclusive),
+        })
+    };
+    if let Some(answer) = answer(asked) {
+        return answer;
+    }
+    let witness = path.state.witness().cloned().unwrap_or_default();
+    let budget = options.config.branch_budget;
+    let checked = ouroboros_branch::check(pool, path.state.constraints(), &witness, cond, budget);
+    if !matches!(checked, Feasibility::Inconclusive) || now {
+        return Answer::Known(checked);
+    }
+    let ticket = prefetch(pool, path, cond, options.asker());
+    if urgent && let Some(ticket) = &ticket {
+        options.solver.hurry(ticket);
+    }
+    asked.insert(key, (ticket, Instant::now()));
+    answer(asked).unwrap_or(Answer::Known(checked))
+}
+
 /// As [`judge`] with no solver: `None` unless the path's witness shows `condition`.
 fn judge_by_witness(
     pool: &mut ExprPool,
     path: &Path,
-    (condition, verbosity): (ExprId, u8),
+    (condition, verbosity, fork): (ExprId, u8, Option<&ouroboros_fork::Fork>),
     counterexample: impl FnOnce(&ExprPool, &Model) -> Vec<(String, String)>,
     replay: impl FnOnce(&ExprPool, &Model) -> Result<Traces, replay::Disagreement>,
 ) -> Option<Judged> {
-    let model = witness_fails(pool, path, condition)?;
+    let model = witness_fails(pool, path, condition, fork)?;
     if verbosity >= 4 {
         progress::event(&format!(
             "query ({}): sat by the path's witness",
@@ -3163,21 +3695,51 @@ fn with_constraints(pool: &mut ExprPool, path: &Path, condition: ExprId) -> Expr
 }
 
 /// The path's witness as a model, when it shows `condition` with the real hash functions.
-/// Never for a query that reads a fork's unfetched slots: the witness's values there may not
-/// be the chain's, and only [`judge`]'s refinement fetches and pins them. That holds for a
-/// `condition` of `true` too, which asks for a failing path's input as well as a state's.
-fn witness_fails(pool: &mut ExprPool, path: &Path, condition: ExprId) -> Option<Model> {
+/// A query that reads a fork's unfetched slots is checked with each slot the witness reads
+/// at the `fork`'s value there instead of the witness's own, which may not be the chain's;
+/// without a fork it gets no answer here. That holds for a `condition` of `true` too, which
+/// asks for a failing path's input as well as a state's.
+fn witness_fails(
+    pool: &mut ExprPool,
+    path: &Path,
+    condition: ExprId,
+    fork: Option<&ouroboros_fork::Fork>,
+) -> Option<Model> {
     let query = with_constraints(pool, path, condition);
     let reads_fork = pool.reachable(query).into_iter().any(|term| {
         matches!(pool.node(term), &Node::Apply { fun, args: _ }
             if ouroboros_evm::fork_slots_account(pool, fun).is_some())
     });
-    if reads_fork {
-        return None;
+    let witness = path.state.witness()?;
+    if !reads_fork {
+        return real_witness(pool, witness, query);
     }
-    path.state
-        .witness()
-        .and_then(|witness| real_witness(pool, witness, query))
+    let fork = fork?;
+    let slot = |pool: &ExprPool, fun: FunId, args: &[(U256, Width)]| {
+        fork_slot(Some(fork), pool, fun, args)
+    };
+    let model = realized(pool, query, witness, &slot, FORK_WITNESS_ROUNDS).ok()??;
+    (eval(pool, &model, query) == Value::Bool(true)).then_some(model)
+}
+
+/// How many times [`witness_fails`] sets a witness's fork slots to the chain's values: a
+/// slot's value can move the key of a later read, which the next round fetches.
+const FORK_WITNESS_ROUNDS: usize = 16;
+
+/// The fork's value of the slot that an application of a
+/// [`ouroboros_evm::fork_slots`] function reads, for [`ouroboros_smt::Unknown`]; `None`
+/// for any other function, without a fork, or when the fetch fails.
+fn fork_slot(
+    fork: Option<&ouroboros_fork::Fork>,
+    pool: &ExprPool,
+    fun: FunId,
+    args: &[(U256, Width)],
+) -> Option<U256> {
+    let account = ouroboros_evm::fork_slots_account(pool, fun)?;
+    let &[(key, _)] = args else {
+        return None;
+    };
+    fork?.slot(account, key).ok()
 }
 
 /// [`decide`]'s answer from evaluating the query at every assignment, when its variables
@@ -3371,7 +3933,7 @@ fn prefetch(
     condition: ExprId,
     asker: Asker<'_>,
 ) -> Option<Ticket> {
-    if witness_fails(pool, path, condition).is_some() {
+    if witness_fails(pool, path, condition, asker.fork).is_some() {
         return None;
     }
     let enumerable = enumerable(pool, path, condition, None);
@@ -3507,7 +4069,7 @@ fn decide(
 ) -> Result<Decision, SolverError> {
     let solver = asker.solver;
     if pinned.is_none()
-        && let Some(model) = witness_fails(pool, path, condition)
+        && let Some(model) = witness_fails(pool, path, condition, asker.fork)
     {
         diagnose::event("decide", &[&"-", &purpose(pool, condition), &"witness"]);
         decided_without_solver(asker, pool, condition, "sat by the path's witness");
@@ -3601,24 +4163,14 @@ fn decide(
     let (checked, cut, raced) = checked_with_cuts(pool, &script, &conjuncts, asker, ahead);
     let checked = checked?;
     let waited = asked.elapsed();
-    let verdict = match &checked.verdict {
-        SolverVerdict::Sat(_) => "sat",
-        SolverVerdict::SatAbstracted(_) => "sat-abstracted",
-        SolverVerdict::Unsat => "unsat",
-        SolverVerdict::Unknown { reason: _ } => "unknown",
-    };
-    let by = if checked.abstracted {
-        format!("{}-abstracted", checked.by)
-    } else {
-        checked.by.to_string()
-    };
+    let (verdict, by) = decided_by(&checked, cut.as_ref(), raced.as_ref());
     record_decision(pool, condition, (verdict, &by, waited), Some(&script));
     if asker.verbosity >= 4 || (asker.verbosity >= 1 && waited >= SLOW_QUERY) {
-        progress::event(&format!(
-            "query ({}): {verdict} by {by} in {:.1} s, {} bytes",
+        progress::event(&query_line(
             purpose(pool, condition),
-            waited.as_secs_f64(),
-            script.text().len()
+            (verdict, &by),
+            (waited, checked.ahead),
+            script.text().len(),
         ));
     }
     if diagnose::enabled() {
@@ -3681,6 +4233,58 @@ fn decide(
 /// What ran beside the solver, if it ran, and how long it took.
 type Timed<T> = Option<(T, Duration)>;
 
+/// The answer to a final query and what gave it: the cuts or the integer race when they
+/// decided what `checked`'s solver left unknown, in the order [`decide`] takes them, or else
+/// the solver.
+fn decided_by(
+    checked: &Checked,
+    cut: Option<&(cuts::Outcome, Duration)>,
+    raced: Option<&(nia::Answer, Duration)>,
+) -> (&'static str, String) {
+    if let SolverVerdict::Unknown { reason: _ } = checked.verdict {
+        match (cut, raced) {
+            (Some((cuts::Outcome::Proved { .. }, _)), _) => return ("unsat", "cuts".to_owned()),
+            (_, Some((nia::Answer::Unsat(racer), _))) => return ("unsat", racer.name().to_owned()),
+            (_, Some((nia::Answer::Sat(_, racer), _))) => return ("sat", racer.name().to_owned()),
+            (
+                Some((cuts::Outcome::NotProved { .. }, _)) | None,
+                Some((nia::Answer::Unknown, _)) | None,
+            ) => {}
+        }
+    }
+    let verdict = match &checked.verdict {
+        SolverVerdict::Sat(_) => "sat",
+        SolverVerdict::SatAbstracted(_) => "sat-abstracted",
+        SolverVerdict::Unsat => "unsat",
+        SolverVerdict::Unknown { reason: _ } => "unknown",
+    };
+    let by = if checked.abstracted {
+        format!("{}-abstracted", checked.by)
+    } else {
+        checked.by.to_string()
+    };
+    (verdict, by)
+}
+
+/// A final query's progress line. `ahead` is the solvers' time on it before it was asked
+/// for, from a prefetch, which `waited` leaves out.
+fn query_line(
+    purpose: &str,
+    (verdict, by): (&str, &str),
+    (waited, ahead): (Duration, Duration),
+    bytes: usize,
+) -> String {
+    let prefetched = if ahead.is_zero() {
+        String::new()
+    } else {
+        format!(" (+{:.1} s prefetched)", ahead.as_secs_f64())
+    };
+    format!(
+        "query ({purpose}): {verdict} by {by} in {:.1} s{prefetched}, {bytes} bytes",
+        waited.as_secs_f64()
+    )
+}
+
 /// `script` checked by `asker`'s solver, with cuts proving `conjuncts` and Z3's integer race
 /// ([`nia`]) beside it if `asker` runs cuts, and what they made of it. Both run beside the
 /// solver, as cuts once ran after it: on Test115 Bitwuzla gave up after 60 s and cuts then took
@@ -3739,6 +4343,7 @@ fn checked_with_cuts(
                 by: _,
                 fallback: _,
                 abstracted: _,
+                ahead: _,
             })
         );
         if !unknown || !ahead {
@@ -3919,6 +4524,7 @@ mod tests {
             solver: &solver,
             in_house: false,
             verbosity: 0,
+            fork: None,
         };
         let (checked, cut, raced) =
             checked_with_cuts(&pool, &script, &conjuncts(&pool, query), asker, ahead);
@@ -4145,5 +4751,104 @@ mod tests {
         assert_eq!(real_witness(&pool, &witness, collision), None);
         let distinct = pool.not(same_hash).unwrap();
         assert!(real_witness(&pool, &witness, distinct).is_some());
+    }
+
+    fn checked(verdict: SolverVerdict) -> Checked {
+        Checked {
+            verdict,
+            by: SolverKind::Bitwuzla,
+            fallback: false,
+            abstracted: false,
+            ahead: Duration::ZERO,
+        }
+    }
+
+    fn unknown() -> Checked {
+        checked(SolverVerdict::Unknown {
+            reason: "given up: answered beside the solver".to_owned(),
+        })
+    }
+
+    const PROVED: cuts::Outcome = cuts::Outcome::Proved {
+        cuts: 1,
+        checks: 1,
+        steps: 1,
+    };
+
+    const NOT_PROVED: cuts::Outcome = cuts::Outcome::NotProved {
+        cuts: 1,
+        checks: 1,
+        steps: 1,
+    };
+
+    /// What decided the query is what the line names: a cut proof or the race's answer over
+    /// the solver it stopped, in the order `decide` takes them.
+    #[test]
+    fn a_query_decided_beside_the_solver_is_named_for_what_decided_it() {
+        let second = Duration::from_secs(1);
+        let unsat = (nia::Answer::Unsat(nia::Racer::Nlsat), second);
+        let sat = (nia::Answer::Sat(Model::new(), nia::Racer::Smt), second);
+        let gave_up = (nia::Answer::Unknown, second);
+        let decided = |cut: Option<&(cuts::Outcome, Duration)>, raced| {
+            let (verdict, by) = decided_by(&unknown(), cut, raced);
+            (verdict, by)
+        };
+        assert_eq!(
+            decided(Some(&(PROVED, second)), Some(&sat)),
+            ("unsat", "cuts".to_owned())
+        );
+        assert_eq!(
+            decided(Some(&(NOT_PROVED, second)), Some(&unsat)),
+            ("unsat", "z3-nlsat".to_owned())
+        );
+        assert_eq!(decided(None, Some(&sat)), ("sat", "z3-smt".to_owned()));
+        assert_eq!(
+            decided(Some(&(NOT_PROVED, second)), Some(&gave_up)),
+            ("unknown", "bitwuzla".to_owned())
+        );
+        assert_eq!(decided(None, None), ("unknown", "bitwuzla".to_owned()));
+    }
+
+    /// The solver's own answer stands, whatever ran beside it.
+    #[test]
+    fn a_query_the_solver_decided_is_named_for_the_solver() {
+        let raced = (nia::Answer::Unsat(nia::Racer::Default), Duration::ZERO);
+        let unsat = checked(SolverVerdict::Unsat);
+        assert_eq!(
+            decided_by(&unsat, Some(&(PROVED, Duration::ZERO)), Some(&raced)),
+            ("unsat", "bitwuzla".to_owned())
+        );
+        let abstracted = Checked {
+            by: SolverKind::Yices,
+            abstracted: true,
+            ..checked(SolverVerdict::Sat(Model::new()))
+        };
+        assert_eq!(
+            decided_by(&abstracted, None, None),
+            ("sat", "yices-abstracted".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_query_line_adds_the_time_prefetched_only_when_there_was_some() {
+        let waited = Duration::from_millis(9_241);
+        assert_eq!(
+            query_line(
+                "reach",
+                ("unknown", "bitwuzla"),
+                (waited, Duration::ZERO),
+                18_663
+            ),
+            "query (reach): unknown by bitwuzla in 9.2 s, 18663 bytes"
+        );
+        assert_eq!(
+            query_line(
+                "reach",
+                ("unknown", "bitwuzla"),
+                (waited, Duration::from_millis(96_907)),
+                18_663
+            ),
+            "query (reach): unknown by bitwuzla in 9.2 s (+96.9 s prefetched), 18663 bytes"
+        );
     }
 }

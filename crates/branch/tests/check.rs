@@ -1790,7 +1790,11 @@ fn stage_2b_proves_what_stage_1_cannot() {
     let (path, cond, witness) = sixes(&mut pool, 10_004);
     let (result, stage2) = counted(&pool, &path, &witness, cond, STAGE_1);
     assert!(is_inconclusive(&result), "{result:?}");
-    assert_eq!(stage2, Stage2::default(), "no stage 2B when it is off");
+    assert_eq!(
+        (stage2.exact, stage2.exact_unsat, stage2.exact_sat),
+        (0, 0, 0),
+        "no stage 2B when it is off"
+    );
     let (result, stage2) = counted(&pool, &path, &witness, cond, Budget::default());
     assert!(matches!(result, Feasibility::Infeasible), "{result:?}");
     assert_eq!((stage2.exact, stage2.exact_unsat), (1, 1), "{stage2:?}");
@@ -2430,6 +2434,7 @@ fn stage_2_counts_add_field_by_field() {
         exact: 3,
         exact_unsat: 4,
         exact_sat: 5,
+        sweeps: 6,
     };
     sum += Stage2 {
         bisected: 10,
@@ -2437,6 +2442,7 @@ fn stage_2_counts_add_field_by_field() {
         exact: 30,
         exact_unsat: 40,
         exact_sat: 50,
+        sweeps: 60,
     };
     assert_eq!(
         sum,
@@ -2446,6 +2452,7 @@ fn stage_2_counts_add_field_by_field() {
             exact: 33,
             exact_unsat: 44,
             exact_sat: 55,
+            sweeps: 66,
         }
     );
 }
@@ -2623,6 +2630,129 @@ fn a_bound_with_a_long_run_of_low_bits_is_split_on_ranges_first() {
         assert_infeasible_counting(&mut pool, &path, above).bisected,
         1
     );
+}
+
+/// `x + 1e12 >= 8e18`, `x <= 8e18 + 1e12` and `x * x == 8e18 * 8e18`: the square has no inverse to repair
+/// through, the window is too wide to enumerate, and only `x = 8e18` in it satisfies both,
+/// a constant of the window's bounds that the witness, at the window's low end, already
+/// meets.
+fn square_hits_a_window_constant(pool: &mut ExprPool) -> (ExprId, Vec<ExprId>, ExprId) {
+    let center = U256::from(8_000_000_000_000_000_000u64);
+    let width = w(1_000_000_000_000);
+    let x = pool.var("x", WORD).unwrap();
+    // As the rung test assumes it: `x + width >= center && x <= center + width`.
+    let (center_word, width_word) = (pool.word(center), pool.word(width));
+    let shifted = pool.bin(BinOp::Add, x, width_word).unwrap();
+    let below = pool.ult(shifted, center_word).unwrap();
+    let high = pool.word(center + width);
+    let above = pool.ult(high, x).unwrap();
+    let path = vec![pool.not(below).unwrap(), pool.not(above).unwrap()];
+    let square = pool.bin(BinOp::Mul, x, x).unwrap();
+    let target = pool.word(center.wrapping_mul(center));
+    (x, path, pool.eq(square, target).unwrap())
+}
+
+#[test]
+fn a_variable_set_to_a_constant_of_the_path_satisfies_what_repair_cannot() {
+    let mut pool = ExprPool::new();
+    let (x, path, cond) = square_hits_a_window_constant(&mut pool);
+    let witness = model_of(&pool, &[(x, 7_999_999_000_000_000_000)]);
+    let budget = Budget {
+        exact: false,
+        ..Budget::default()
+    };
+    let result = check(&pool, &path, &witness, cond, budget);
+    let Feasibility::Feasible(model) = result else {
+        panic!("{result:?}");
+    };
+    assert!(satisfies(&pool, &model, &path, cond));
+}
+
+#[test]
+fn the_sweep_bisects_to_where_a_square_crosses_its_bound() {
+    // 10^6 <= x * x <= 10^6 + 2000 holds only at x = 1000 and 1001: no constant or its
+    // neighbour, but the edge where `10^6 <= x * x` flips, between 0 and 10^6 - 1.
+    let mut pool = ExprPool::new();
+    let x = pool.var("x", WORD).unwrap();
+    let square = pool.bin(BinOp::Mul, x, x).unwrap();
+    let (low, high) = (pool.word(w(1_000_000)), pool.word(w(1_002_000)));
+    let below = pool.ult(square, low).unwrap();
+    let above = pool.ult(high, square).unwrap();
+    let path = vec![pool.not(below).unwrap()];
+    let cond = pool.not(above).unwrap();
+    let witness = model_of(&pool, &[(x, 5_000)]);
+    let budget = Budget {
+        exact: false,
+        ..Budget::default()
+    };
+    let result = check(&pool, &path, &witness, cond, budget);
+    let Feasibility::Feasible(model) = result else {
+        panic!("{result:?}");
+    };
+    assert!(satisfies(&pool, &model, &path, cond));
+}
+
+/// `90 <= x <= 110` and `q = 1000 /s (x - 100)`, with the condition `threshold <s q`. The
+/// divisor crosses zero, so `q`'s range over all of `x` is every word; on each piece of `x`
+/// to one side of 100 the divisor keeps one sign, and `q` lies within [-1000, 1000].
+fn quotient_by_a_divisor_crossing_zero(
+    pool: &mut ExprPool,
+    threshold: u64,
+) -> (ExprId, Vec<ExprId>, ExprId) {
+    let x = pool.var("x", WORD).unwrap();
+    let (below, above) = (pool.word(w(89)), pool.word(w(111)));
+    let path = vec![pool.ult(below, x).unwrap(), pool.ult(x, above).unwrap()];
+    let hundred = pool.word(w(100));
+    let divisor = pool.bin(BinOp::Sub, x, hundred).unwrap();
+    let thousand = pool.word(w(1000));
+    let q = pool.bin(BinOp::SDiv, thousand, divisor).unwrap();
+    let threshold = pool.word(w(threshold));
+    (x, path, pool.slt(threshold, q).unwrap())
+}
+
+#[test]
+fn a_variable_under_a_divisor_crossing_zero_is_split_until_each_side_keeps_a_sign() {
+    let mut pool = ExprPool::new();
+    let (_, path, above) = quotient_by_a_divisor_crossing_zero(&mut pool, 1000);
+    assert_eq!(
+        assert_infeasible_counting(&mut pool, &path, above).bisected,
+        1
+    );
+}
+
+#[test]
+fn a_side_a_split_refutes_is_never_swept() {
+    let mut pool = ExprPool::new();
+    let (_, path, above) = quotient_by_a_divisor_crossing_zero(&mut pool, 1000);
+    let stage2 = assert_infeasible_counting(&mut pool, &path, above);
+    assert_eq!((stage2.bisected, stage2.sweeps), (1, 0), "{stage2:?}");
+}
+
+#[test]
+fn a_side_nothing_refutes_is_swept() {
+    let mut pool = ExprPool::new();
+    let (x, path, cond) = square_hits_a_window_constant(&mut pool);
+    let witness = model_of(&pool, &[(x, 7_999_999_000_000_000_000)]);
+    let mut stage2 = Stage2::default();
+    let budget = Budget {
+        exact: false,
+        ..Budget::default()
+    };
+    let result = check_counting(&pool, &path, &witness, cond, budget, &mut stage2);
+    let Feasibility::Feasible(model) = result else {
+        panic!("{result:?}");
+    };
+    assert!(satisfies(&pool, &model, &path, cond));
+    assert_eq!(stage2.sweeps, 1, "{stage2:?}");
+}
+
+#[test]
+fn splitting_at_a_divisor_crossing_zero_finds_no_proof_where_the_quotient_reaches_past() {
+    // x = 101 gives 1000.
+    let mut pool = ExprPool::new();
+    let (x, path, above) = quotient_by_a_divisor_crossing_zero(&mut pool, 999);
+    let witness = model_of(&pool, &[(x, 90)]);
+    assert_not_infeasible_from(&mut pool, &path, &witness, above, 0);
 }
 
 /// `t < 2^20`; `y` is `g(8, 8, 2) * g(9, 16, 1)` times 2 for each of bits 10 to 19 set,

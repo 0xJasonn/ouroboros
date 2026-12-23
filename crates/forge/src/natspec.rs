@@ -111,6 +111,10 @@ pub struct Overrides {
     /// Ours, not halmos's: whether early exit takes the failure the solvers answer first,
     /// from `--early-exit-fastest`.
     pub early_exit_fastest: Option<bool>,
+    /// Ours, not halmos's: whether a check test reports its first failure in search order
+    /// and a rival's sat waits for Bitwuzla's model, so every run gives the same verdict
+    /// and counterexample: `Some(true)` from `--deterministic`.
+    pub deterministic: Option<bool>,
     /// Ours, not halmos's: whether a target call's states that hold the same expressions
     /// are merged into one: `Some(false)` from `--no-merge-siblings`.
     pub merge_siblings: Option<bool>,
@@ -133,6 +137,12 @@ pub struct Overrides {
     /// Ours, not halmos's: whether `profit()` searches on past its first FAIL for the most
     /// any sequence gains, from `--profit-max`, which implies `--profit`.
     pub profit_max: Option<bool>,
+    /// Ours, not halmos's: how many argument draws a check test runs on the concrete
+    /// interpreter before its symbolic run, from `--sample`.
+    pub sample: Option<usize>,
+    /// Ours, not halmos's: how many seconds an `optimize…` test's symbolic search may run,
+    /// from `--optimize-time`.
+    pub optimize_time: Option<u64>,
 }
 
 impl Overrides {
@@ -205,6 +215,20 @@ impl Overrides {
                 "invariant-depth" => {
                     let value = value()?;
                     overrides.invariant_depth = Some(count(&value, &value)?);
+                }
+                "sample" => {
+                    let value = value()?;
+                    let runs = value
+                        .parse()
+                        .map_err(|_| format!("`--sample {value}` isn't a count"))?;
+                    overrides.sample = Some(runs);
+                }
+                "optimize-time" => {
+                    let value = value()?;
+                    let seconds = value.parse().map_err(|_| {
+                        format!("`--optimize-time {value}` isn't a number of seconds")
+                    })?;
+                    overrides.optimize_time = Some(seconds);
                 }
                 "invariant-max-states" => {
                     let value = value()?;
@@ -341,6 +365,7 @@ impl Overrides {
             branch_solver: later.branch_solver.or(self.branch_solver),
             early_exit: later.early_exit.or(self.early_exit),
             early_exit_fastest: later.early_exit_fastest.or(self.early_exit_fastest),
+            deterministic: later.deterministic.or(self.deterministic),
             merge_siblings: later.merge_siblings.or(self.merge_siblings),
             merge_diamonds: later.merge_diamonds.or(self.merge_diamonds),
             concrete_first: later.concrete_first.or(self.concrete_first),
@@ -351,6 +376,8 @@ impl Overrides {
             profit: later.profit.or(self.profit),
             profit_threshold: later.profit_threshold.or(self.profit_threshold),
             profit_max: later.profit_max.or(self.profit_max),
+            sample: later.sample.or(self.sample),
+            optimize_time: later.optimize_time.or(self.optimize_time),
         }
     }
 }

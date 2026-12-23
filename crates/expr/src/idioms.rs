@@ -537,7 +537,10 @@ impl Normal<'_> {
                 let d_zero = self.pool.eq(d, zero)?;
                 let dividend = self.build(&dividend);
                 let whole = self.pool.ite(d_zero, zero, dividend)?;
-                Some(Poly::atom(self.run(whole)?))
+                // Read back as a sum where the choice folds to one: as an atom, normalizing
+                // again would flatten it into the terms around it.
+                let whole = self.run(whole)?;
+                Some(self.poly(whole))
             }
         })
     }

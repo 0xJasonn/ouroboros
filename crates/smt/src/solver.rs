@@ -175,6 +175,9 @@ pub struct Checked {
     pub fallback: bool,
     /// Whether the answer is the one for [`Script::abstracted_text`].
     pub abstracted: bool,
+    /// How long the solvers had run on the query, prefetched, when it was asked for; zero
+    /// for a query asked for cold.
+    pub ahead: Duration,
 }
 
 /// Final queries run as external processes, one per solver and query. With workers,
@@ -310,6 +313,7 @@ impl Cancel {
             by: SolverKind::Bitwuzla,
             reason: "given up: answered beside the solver".to_owned(),
             fallback: false,
+            ahead: Duration::ZERO,
         }
     }
 }
@@ -329,6 +333,8 @@ pub(crate) struct Decided {
     pub(crate) reason: String,
     /// A rival's `sat`, taken because Bitwuzla reached its limit.
     pub(crate) fallback: bool,
+    /// How long the race had run when it was asked for: the head start a prefetch gave it.
+    pub(crate) ahead: Duration,
 }
 
 impl Solver {
@@ -520,6 +526,22 @@ impl Solver {
             .is_some_and(|workers| workers.pending(ticket))
     }
 
+    /// Puts `ticket`'s query ahead of the prefetched ones, as if it were asked for.
+    pub fn hurry(&self, ticket: &Ticket) {
+        if let Some(workers) = &self.workers {
+            workers.hurry(ticket);
+        }
+    }
+
+    /// Whether [`Self::check`] on `ticket`'s query would return without waiting on a
+    /// solver: the query and the real one chained after an abstracted query are answered.
+    /// Always with no workers, whose queries are solved when asked.
+    pub fn settled(&self, ticket: &Ticket) -> bool {
+        self.workers
+            .as_ref()
+            .is_none_or(|workers| workers.settled(ticket))
+    }
+
     /// Waits until one of `tickets` is answered or no longer pending.
     pub fn wait_any(&self, tickets: &[&Ticket]) {
         if let Some(workers) = &self.workers {
@@ -592,10 +614,12 @@ impl Solver {
         script: &Script,
         cancel: &Cancel,
     ) -> Result<Checked, SolverError> {
+        let mut ahead = Duration::ZERO;
         if script.abstracted_text().is_some() {
             let chained = self.chained(pool, script);
             let decided = self.decide(self.first_query(pool, script), chained, cancel)?;
             let (by, fallback) = (decided.by, decided.fallback);
+            ahead += decided.ahead;
             match Self::verdict(pool, script, decided) {
                 Ok(verdict @ (Verdict::Unsat | Verdict::Sat(_))) => {
                     // A `sat` set the real query going, which is no longer needed.
@@ -607,6 +631,7 @@ impl Solver {
                         by,
                         fallback,
                         abstracted: true,
+                        ahead,
                     });
                 }
                 // A model of the abstraction alone, or one too unlike the real query's to
@@ -622,6 +647,7 @@ impl Solver {
         let wide = query.wide.clone();
         let decided = self.decide(query, None, cancel)?;
         let (by, fallback) = (decided.by, decided.fallback);
+        ahead += decided.ahead;
         let verdict = match (Self::verdict(pool, script, decided), wide) {
             (Err(SolverError::Model(_)) | Ok(Verdict::SatAbstracted(_)), Some(wide)) => {
                 let mut query = self.query(pool, script);
@@ -629,12 +655,14 @@ impl Solver {
                 query.wide = None;
                 let decided = self.decide(query, None, cancel)?;
                 let (by, fallback) = (decided.by, decided.fallback);
+                ahead += decided.ahead;
                 let verdict = Self::finish(by, Self::verdict(pool, script, decided))?;
                 return Ok(Checked {
                     verdict,
                     by,
                     fallback,
                     abstracted: false,
+                    ahead,
                 });
             }
             (result, _) => Self::finish(by, result)?,
@@ -644,6 +672,7 @@ impl Solver {
             by,
             fallback,
             abstracted: false,
+            ahead,
         })
     }
 
@@ -678,6 +707,7 @@ impl Solver {
             by: SolverKind::Bitwuzla,
             reason: query.unknown(0),
             fallback: false,
+            ahead: Duration::ZERO,
         })
     }
 
@@ -704,6 +734,7 @@ impl Solver {
             by,
             reason,
             fallback: _,
+            ahead: _,
         } = decided;
         match answer {
             Answer::Unsat => Ok(Verdict::Unsat),

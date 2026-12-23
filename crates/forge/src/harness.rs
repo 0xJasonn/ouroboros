@@ -30,6 +30,38 @@ pub(crate) fn is_invariant(function: &Function) -> bool {
         || (name.starts_with("property") && function.inputs.is_empty())
 }
 
+/// Whether `function` is an objective a fuzz campaign maximizes: an `optimize…` function, or
+/// an invariant as forge's optimization mode takes them, with no arguments and one `int256`
+/// returned.
+pub(crate) fn is_objective(function: &Function) -> bool {
+    (function.name.starts_with("optimize") || is_invariant(function)) && returns_value(function)
+}
+
+/// Whether `function` takes nothing and returns one `int256`.
+fn returns_value(function: &Function) -> bool {
+    function.inputs.is_empty() && matches!(&function.outputs[..], [output] if output.ty == "int256")
+}
+
+/// A Chimera tester's objectives: its functions named with one of the settings' objective
+/// prefixes that take no arguments and return one `int256`, as Echidna's optimization mode
+/// and Medusa's optimization testing take them.
+pub(crate) fn chimera_objectives<'a>(
+    artifact: &'a Artifact,
+    chimera: &Chimera,
+) -> Vec<&'a Function> {
+    artifact
+        .abi
+        .functions()
+        .filter(|function| {
+            returns_value(function)
+                && chimera
+                    .objective_prefixes
+                    .iter()
+                    .any(|prefix| function.name.starts_with(prefix.as_str()))
+        })
+        .collect()
+}
+
 /// A Chimera tester's target functions: its own functions but for `setup`, those with a
 /// prefix the settings exclude, those their function filter leaves out and, unless they say
 /// otherwise, view and pure ones, as Echidna and Medusa call them in assertion mode. Its
@@ -119,7 +151,7 @@ pub(crate) fn chimera_filters(artifact: &Artifact, chimera: &Chimera) -> Filters
 }
 
 /// Whether forge never fuzzes `function` on the test contract, nor `executeFromHere` on a
-/// handler: its tests, fixtures and setup hooks. `check*` and `prove*` are reserved too,
+/// handler: its tests, fixtures and setup hooks, nor, here, its objectives. `check*` and `prove*` are reserved too,
 /// since they are tests here.
 pub(crate) fn is_reserved(function: &Function) -> bool {
     let name = function.name.as_str();
@@ -135,6 +167,7 @@ pub(crate) fn is_reserved(function: &Function) -> bool {
     ]
     .iter()
     .any(|prefix| name.starts_with(prefix))
+        || is_objective(function)
         || ["setUp", "beforeTestSetup", "afterInvariant"].contains(&name)
 }
 

@@ -502,6 +502,12 @@ impl Reader {
             "bvurem" => self.division(BinOp::Mod, arg(0)?, arg(1)?),
             "bvsdiv" => self.division(BinOp::SDiv, arg(0)?, arg(1)?),
             "bvsrem" => self.division(BinOp::SMod, arg(0)?, arg(1)?),
+            "bvumulo" => {
+                let high = self.pool.mul_high(arg(0)?, arg(1)?).ok()?;
+                let zero = self.pool.word(U256::ZERO);
+                let fits = self.pool.eq(high, zero).ok()?;
+                self.pool.not(fits).ok()
+            }
             "evm_exp" => self.pool.bin(BinOp::Exp, arg(0)?, arg(1)?).ok(),
             "bvnot" => self.pool.bv_not(arg(0)?).ok(),
             "concat" => self.pool.concat(arg(0)?, arg(1)?).ok(),
@@ -675,6 +681,31 @@ fn replay() {
                         started.elapsed().as_secs_f64() * 1e3
                     );
                 }
+            }
+            Ok((pool, conjuncts)) if std::env::var_os("OUROBOROS_REPLAY_CHEAP").is_some() => {
+                let started = std::time::Instant::now();
+                let Some((&cond, path)) = conjuncts.split_last() else {
+                    continue;
+                };
+                let budget = ouroboros_branch::Budget {
+                    exact: false,
+                    ..ouroboros_branch::Budget::default()
+                };
+                let answer = match ouroboros_branch::check(
+                    &pool,
+                    path,
+                    &ouroboros_expr::Model::new(),
+                    cond,
+                    budget,
+                ) {
+                    ouroboros_branch::Feasibility::Feasible(model) => format!("sat {model:?}"),
+                    ouroboros_branch::Feasibility::Infeasible => "unsat".to_owned(),
+                    ouroboros_branch::Feasibility::Inconclusive => "undecided".to_owned(),
+                };
+                println!(
+                    "{name} {recorded} cheap {answer} {:.2} ms",
+                    started.elapsed().as_secs_f64() * 1e3
+                );
             }
             Ok((pool, conjuncts)) if std::env::var_os("OUROBOROS_REPLAY_CUTS").is_some() => {
                 let started = std::time::Instant::now();

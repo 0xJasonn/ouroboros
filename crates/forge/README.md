@@ -90,6 +90,8 @@ When stderr isn't a terminal, the same goes to stderr as a `status:` line every 
 | `VACUOUS` | No input reaches the end of any path: `vm.assume` ruled them all out, or no path left is reachable. The test checked nothing. | 1 |
 | `ERROR` | The test couldn't run: its arguments, the deployment or `setUp` failed. | 1 |
 | `NO_FAILURE` | `fuzz` only: the fuzzer made this many calls from this seed and none failed. Nothing is proven about calls it didn't make. | 0 |
+| `MAX` | An `optimize…` test's largest return value, with its inputs: proven the largest when the line says no path returns more, otherwise the largest found. | 0 |
+| `ROUNDING` | A `rounding…` test's largest error found above and below the exact value, with each one's inputs. Measured on draws, never proven. | 0 |
 
 A `BOUNDED` line lists each limit that left inputs out:
 
@@ -121,13 +123,62 @@ function check_withdraw_never_exceeds_balance(address user, uint256 amount) exte
   or per parameter with `--array-lengths NAME=SIZES`. A test with more than
   `--max-length-combinations` (256) combinations is an `ERROR`.
 - **What fails a test:**
-  - `assert` (`Panic(0x01)`), plus any panic codes a `@custom:halmos --panic-error-codes`
-    tag adds;
+  - `assert` (`Panic(0x01)`), or the panic codes `--panic-error-codes` or a
+    `@custom:halmos --panic-error-codes` tag names: `0x11` for checked arithmetic that
+    overflows, `0x12` for division by zero, `*` for every code;
   - a failing `vm.assert*` or forge-std assertion;
-  - the ds-test fail flag.
+  - the ds-test fail flag;
+  - with `--unchecked-wraps unsigned` or `signed` (a prototype), an `ADD`, `SUB` or `MUL`
+    that wraps on a path that returns, as unsigned or signed words. Checked arithmetic's
+    wraps revert, so these are the unchecked ones (`unchecked`, assembly, Vyper's
+    `unsafe_*`), and the test needs no property. Bytecode doesn't say which kind a word is:
+    unsigned reports the signed math in a contract as wraps (`x - 1e36` for `x` below it),
+    and signed drops an instruction whose path rules out its unsigned wrap, a guard having
+    checked it as unsigned; one the solvers can't show guarded within 10 s counts as
+    unguarded. An `ADD` of a constant with its top bit set is read as the subtraction
+    compilers write that way. The branch checker judges a path's wraps as it ends, leaving
+    out those its cheapest stages rule out; the ones it leaves open go to the solvers in
+    the background, judged once answered, so a hard query holds up no other path. A path
+    with eight wraps or fewer left asks about each alone, as one query over all of them
+    can be what times out. As with any failure, the replay must return having wrapped
+    there, or the verdict is a `REPLAY MISMATCH`.
 
-  Other reverts, checked-arithmetic panics included, only end the path. To find an overflow,
-  write the arithmetic `unchecked` and assert on the result.
+  Other reverts only end the path, checked-arithmetic panics too unless their code is named.
+  Vyper's checked arithmetic (0.3.10) reverts with no data, so no code makes it fail.
+- **`--sample N`** (experimental, also a `@custom:halmos` tag) first runs each check test on
+  the concrete interpreter with N argument draws, as the fuzzer draws a call's arguments
+  from the constants the deployed code reaches; half the number draws are a digit times a
+  power of ten, each call's up to a power picked for it, so its arguments share a scale.
+  A draw that fails the test, confirmed by a replay, is the verdict; otherwise the symbolic
+  run judges the test as without the flag. It finds failures whose inputs fill a wide
+  region but whose paths are slow to solve: yETH's first-deposit mint in 0.1 s, where the
+  symbolic run alone doesn't finish. A draw proves nothing, and the test contract's own
+  constants are in the dictionary, so a test that names its expected counterexample finds it.
+- **`optimize…` tests** (experimental) return an `int256`, and the verdict is the largest
+  value any input makes them return. Draws and mutations on the concrete interpreter find a
+  first value; then each returning path is asked for one above it, by bisection, until no
+  path returns more (the value is proven the largest) or `--optimize-time` (120 s) runs out.
+  Return a loss, `int256(minted) - int256(deposited)`, and the verdict is the worst case
+  with its inputs. One without arguments is an objective for `ouroboros fuzz`, which looks
+  for the calls that make it largest ([Objectives](#objectives)); here it is only read after
+  `setUp()`.
+- **`rounding…` tests** (experimental) return one integer the code computed, and the run
+  measures it against the exact value of the same arithmetic without its rounding. Each
+  word carries its exact error: a division keeps the fraction it floored, and sums and
+  products carry their operands' errors, so dividing before multiplying shows as the
+  amplified loss it is. No property is written: the code's formula is the specification.
+  The verdict is the largest error each way, returned minus exact, with its inputs, over
+  `--sample` draws (10,000 by default) and then mutations of each way's worst. A pool
+  should round against the trader; an error the wrong way, or one far past a wei, is the
+  bug. Round-up idioms read as rounding: `(x + d - 1) / d`, `(x - 1) / d + 1`, a comparison's
+  0 or 1 added, and a 512-bit `mulDiv` (Uniswap's `FullMath`, Solady's `fullMulDiv`), whose
+  quotient the shadow takes from its `mulmod(a, b, d)`. Wraps aren't errors here
+  (`--unchecked-wraps` judges them). Byte writes, hashes and copies from code start a word
+  exact again, and so does a `mulDiv` by `2^256 - 1`. Balancer v2's 2025 exploit shows at
+  once: on the osETH/wETH pool's parameters, the exploit's swap charges 625,492 wei where its
+  own arithmetic gives 957,169. So does Kyber Elastic's: the swap step's price rounds up,
+  above its exact value, where the source says it rounds down, and on the exploit's amount
+  the exact price stays inside the tick while the rounded one passes it.
 - **`vm.assume`** narrows a symbolic test's inputs, and `require` does the same.
 - **Code from solc before 0.8.0** compiles `assert` to `INVALID`, which counts as a revert
   (as in halmos), so such an assertion never fails a test.
@@ -267,7 +318,7 @@ How a campaign works:
 | `--max-tree-mb N` | 1,024 | Memory for the state tree. |
 | `--repro DIR` | off | Write each failure as a forge test in `DIR`. |
 | `--no-directed` | directed on | Turn off directed calls toward paths no call has run. |
-| `--symbolic-worker` | off | A depth-first symbolic descent beside the campaign. It asks the engine for calls that take branch sides no kept call took, then runs them first. |
+| `--symbolic-worker` | off | A depth-first symbolic descent beside the campaign. It asks the engine for calls that take branch sides no kept call took, then runs them first. For an objective it also asks for amounts that raise it. |
 | `--domains` | off | When a handler has stalled (30 of its last 32 undirected calls reverted), the engine explores it from the current state, and half its fresh calls then draw arguments from the ranges a path allows. |
 | `--domains-branch-only` | off | `--domains` without the SMT solver: only the in-house branch checker. |
 
@@ -284,6 +335,48 @@ with their senders, values, waits and calldata, and ends as the counterexample d
 ouroboros fuzz --repro test/repro
 forge test --match-path 'test/repro/*'     # fails until the bug is fixed
 ```
+
+### Objectives
+
+`ouroboros fuzz` also maximizes (experimental). An objective is a function without arguments
+that returns one `int256`, named `optimize…`, or `invariant…` as in forge's optimization mode:
+
+```solidity
+function optimize_profit() public returns (int256) {
+    attacker.withdrawEverythingAndSwapToWeth(); // undone after each reading
+    return int256(weth.balanceOf(address(attacker))) - int256(START);
+}
+```
+
+The objective is read after every kept call and what it changes is undone, so it can unwind
+the attacker's positions itself: the search then needs only the calls that make the profit,
+not those that collect it. Each objective gets a campaign of its own with the whole `--calls`
+budget. A handler's failed assertion counts as a revert there and doesn't end it.
+
+- **What is kept.** Besides new coverage, a state is kept when its call moved the value
+  further, down or up, than any call of its function after the same function had. States
+  aren't ranked by their value: an attack pays before it collects.
+- **Climbing.** Half the calls go to the best sequences found, one for each order of
+  functions. A climb drops the calls a sequence doesn't need, and then raises the value:
+  amounts together or alone in growing steps up to the edge of a revert, one amount after
+  another moved, one more call, and, once the amounts have settled, blocks of calls repeated.
+  A sequence that ends in a loss is only given more calls, since the one that collects may be
+  all it lacks. A call that reverts is mended from what it was compared with just before.
+- **Solving.** With `--symbolic-worker`, a climb also asks the engine for the integer
+  arguments and value of one of the sequence's last nine calls that end above what it has,
+  the calls after it run as they are. It is the same bisection `optimize…` tests are proven
+  with, and each answer is run before it counts. It reaches what no step toward it hints at,
+  such as the pair two equations allow. Where steps do lead there, the same time spent on
+  more `--calls` found more on the protocols tried.
+- **The verdict** is `MAX`, the largest value found with its calls, returned again after a
+  fresh deployment and shrunk. It is never proven the largest. More calls are made only for
+  more than a millionth of the value, and a sequence has 200 at most: the verdict says when
+  the best one is that long, as an objective that rises with every call has no largest value.
+- With `--repro DIR` the calls become a forge test that fails while they still return that
+  much.
+
+In Chimera mode the objectives are those of Echidna's `testMode: optimization` (functions
+with `prefix`) and of Medusa's `optimizationTesting`.
 
 ## Forks and live contracts
 
@@ -332,6 +425,12 @@ Every `FAIL` is replayed concretely, so a wrong model can't give a false `FAIL`.
 `--solver-race-deterministic`, a rival's `sat` waits for Bitwuzla's model, so the
 counterexample is Bitwuzla's. Solvers that disagree then give `UNKNOWN`.
 
+A check test's failing paths are judged as their answers come in: the first failure
+confirmed ends the test, while paths whose queries are still racing wait, so a hard query
+on an early path doesn't hold up an easy failure on a later one. `--deterministic` judges
+them in search order instead, and implies `--solver-race-deterministic`: the same
+counterexample every run, slower where an early failure's query is hard.
+
 ### Nonlinear arithmetic and Z3
 
 A product or quotient of two unknowns, such as `x * y` or `a / b` with both symbolic, is
@@ -373,9 +472,11 @@ ouroboros tries four things, and each keeps `unsat` sound for the real query:
 The two Z3 jobs start once the external solvers have run for a second without an answer,
 and the first decisive answer stops the rest. They run on Z3's work budget (`rlimit`)
 with fixed seeds rather than its wall-clock limits, so whether a check answers doesn't
-depend on how busy the machine is. A query with more than 64 products (32, or a power
-above degree 8, for cut proofs) skips Z3, which spends work it doesn't count on those.
-Branch decisions never call Z3.
+depend on how busy the machine is. Z3 spends work it doesn't count on many products, so
+both jobs cap them. The race keeps a query's first 64 products exact and leaves the rest
+as variables bounded by their factors: its `unsat` still holds, and a model still counts
+only once the original words satisfy it. Cut proofs skip a query with more than 32
+products, or a power above degree 8. Branch decisions never call Z3.
 
 | Option | Default | Effect |
 | --- | --- | --- |
@@ -419,7 +520,8 @@ Read: `--loop`, `--width`, `--step-limit`, `--invariant-depth`, `--invariant-max
 `--max-length-combinations`, `--panic-error-codes`, `--solver-timeout-assertion`,
 `--solver-race-deterministic`, `--no-branch-solver`, `--refinements`, `--reentry-depth`,
 `--early-exit`, `--early-exit-fastest`, `--no-merge-siblings`, `--concrete-first`,
-`--dataflow`, `--profit`, `--profit-max`, `--profit-threshold`. Other halmos options are
+`--dataflow`, `--profit`, `--profit-max`, `--profit-threshold`, `--sample`,
+`--optimize-time`. Other halmos options are
 named in a warning and ignored.
 
 Of forge's inline `forge-config:` lines, `isolate` and `symbolic.array_lengths` are read;
@@ -499,7 +601,7 @@ assumption, and nothing checks it.
 | `assert` before solc 0.8.0 | It compiles to `INVALID`, which counts as a revert (as in halmos), so it never fails a test. |
 | Fork mode | Storage is fetched on demand. A fetch that fails makes the path `STUCK`. In an invariant search, states that only storage the fork doesn't hold could reach are dropped, and the test is `BOUNDED` (fork storage). |
 | Solver time | A final query past `--solver-timeout` gives `UNKNOWN`, never `PASS`. Near the limit, which tests get `UNKNOWN` depends on the machine's load. |
-| Run-to-run differences | Verdicts are reproducible with these exceptions. With racing solvers, the counterexample printed can differ between runs (`--solver-race-deterministic` fixes it). The invariant search asks the time-limited solvers whether a passing state is reachable, so on a loaded machine `PASS` vs `BOUNDED`, or hitting the state cap, can change. `--early-exit-fastest` and `fuzz --symbolic-worker`/`--domains` depend on timing by design. None of these can turn a `PASS` into a false `FAIL`. |
+| Run-to-run differences | Verdicts are reproducible with these exceptions. With racing solvers, and with check tests ending at the first failure confirmed, the counterexample printed can differ between runs (`--deterministic` fixes both). The invariant search asks the time-limited solvers whether a passing state is reachable, so on a loaded machine `PASS` vs `BOUNDED`, or hitting the state cap, can change. `--early-exit-fastest` and `fuzz --symbolic-worker`/`--domains` depend on timing by design. None of these can turn a `PASS` into a false `FAIL`. |
 
 ## Troubleshooting
 

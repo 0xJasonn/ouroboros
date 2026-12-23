@@ -94,6 +94,20 @@ fn a_symbolic_key_over_fork_storage_is_refined_to_the_forks_slots() {
     assert!(matches!(proved, Verdict::Pass { .. }), "{proved:?}");
 }
 
+/// With a solver that answers unknown and no refinement, only the path's witness, its slots fetched from
+/// the fork, can show the failure.
+#[test]
+fn a_witness_over_fork_slots_fails_at_the_forks_values() {
+    let options = Options {
+        refinements: 0,
+        solver: ouroboros_smt::Solver::new(unknown_solver("unknown-solver-fork-witness")),
+        ..Options::default()
+    };
+    let results = run_fork_contract("ForkSlotsTest", options, "fork_slots_witness");
+    let found = verdict(&results, "check_no_slot_is_set(uint256)");
+    assert!(matches!(found, Verdict::Fail { .. }), "{found:?}");
+}
+
 #[test]
 fn without_refinement_unfetched_fork_slots_are_a_mismatch() {
     let results = run_fork_slots(0, "fork_slots_unrefined");

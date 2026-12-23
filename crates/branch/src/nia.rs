@@ -43,6 +43,17 @@ pub enum Racer {
     Default,
 }
 
+impl Racer {
+    /// The racer as a query's log line names what decided it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Nlsat => "z3-nlsat",
+            Self::Smt => "z3-smt",
+            Self::Default => "z3-default",
+        }
+    }
+}
+
 pub const RACERS: [Racer; 3] = [Racer::Nlsat, Racer::Smt, Racer::Default];
 
 /// What the race made of a query.

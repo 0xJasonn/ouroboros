@@ -2452,7 +2452,7 @@ fn judge_target(
         judge_by_witness(
             pool,
             path,
-            (failed.condition, options.verbosity),
+            (failed.condition, options.verbosity, options.fork.as_deref()),
             counterexample,
             replay,
         )
@@ -2522,7 +2522,7 @@ fn judge_check(
         judge_by_witness(
             pool,
             path,
-            (failed.condition, options.verbosity),
+            (failed.condition, options.verbosity, options.fork.as_deref()),
             counterexample,
             replay,
         )
@@ -3812,6 +3812,7 @@ fn check_profit(
             logs: Vec::new(),
             trail: None,
             access: None,
+            wraps: Default::default(),
         };
         let (ticket, likely) = if options.profit_max {
             let likely = node.state.witness().map_or(U512::ZERO, |witness| {
@@ -3992,7 +3993,7 @@ fn judge_gain(
     let judged = match judge_by_witness(
         pool,
         path,
-        (gain.above, options.verbosity),
+        (gain.above, options.verbosity, options.fork.as_deref()),
         counterexample,
         replay,
     ) {

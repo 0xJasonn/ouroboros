@@ -133,3 +133,53 @@ contract ValueArgumentTest {
         assert(!escrow.matched());
     }
 }
+
+contract Gate {
+    uint256 internal immutable opened = block.timestamp;
+    bool public passed;
+
+    function pass(uint256 x, int256 y) external payable {
+        if (x > 1000 && y < -1000 && msg.value >= 5000 && block.timestamp >= opened + 3600) {
+            passed = true;
+        }
+    }
+}
+
+/// FAILs at depth 1: pass(x, y) with x above 1000 and y below -1000, at least 5000 wei, an
+/// hour after setUp. The fuzzer's counterexample, shrunk, is that one call at each
+/// threshold: x = 1001, y = -1001, 5000 wei, waiting 3600 seconds and no blocks.
+/// @custom:halmos --invariant-depth 1
+contract ShrinkThresholdsTest {
+    Gate internal gate;
+
+    function setUp() public {
+        gate = new Gate();
+    }
+
+    function invariant_never_passed() public view {
+        assert(!gate.passed());
+    }
+}
+
+contract Tally {
+    uint256 public bumps;
+
+    function bump() external {
+        bumps += 1;
+    }
+}
+
+/// FAILs at depth 2: any two bumps, from any senders. The fuzzer's counterexample, shrunk,
+/// sends both from one sender.
+/// @custom:halmos --invariant-depth 2
+contract ShrinkSendersTest {
+    Tally internal tally;
+
+    function setUp() public {
+        tally = new Tally();
+    }
+
+    function invariant_bumped_once_at_most() public view {
+        assert(tally.bumps() < 2);
+    }
+}

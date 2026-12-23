@@ -58,6 +58,7 @@ const LIMITS: Limits = Limits {
     pivots: 1_000_000,
     branches: 10_000,
     lemmas: 50,
+    arith: u64::MAX,
 };
 
 fn refuted(pool: &ExprPool, conjuncts: &[ExprId]) -> bool {

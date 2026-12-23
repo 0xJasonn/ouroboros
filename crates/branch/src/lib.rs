@@ -88,7 +88,8 @@ pub enum Feasibility {
 /// input doesn't depend on machine load.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Budget {
-    /// Candidate models tried when the witness doesn't satisfy the condition.
+    /// Candidate models tried when the witness doesn't satisfy the condition. With none,
+    /// the constant sweep (`repair::sweep`) is off too.
     pub repairs: u32,
     /// Whether stage 2B, the in-house solver, runs.
     pub exact: bool,
@@ -113,6 +114,10 @@ const EXACT_LIMITS: Limits = Limits {
     pivots: 200_000,
     branches: 2_000,
     lemmas: 16,
+    // Of the Cardano rung's stage-2B queries (`check_cardano_1e12`), those decided needed at
+    // most 1.67M words and those left undecided up to 3.9M; the shadow and profile corpora's
+    // decided queries at most 76k. A cap that keeps every decided one cuts 12% of the work.
+    arith: 2_000_000,
 };
 
 /// The in-house solver's lemma rounds on a query past Z3's caps ([`cuts::beyond_caps`]).
@@ -152,6 +157,9 @@ pub struct Stage2 {
     pub exact_unsat: u64,
     /// Stage 2B's models that hold: the side is feasible.
     pub exact_sat: u64,
+    /// Sides the constant sweep ([`repair::sweep`]) searched: those no refutation before it
+    /// ruled out.
+    pub sweeps: u64,
 }
 
 impl std::ops::AddAssign for Stage2 {
@@ -161,6 +169,7 @@ impl std::ops::AddAssign for Stage2 {
         self.exact += other.exact;
         self.exact_unsat += other.exact_unsat;
         self.exact_sat += other.exact_sat;
+        self.sweeps += other.sweeps;
     }
 }
 
@@ -325,6 +334,16 @@ fn decide(
     } else {
         None
     };
+    // After the refutations above: on a side they rule out, such as the revert of a checked
+    // operation that can't overflow, the sweep would spend its whole budget finding nothing.
+    // On yETH's pool in Vyper, which checks every operation with a branch, the sweep in
+    // their place took 96% of the run.
+    if rest_holds && budget.repairs > 0 {
+        stage2.sweeps += 1;
+        if let Some(model) = repair::sweep(pool, &query, witness) {
+            return Feasibility::Feasible(model);
+        }
+    }
     let bounds = || {
         built.unwrap_or_else(|| match knowledge {
             Some(knowledge) => Bounds::from_knowledge(pool, Some(knowledge)),
@@ -889,36 +908,34 @@ pub fn bisection_candidate(pool: &ExprPool, conjuncts: &[ExprId]) -> Option<(Exp
 /// with two values, such as TickMath v4's first factor, `1 << 128` or a constant by bit 0,
 /// has no range or bits that keep its lower bound. At most `passes` pieces; a piece of one
 /// value stage 1 still allows ends the search with that value, which may be feasible.
+///
+/// With no term tested bit by bit, a variable that a divisor reaching zero depends on is split
+/// by range instead ([`divided_variable`]).
 fn bisect(pool: &ExprPool, knowledge: &Knowledge, passes: usize) -> Bisection {
     let ids = knowledge.nodes();
-    let mut tests: FxHashMap<ExprId, (usize, U256)> = FxHashMap::default();
-    for &id in ids {
-        if let Node::Bin(BinOp::And, a, b) = *pool.node(id) {
-            let (term, mask) = match (pool.const_value(a), pool.const_value(b)) {
-                (Some(mask), None) => (b, mask),
-                (None, Some(mask)) => (a, mask),
-                (Some(_), Some(_)) | (None, None) => continue,
-            };
-            if mask.count_ones() == 1 {
-                let (count, bits) = tests.entry(term).or_default();
-                *count += 1;
-                *bits |= mask;
-            }
-        }
+    let bits = bit_tested(pool, ids);
+    // Most checks have neither, and the forward pass would be spent for nothing.
+    let divides = || {
+        ids.iter().any(|&id| {
+            matches!(
+                pool.node(id),
+                Node::Bin(BinOp::Div | BinOp::Mod | BinOp::SDiv | BinOp::SMod, _, _)
+            )
+        })
+    };
+    if bits.is_none() && !divides() {
+        return Bisection::Open;
     }
-    // The most tests, then the smallest ID, so the same query picks the same term.
-    let Some((term, (_, tested))) = tests
-        .into_iter()
-        .filter(|&(_, (count, _))| count >= 2)
-        .min_by_key(|&(term, (count, _))| (std::cmp::Reverse(count), term))
+    let Some(base) = forward(pool, knowledge) else {
+        return Bisection::Refuted;
+    };
+    let Some((term, tested)) =
+        bits.or_else(|| divided_variable(pool, ids, &base).map(|term| (term, None)))
     else {
         return Bisection::Open;
     };
     let (Ok(at), Some(width)) = (ids.binary_search(&term), width_of(pool, term)) else {
         return Bisection::Open;
-    };
-    let Some(base) = forward(pool, knowledge) else {
-        return Bisection::Refuted;
     };
     let Some(AbsValue::Bv(range)) = base.get(at).copied() else {
         return Bisection::Open;
@@ -942,10 +959,12 @@ fn bisect(pool: &ExprPool, knowledge: &Knowledge, passes: usize) -> Bisection {
         if lo == hi {
             return Bisection::Candidate(term, lo);
         }
+        let tested = tested.unwrap_or(U256::ZERO);
         // Every bit test of the term is decided in this piece and none contradicts: splitting
         // the bits nothing tests rarely changes that, and on WidthTest's 256-bit terms it took
-        // all 256 passes on each of 12,261 checks, finding nothing.
-        if tested & !(piece.ones | piece.zeros) == U256::ZERO {
+        // all 256 passes on each of 12,261 checks, finding nothing. A divided variable has no
+        // bit tests, and splits until the passes run out.
+        if tested != U256::ZERO && tested & !(piece.ones | piece.zeros) == U256::ZERO {
             return Bisection::Open;
         }
         // `lo` has a 0 and `hi` a 1 at the highest bit where they differ.
@@ -971,6 +990,60 @@ fn bisect(pool: &ExprPool, knowledge: &Knowledge, passes: usize) -> Bisection {
         work.extend([halves.1, halves.0].into_iter().flatten());
     }
     Bisection::Refuted
+}
+
+/// The term most often tested bit by bit, at least twice, and the bits tested: the most tests,
+/// then the smallest ID, so the same query picks the same term.
+fn bit_tested(pool: &ExprPool, ids: &[ExprId]) -> Option<(ExprId, Option<U256>)> {
+    let mut tests: FxHashMap<ExprId, (usize, U256)> = FxHashMap::default();
+    for &id in ids {
+        if let Node::Bin(BinOp::And, a, b) = *pool.node(id) {
+            let (term, mask) = match (pool.const_value(a), pool.const_value(b)) {
+                (Some(mask), None) => (b, mask),
+                (None, Some(mask)) => (a, mask),
+                (Some(_), Some(_)) | (None, None) => continue,
+            };
+            if mask.count_ones() == 1 {
+                let (count, bits) = tests.entry(term).or_default();
+                *count += 1;
+                *bits |= mask;
+            }
+        }
+    }
+    tests
+        .into_iter()
+        .filter(|&(_, (count, _))| count >= 2)
+        .min_by_key(|&(term, (count, _))| (std::cmp::Reverse(count), term))
+        .map(|(term, (_, tested))| (term, Some(tested)))
+}
+
+/// A variable that the divisor of a division depends on, where stage 1 lets that divisor be
+/// zero: the first such division's variable with the smallest ID. A quotient by a divisor
+/// that can be zero, or that crosses zero for a signed division, can be anything, and a
+/// signed divisor that crosses zero has 0 in its unsigned hull. Split by range, each piece of
+/// the variable away from the divisor's roots leaves the divisor one sign, where the quotient
+/// keeps a tight range: `get_y`'s `b = K / x - c` crosses zero at one balance.
+fn divided_variable(pool: &ExprPool, ids: &[ExprId], base: &[AbsValue]) -> Option<ExprId> {
+    ids.iter().find_map(|&id| {
+        let Node::Bin(BinOp::Div | BinOp::Mod | BinOp::SDiv | BinOp::SMod, _, divisor) =
+            *pool.node(id)
+        else {
+            return None;
+        };
+        let at = ids.binary_search(&divisor).ok()?;
+        let Some(AbsValue::Bv(range)) = base.get(at) else {
+            return None;
+        };
+        if range.lo != U256::ZERO || range.singleton().is_some() {
+            return None;
+        }
+        pool.reachable_all(&[divisor])
+            .into_iter()
+            .filter(|&leaf| {
+                matches!(pool.node(leaf), Node::Var(_)) && ids.binary_search(&leaf).is_ok()
+            })
+            .min()
+    })
 }
 
 /// Meets a node's computed value with what the facts say about its class: its truth and

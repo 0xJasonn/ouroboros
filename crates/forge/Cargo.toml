@@ -30,6 +30,8 @@ inferno = { version = "0.12.8", default-features = false }
 libyaml-safer = "0.3.0"
 # Finds an artifact's AST to cut it out before parsing; already built for serde_json and regex.
 memchr = "2.8.4"
+# Shadow exact arithmetic's errors are its exact rationals (`shadow.rs`).
+ouroboros-arith = { path = "../arith" }
 ouroboros-branch = { path = "../branch" }
 # Counterexamples are replayed on the concrete interpreter.
 ouroboros-concrete = { path = "../concrete" }

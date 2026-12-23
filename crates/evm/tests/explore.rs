@@ -182,6 +182,47 @@ fn stage_2b_drops_a_side_with_a_product_that_stage_1_cannot() {
     assert_eq!(exploration.branches.infeasible, 1);
 }
 
+/// CALLVALUE DUP1 MUL PUSH1 2 EQ ISZERO PUSH1 11 JUMPI INVALID, and at 11: JUMPDEST STOP. The
+/// side that jumps, `x·x ≠ 2`, has a witness; the side that falls through, `x·x = 2`, only
+/// stage 2B refutes.
+const UNLESS_A_SQUARE_IS_TWO: [u8; 13] = [
+    0x34, 0x80, 0x02, 0x60, 0x02, 0x14, 0x15, 0x60, 0x0b, 0x57, 0xfe, 0x5b, 0x00,
+];
+
+/// The side the cheap stages leave open waits, unchecked, behind the side with a witness,
+/// though depth-first order runs it first: stopped at the first path to end, the exploration
+/// never pays stage 2B for it. Followed to the end, stage 2B drops it. Without
+/// [`Config::defer_unwitnessed`], depth-first order checks it at the fork.
+#[test]
+fn a_side_left_to_stage_2b_waits_behind_one_with_a_witness() {
+    let (_, all) = explored(&UNLESS_A_SQUARE_IS_TWO);
+    assert_eq!(outcomes(&all), [Outcome::Halted(Halt::Stop)]);
+    assert_eq!(all.branches.infeasible, 1);
+    let first = |config: &Config| {
+        let mut pool = ExprPool::new();
+        let env = Env::default();
+        let state = State::new(&mut pool, &Program::decode(&UNLESS_A_SQUARE_IS_TWO), &env);
+        explore_tx_until(
+            &mut pool,
+            &state,
+            &TxInput::new(&env),
+            config,
+            &NoArtifacts,
+            &mut |_, paths| !paths.is_empty(),
+        )
+    };
+    let stopped = first(&Config::default());
+    assert_eq!(outcomes(&stopped), [Outcome::Halted(Halt::Stop)]);
+    assert_eq!(stopped.branches.infeasible, 0, "{:?}", stopped.branches);
+    assert_eq!(stopped.branches.stage2.exact, 0, "{:?}", stopped.branches);
+    let in_order = first(&Config {
+        defer_unwitnessed: false,
+        ..Config::default()
+    });
+    assert_eq!(outcomes(&in_order), [Outcome::Halted(Halt::Stop)]);
+    assert_eq!(in_order.branches.infeasible, 1, "{:?}", in_order.branches);
+}
+
 #[test]
 fn a_side_the_checker_cant_decide_is_explored_without_a_witness() {
     // No square is 2 mod 2^256, but stage 1 can't prove that, and stage 2B is off.

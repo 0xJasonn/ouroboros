@@ -36,6 +36,9 @@ pub struct Chimera {
     /// The prefixes of functions that return a bool which must be `true`, as in property
     /// mode. They are checked at every state, not called as targets.
     pub property_prefixes: Vec<String>,
+    /// The prefixes of functions that return an `int256` to maximize, as in Echidna's
+    /// optimization mode.
+    pub objective_prefixes: Vec<String>,
     /// Prefixes whose functions are never targets.
     pub excluded_prefixes: Vec<String>,
     /// Whether view and pure functions are targets too.
@@ -250,6 +253,7 @@ impl Default for Chimera {
             source: None,
             assertions: false,
             property_prefixes: vec![String::from("echidna_")],
+            objective_prefixes: Vec::new(),
             excluded_prefixes: vec![String::from("echidna_")],
             view_targets: true,
             filter: (Vec::new(), true),
@@ -524,9 +528,15 @@ pub fn echidna_config(text: &str) -> Result<Chimera, String> {
             config.property_prefixes = vec![prefix.clone()];
             config.revert_prefixes = vec![format!("{prefix}revert_")];
         }
+        "optimization" => {
+            config.objective_prefixes = vec![prefix.clone()];
+            config.property_prefixes = Vec::new();
+            config.revert_prefixes = Vec::new();
+        }
         other => {
             return Err(format!(
-                "testMode `{other}` isn't supported: only assertion and property are"
+                "testMode `{other}` isn't supported: only assertion, property and \
+                 optimization are"
             ));
         }
     }
@@ -737,8 +747,9 @@ pub fn medusa_config(text: &str) -> Result<Chimera, String> {
         }
     };
     let property_prefixes = prefixes(property, "property_")?;
+    let objective_prefixes = prefixes(optimization, "optimize_")?;
     let mut excluded_prefixes = property_prefixes.clone();
-    excluded_prefixes.extend(prefixes(optimization, "optimize_")?);
+    excluded_prefixes.extend(objective_prefixes.iter().cloned());
     let one = U256::from(1u8);
     let mut config = Chimera {
         start: StartBlock::FORGE,
@@ -746,6 +757,11 @@ pub fn medusa_config(text: &str) -> Result<Chimera, String> {
         assertions: enabled(assertion, false),
         property_prefixes: if enabled(property, true) {
             property_prefixes
+        } else {
+            Vec::new()
+        },
+        objective_prefixes: if enabled(optimization, true) {
+            objective_prefixes
         } else {
             Vec::new()
         },
@@ -1014,6 +1030,12 @@ shrinkLimit: 100000
         assert_eq!(config.property_prefixes, ["crytic_"]);
         assert_eq!(config.revert_prefixes, ["crytic_revert_"]);
         assert_eq!(config.excluded_prefixes, ["crytic_"]);
+        assert_eq!(config.objective_prefixes, [] as [String; 0]);
+        let maximized = echidna_config("testMode: optimization\nprefix: gain_").unwrap();
+        assert_eq!(maximized.objective_prefixes, ["gain_"]);
+        assert_eq!(maximized.property_prefixes, [] as [String; 0]);
+        assert_eq!(maximized.excluded_prefixes, ["gain_"]);
+        assert!(!maximized.assertions);
         assert_eq!(
             config.property_sender,
             address!("0x0000000000000000000000000000000000010000")
@@ -1025,10 +1047,7 @@ shrinkLimit: 100000
     #[test]
     fn unsupported_echidna_settings_are_errors() {
         for (text, error) in [
-            (
-                "testMode: optimization",
-                "testMode `optimization` isn't supported",
-            ),
+            ("testMode: overflow", "testMode `overflow` isn't supported"),
             ("sender: 0x10000", "`sender` isn't a list"),
             (
                 "balanceAddr: 1.5",
@@ -1212,6 +1231,11 @@ shrinkLimit: 100000
         assert!(config.assertions);
         assert_eq!(config.property_prefixes, ["echidna_"]);
         assert_eq!(config.excluded_prefixes, ["echidna_", "optimize_"]);
+        // `optimizationTesting` is off in this file; Medusa has it on by default.
+        assert_eq!(config.objective_prefixes, [] as [String; 0]);
+        let bare = r#"{"fuzzing": {"targetContracts": ["CryticTester"]}}"#;
+        let maximized = medusa_config(bare).unwrap();
+        assert_eq!(maximized.objective_prefixes, ["optimize_"]);
         assert!(config.view_targets);
         assert_eq!(
             config.tester,

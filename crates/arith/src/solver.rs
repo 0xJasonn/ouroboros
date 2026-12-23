@@ -53,6 +53,8 @@ pub struct Limits {
     /// Rounds of theory lemmas: bounds the rows imply, and refinements of products the model
     /// got wrong.
     pub lemmas: u64,
+    /// Big-number arithmetic, in 64-bit words of the operands ([`crate::rat_work`]).
+    pub arith: u64,
 }
 
 /// Work done by a solver so far.
@@ -62,6 +64,7 @@ pub struct Work {
     pub pivots: u64,
     pub branches: u64,
     pub lemmas: u64,
+    pub arith: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,14 +88,21 @@ struct Meter {
     pivots: Cell<u64>,
     branches: Cell<u64>,
     lemmas: Cell<u64>,
+    /// [`crate::rat_work`] when the solver was made.
+    arith_start: u64,
 }
 
 impl Meter {
+    fn arith(&self) -> u64 {
+        crate::rat_work().saturating_sub(self.arith_start)
+    }
+
     fn exceeded(&self) -> bool {
         self.conflicts.get() > self.limits.conflicts
             || self.pivots.get() > self.limits.pivots
             || self.branches.get() > self.limits.branches
             || self.lemmas.get() > self.limits.lemmas
+            || self.arith() > self.limits.arith
     }
 }
 
@@ -139,6 +149,7 @@ impl Solver {
             pivots: Cell::new(0),
             branches: Cell::new(0),
             lemmas: Cell::new(0),
+            arith_start: crate::rat_work(),
         });
         let mut sat = platsat::Solver::new(SolverOpts::default(), Budget(Rc::clone(&meter)));
         let true_lit = Lit::new(sat.new_var_default(), true);
@@ -397,6 +408,7 @@ impl Solver {
             pivots: self.meter.pivots.get(),
             branches: self.meter.branches.get(),
             lemmas: self.meter.lemmas.get(),
+            arith: self.meter.arith(),
         }
     }
 }
@@ -2399,6 +2411,7 @@ mod tests {
             pivots: 10_000,
             branches: 100,
             lemmas: 100,
+            arith: u64::MAX,
         });
         let (u, v, w) = (
             solver.new_var(true),

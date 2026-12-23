@@ -37,7 +37,7 @@ mod storage;
 mod trail;
 mod word;
 
-pub use access::{Access, Branch, Comparison, Relation, Slot};
+pub use access::{Access, Branch, Comparison, Relation, Slot, Wrap, Wraps};
 pub use blocks::{Blocks, End, Target};
 pub use dependence::{Class, Dependence, Vertex};
 pub use entries::{Dispatch, Entry, EntryKind, JumpTable, Stuck as DispatchStuck, dispatch};

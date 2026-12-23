@@ -12,7 +12,7 @@ use imbl::{OrdMap, OrdSet, Vector};
 use ouroboros_branch::{Budget, Feasibility, PathIndex, Stage2};
 use ouroboros_expr::{
     ACCOUNT_ID_PREFIX, BinOp, Evaluator, ExprId, ExprPool, Model, Node, PoolId, Sort, Value, VarId,
-    Width,
+    Width, evm,
 };
 use rustc_hash::FxHashMap;
 
@@ -34,7 +34,7 @@ mod record;
 mod snapshot;
 mod split;
 
-use crate::access::{Access, Branch, Comparison, Relation, Slot};
+use crate::access::{Access, Branch, Comparison, Relation, Slot, Wrap, Wraps};
 use crate::alias;
 use crate::calldata::{CallInput, padded};
 use crate::calldata::{as_array, byte_array};
@@ -139,6 +139,13 @@ pub struct Config {
     /// again goes on as one path, each differing word an `ite` on the condition (see
     /// `Machine::merged_diamond`).
     pub merge_diamonds: bool,
+    /// Which unchecked arithmetic each path's [`Path::wraps`] records, or none.
+    pub wraps: Option<Wraps>,
+    /// Whether a side the branch checker's cheap stages leave open waits, unchecked, behind
+    /// the paths that have a witness, and runs its exact stage only once it is next. A search
+    /// that stops at its first path of some kind finds the easy ones first, and the exact
+    /// stage never runs on a side the search ends before.
+    pub defer_unwitnessed: bool,
 }
 
 impl Config {
@@ -171,6 +178,8 @@ impl Default for Config {
             isolate: false,
             hardfork: Hardfork::default(),
             merge_diamonds: true,
+            defer_unwitnessed: true,
+            wraps: None,
         }
     }
 }
@@ -332,6 +341,11 @@ pub struct Path {
     /// The storage the path read and wrote and its `JUMPI`s, when [`Config::access`] asks
     /// for it.
     pub access: Option<Access>,
+    /// Each `ADD`, `SUB` or `MUL` that may wrap, when [`Config::wraps`] asks for them, in
+    /// order, each with the condition under which it does. A failed call's are dropped: a
+    /// checked operation's wrap reverts, and a call that reverted, caught or not, wrapped
+    /// nothing the path kept. One on a side of a merged diamond holds only on that side.
+    pub wraps: Vector<Wrap>,
 }
 
 /// The chain between transactions: every account, the block, and what a path assumed to
@@ -1328,9 +1342,19 @@ pub fn explore_tx_until(
     let mut followed = 1;
     let mut reported = 0;
     let mut models = config.model_queries;
-    while let Some(mut machine) = pending.pop() {
+    // Paths whose last side the branch checker left without a witness wait until every path
+    // with one has run: as forge --symbolic parks its hard branches, the cheap paths first.
+    let mut parked = Vec::new();
+    while let Some(mut machine) = pending.pop().or_else(|| parked.pop()) {
+        if config.defer_unwitnessed && machine.witness.is_none() && !pending.is_empty() {
+            parked.push(machine);
+            continue;
+        }
         if stop(pool, &paths) {
             break;
+        }
+        if !machine.settle(pool, config, &mut branches, &mut recorded) {
+            continue;
         }
         crate::progress::update(paths.len() - reported, pending.len() + 1);
         reported = paths.len();
@@ -1469,11 +1493,18 @@ pub fn explore_tx_until(
         let not_taken = well_sorted(pool.not(taken));
         let site = (machine.frame.call.account, pc);
         let head = machine.frame.loop_head(pc);
-        let mut bounded = |side: Option<Machine>, which| {
+        let mut bounded = |pool: &mut ExprPool,
+                           side: Option<Machine>,
+                           which,
+                           branches: &mut Branches,
+                           recorded: &mut Sides| {
             let mut side = side?;
             if side.frame.follow(&head, which, config.loop_bound) {
                 Some(side)
             } else {
+                if !side.settle(pool, config, branches, recorded) {
+                    return None;
+                }
                 paths.push(side.finish(Outcome::Stuck(Stuck {
                     pc,
                     reason: StuckReason::LoopBound,
@@ -1482,10 +1513,24 @@ pub fn explore_tx_until(
             }
         };
         let mut decided = Branches::default();
-        let jumped = machine.side(pool, config, pc, taken, &mut decided, &mut recorded);
-        let jumped = bounded(jumped, Side::Jumped);
-        let fell_through = machine.side(pool, config, pc, not_taken, &mut decided, &mut recorded);
-        let fell_through = bounded(fell_through, Side::FellThrough);
+        let jumped = machine.side_with(pool, config, pc, taken, &mut decided, &mut recorded, true);
+        let jumped = bounded(pool, jumped, Side::Jumped, &mut decided, &mut recorded);
+        let fell_through = machine.side_with(
+            pool,
+            config,
+            pc,
+            not_taken,
+            &mut decided,
+            &mut recorded,
+            true,
+        );
+        let fell_through = bounded(
+            pool,
+            fell_through,
+            Side::FellThrough,
+            &mut decided,
+            &mut recorded,
+        );
         branches += decided;
         let fork = forks.entry(site).or_insert_with(Fork::default);
         fork.both += u64::from(jumped.is_some() && fell_through.is_some());
@@ -1493,6 +1538,9 @@ pub fn explore_tx_until(
         if let Some(mut jumped) = jumped {
             jumped.branched(pc, true);
             if followed >= config.path_limit && fell_through.is_some() {
+                if !jumped.settle(pool, config, &mut branches, &mut recorded) {
+                    continue;
+                }
                 paths.push(jumped.finish(Outcome::Stuck(Stuck {
                     pc,
                     reason: StuckReason::PathLimit,
@@ -1506,6 +1554,7 @@ pub fn explore_tx_until(
                         jumped.frame.index = index;
                         pending.push(jumped);
                     }
+                    Err(_) if !jumped.settle(pool, config, &mut branches, &mut recorded) => {}
                     // An invalid jump, with no revert data to judge.
                     Err(Exit::Halt(halt)) => match jumped.end_frame(pool, config, halt) {
                         Some(outcome) => paths.push(jumped.finish(outcome)),
@@ -1604,9 +1653,11 @@ fn start(
             witness,
             verified,
             hint,
+            unchecked: None,
             size_splits: OrdMap::new(),
             trail: config.trail.then(Trail::new),
             access: config.access.then(Access::default),
+            wraps: Vector::new(),
             hardfork: config.hardfork,
             fork: fork.cloned(),
         }),
@@ -1622,6 +1673,7 @@ fn start(
             logs: Vec::new(),
             trail: None,
             access: None,
+            wraps: Vector::new(),
         }),
     }
 }
@@ -2346,9 +2398,9 @@ struct Caller {
     logs: Vector<Log>,
     /// Where `recordLogs`'s logs stood at the call, taken back to if it fails.
     recorded: record::LogMark,
-    /// The writes [`Machine::access`] had recorded at the call, which a failed one leaves
-    /// as they were.
-    writes: Option<Vector<Slot>>,
+    /// The writes [`Machine::access`] and the wraps [`Machine::wraps`] had recorded at the
+    /// call, which a failed one leaves as they were.
+    writes: (Option<Vector<Slot>>, Vector<Wrap>),
     /// [`Machine::enables`] at the call.
     enables: u32,
     /// Whether the call runs as a transaction of its own: see [`Config::isolate`].
@@ -2992,11 +3044,17 @@ struct Machine {
     verified: usize,
     /// The last witness, once `witness` is gone (see `State::hint`'s field).
     hint: Option<Model>,
+    /// Whether the side the path last took awaits stage 2B: the cheap stages left it
+    /// open, and the in-house solver runs once the path comes off the parked list
+    /// ([`Machine::settle`]).
+    unchecked: Option<Pc>,
     /// How many times the path has split each size that must be concrete, on its witness's
     /// value and on the smallest values ([`Config::size_values`]).
     size_splits: OrdMap<ExprId, SizeSplits>,
     trail: Option<Trail>,
     access: Option<Access>,
+    /// [`Path::wraps`].
+    wraps: Vector<Wrap>,
     /// [`Config::hardfork`].
     hardfork: Hardfork,
     /// [`Host::fork`]: where accounts and slots the world doesn't hold come from.
@@ -3279,7 +3337,7 @@ impl Machine {
         // recorded, so the sides run on the machine itself and a failed attempt puts back
         // just these.
         let (index, steps, created) = (self.frame.index, self.steps, self.created.clone());
-        let stack = self.frame.stack.clone();
+        let (stack, wraps) = (self.frame.stack.clone(), self.wraps.clone());
         let merged = self
             .merge_sides(pool, program, config, host, (taken, to, join), assumed)
             .is_some();
@@ -3288,6 +3346,7 @@ impl Machine {
             self.frame.index = index;
             self.steps = steps;
             self.created = created;
+            self.wraps = wraps;
         }
         merged
     }
@@ -3309,16 +3368,20 @@ impl Machine {
         let not_taken = pool.not(taken).ok()?;
         self.frame.index += 1;
         assumed.push(not_taken);
+        let before = self.wraps.len();
         let ran = self.run_side(pool, program, config, host, join, assumed);
         assumed.pop();
         ran?;
+        self.wraps_on(pool, not_taken, before)?;
         let fell_through = std::mem::replace(&mut self.frame.stack, stack);
         self.frame.index = to;
         self.steps = steps;
         assumed.push(taken);
+        let before = self.wraps.len();
         let ran = self.run_side(pool, program, config, host, join, assumed);
         assumed.pop();
         ran?;
+        self.wraps_on(pool, taken, before)?;
         if self.frame.stack.len() != fell_through.len() {
             return None;
         }
@@ -3331,6 +3394,17 @@ impl Machine {
                 }
                 *word = merged_word(pool, taken, *word, *other);
             }
+        }
+        Some(())
+    }
+
+    /// The wraps a side of [`Machine::merged_diamond`] recorded, from `from` on, made to hold
+    /// only where the side runs, under `side`.
+    fn wraps_on(&mut self, pool: &mut ExprPool, side: ExprId, from: usize) -> Option<()> {
+        for at in from..self.wraps.len() {
+            let wrap = self.wraps.get_mut(at)?;
+            wrap.cond = pool.and(side, wrap.cond).ok()?;
+            wrap.other = pool.and(side, wrap.other).ok()?;
         }
         Some(())
     }
@@ -3520,9 +3594,11 @@ impl Machine {
                 }
                 self.world = caller.world;
                 self.logs = caller.logs;
-                if let (Some(access), Some(writes)) = (&mut self.access, caller.writes) {
+                let (writes, wraps) = caller.writes;
+                if let (Some(access), Some(writes)) = (&mut self.access, writes) {
                     access.writes = writes;
                 }
+                self.wraps = wraps;
                 // The frame that accessed storage reverts with the callback's data.
                 self.halting = Some(Halt::Revert(data));
             }
@@ -3621,9 +3697,11 @@ impl Machine {
                 self.world = caller.world;
                 self.logs = caller.logs;
                 self.records.fail(caller.recorded);
-                if let (Some(access), Some(writes)) = (&mut self.access, caller.writes) {
+                let (writes, wraps) = caller.writes;
+                if let (Some(access), Some(writes)) = (&mut self.access, writes) {
                     access.writes = writes;
                 }
+                self.wraps = wraps;
                 // `executeFromHere` returns whatever the call it made did.
                 let executed = matches!(caller.resume, Resume::Execute);
                 Word::Concrete(U256::from(u8::from(executed)))
@@ -3837,6 +3915,25 @@ impl Machine {
         branches: &mut Branches,
         sides: &mut Sides,
     ) -> Option<Self> {
+        self.side_with(pool, config, at, cond, branches, sides, false)
+    }
+
+    /// [`Machine::side`], leaving stage 2B for later when `defer` is set: a side the cheap
+    /// stages leave open comes back unchecked, for [`Machine::settle`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the side's state, passed down once"
+    )]
+    fn side_with(
+        &mut self,
+        pool: &mut ExprPool,
+        config: &Config,
+        at: Pc,
+        cond: ExprId,
+        branches: &mut Branches,
+        sides: &mut Sides,
+        defer: bool,
+    ) -> Option<Self> {
         // As KLEE does with its seeds: the witness satisfies the first `verified`
         // constraints, so it decides the side from `cond` and the rest alone, on the
         // constraints as they are, before the checker's substitution.
@@ -3860,12 +3957,17 @@ impl Machine {
             .as_ref()
             .or(self.hint.as_ref())
             .unwrap_or(&fallback);
+        let defer = defer && config.defer_unwitnessed && config.branch_budget.exact;
+        let budget = Budget {
+            exact: config.branch_budget.exact && !defer,
+            ..config.branch_budget
+        };
         let witness = match ouroboros_branch::check_indexed(
             pool,
             &self.index,
             witness,
             cond,
-            config.branch_budget,
+            budget,
             &mut branches.stage2,
         ) {
             Feasibility::Infeasible => {
@@ -3879,6 +3981,7 @@ impl Machine {
                 branches.feasible += 1;
                 Some(model)
             }
+            Feasibility::Inconclusive if defer => None,
             Feasibility::Inconclusive => {
                 branches.inconclusive += 1;
                 if config.record_inconclusive {
@@ -3904,10 +4007,61 @@ impl Machine {
             side.hint = Some(kept.clone());
         }
         self.witness = kept;
+        side.unchecked = (defer && witness.is_none()).then_some(at);
         side.witness = witness;
         side.verified = 0;
         side.pin(pool, cond);
         Some(side)
+    }
+
+    /// Runs the check [`Machine::side_with`] deferred, on the path's last constraint, with
+    /// stage 2B: false where the side is infeasible after all.
+    fn settle(
+        &mut self,
+        pool: &mut ExprPool,
+        config: &Config,
+        branches: &mut Branches,
+        sides: &mut Sides,
+    ) -> bool {
+        let Some(at) = self.unchecked.take() else {
+            return true;
+        };
+        let Some((&cond, _)) = self.constraints.split_last() else {
+            return true;
+        };
+        let fallback = Model::new();
+        let hint = self.hint.as_ref().unwrap_or(&fallback);
+        match ouroboros_branch::check_indexed(
+            pool,
+            &self.index,
+            hint,
+            cond,
+            config.branch_budget,
+            &mut branches.stage2,
+        ) {
+            Feasibility::Infeasible => {
+                branches.infeasible += 1;
+                sides.infeasible.push(self.constraints.clone());
+                false
+            }
+            Feasibility::Feasible(model) => {
+                branches.feasible += 1;
+                self.witness = Some(model);
+                self.hint = None;
+                true
+            }
+            Feasibility::Inconclusive => {
+                branches.inconclusive += 1;
+                if config.record_inconclusive {
+                    sides.inconclusive.push(Inconclusive {
+                        account: self.frame.call.account,
+                        pc: at,
+                        side: self.constraints.clone(),
+                    });
+                }
+                true
+            }
+        }
     }
 
     /// After the path takes `cond`: a term `cond` equates with a constant is that constant
@@ -4001,6 +4155,7 @@ impl Machine {
             }
             access
         });
+        let wraps = if succeeded { self.wraps } else { Vector::new() };
         world.transient = OrdMap::new();
         world.warm = arbitrary::Warm::default();
         world.end_tx();
@@ -4033,6 +4188,7 @@ impl Machine {
             logs,
             trail: self.trail,
             access,
+            wraps,
         }
     }
 
@@ -4170,6 +4326,46 @@ impl Machine {
         let a = self.pop()?;
         let b = self.pop()?;
         self.push(word::bin(pool, op, a, b))?;
+        Ok(Next::Continue)
+    }
+
+    /// `ADD`, `SUB` or `MUL` at `pc`, recording when it may wrap as `wraps` reads wrapping
+    /// ([`Access::wraps`]).
+    fn arithmetic(
+        &mut self,
+        pool: &mut ExprPool,
+        op: BinOp,
+        wraps: Option<Wraps>,
+        pc: Pc,
+    ) -> Result<Next, Exit> {
+        let a = self.pop()?;
+        let b = self.pop()?;
+        let result = word::bin(pool, op, a, b);
+        if let Some(wraps) = wraps {
+            let other = match wraps {
+                Wraps::Unsigned => Wraps::Signed,
+                Wraps::Signed => Wraps::Unsigned,
+            };
+            let (op, a, b) = as_written(op, a, b);
+            let (cond, other) = if let (Word::Concrete(x), Word::Concrete(y)) = (a, b) {
+                let cond = evm::wraps(wraps == Wraps::Signed, op, x, y);
+                let other = evm::wraps(other == Wraps::Signed, op, x, y);
+                (pool.bool_const(cond), pool.bool_const(other))
+            } else {
+                let cond = word::wraps(pool, wraps, op, (a, b), result);
+                (cond, word::wraps(pool, other, op, (a, b), result))
+            };
+            if pool.bool_value(cond) != Some(false) {
+                self.wraps.push_back(Wrap {
+                    code: self.frame.call.code,
+                    pc,
+                    op,
+                    cond,
+                    other,
+                });
+            }
+        }
+        self.push(result)?;
         Ok(Next::Continue)
     }
 
@@ -5260,7 +5456,10 @@ impl Machine {
             world,
             logs: self.logs.clone(),
             recorded: self.records.mark(),
-            writes: self.access.as_ref().map(|access| access.writes.clone()),
+            writes: (
+                self.access.as_ref().map(|access| access.writes.clone()),
+                self.wraps.clone(),
+            ),
             enables: self.enables,
             isolated,
         }));
@@ -5547,9 +5746,14 @@ impl Machine {
         }
         match &instr.op {
             Opcode::Stop => Err(Exit::Halt(Halt::Stop)),
-            Opcode::Add => self.binary(pool, BinOp::Add),
-            Opcode::Mul => self.binary(pool, BinOp::Mul),
-            Opcode::Sub => self.binary(pool, BinOp::Sub),
+            Opcode::Add => self.arithmetic(pool, BinOp::Add, config.wraps, instr.pc),
+            Opcode::Mul => self.arithmetic(pool, BinOp::Mul, config.wraps, instr.pc),
+            Opcode::Sub => {
+                let wraps = config
+                    .wraps
+                    .filter(|_| !compared(program, self.frame.index));
+                self.arithmetic(pool, BinOp::Sub, wraps, instr.pc)
+            }
             Opcode::Div => self.divide(pool),
             Opcode::SDiv => self.binary(pool, BinOp::SDiv),
             Opcode::Mod => self.modulo(pool),
@@ -6087,8 +6291,8 @@ fn blob_hash(pool: &mut ExprPool, hashes: &[Word], index: Word) -> Word {
 }
 
 const _: () = assert!(
-    size_of::<Machine>() == 2800,
-    "a machine is 2800 bytes, copied at every fork"
+    size_of::<Machine>() == 2880,
+    "a machine is 2880 bytes, copied at every fork"
 );
 
 const _: () = assert!(
@@ -6102,8 +6306,8 @@ const _: () = assert!(
 );
 
 const _: () = assert!(
-    size_of::<Caller>() == 1192,
-    "a caller is 1192 bytes, held behind an Rc on the call stack"
+    size_of::<Caller>() == 1256,
+    "a caller is 1256 bytes, held behind an Rc on the call stack"
 );
 
 const _: () = assert!(
@@ -6139,6 +6343,42 @@ fn harness_entry(pool: &mut ExprPool, input: &[Byte], selectors: &[[u8; 4]]) -> 
         any = well_sorted(pool.or(any, same));
     }
     Some(any)
+}
+
+/// Whether the instruction after `index` only tests the `SUB` at `index` for zero: solc
+/// compiles `a != b` in a branch as `a - b` and a `JUMPI` on it, so its wrap is no
+/// arithmetic.
+fn compared(program: &Program, index: usize) -> bool {
+    let ops = |at: usize| program.instrs().get(at).map(|instr| &instr.op);
+    matches!(
+        (ops(index + 1), ops(index + 2)),
+        (Some(Opcode::IsZero | Opcode::JumpI), _)
+            | (
+                Some(Opcode::Push { size: _, value: _ }),
+                Some(Opcode::JumpI)
+            )
+    )
+}
+
+/// `ADD`, `SUB` or `MUL` on `a`, the top of the stack, and `b` as the source most likely wrote
+/// it: compilers write `x - k` as `x + -k`, an `ADD` that wraps as unsigned words exactly when
+/// the subtraction doesn't, so an `ADD` of such a constant ([`evm::negated_addend`]) is read
+/// as the `SUB`. The same result either way; only which wrap it has differs.
+fn as_written(op: BinOp, a: Word, b: Word) -> (BinOp, Word, Word) {
+    let negated = |word| match word {
+        Word::Concrete(c) => evm::negated_addend(c),
+        Word::Symbolic(_) => None,
+    };
+    if op != BinOp::Add {
+        return (op, a, b);
+    }
+    if let Some(k) = negated(b) {
+        (BinOp::Sub, a, Word::Concrete(k))
+    } else if let Some(k) = negated(a) {
+        (BinOp::Sub, b, Word::Concrete(k))
+    } else {
+        (op, a, b)
+    }
 }
 
 #[cfg(test)]

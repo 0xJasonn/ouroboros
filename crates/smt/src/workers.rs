@@ -176,6 +176,8 @@ struct Race {
     leader: usize,
     /// When the leader started.
     started: Option<Instant>,
+    /// When it was decided.
+    ended: Option<Instant>,
     /// [`delay`] for the query's class.
     delay: Duration,
     /// Whether a consumer asked for it.
@@ -372,12 +374,20 @@ impl Workers {
     ) -> Result<Decided, SolverError> {
         let query = Arc::new(query);
         let mut queue = lock(&self.shared.queue);
+        let asked = Instant::now();
+        let mut ahead = Duration::ZERO;
         match queue.races.get_mut(&query) {
             None => {
                 queue.lookups.missed += 1;
                 add(&mut queue, &query, true, then.map(Arc::new));
             }
             Some(race) => {
+                if let Some(started) = race.started {
+                    ahead = race
+                        .ended
+                        .unwrap_or(asked)
+                        .saturating_duration_since(started);
+                }
                 race.wanted = true;
                 race.tickets = race.tickets.saturating_sub(1);
                 if race.started.is_some() || race.outcome.is_some() {
@@ -399,12 +409,15 @@ impl Workers {
                 if race.tickets > 0
                     && let Some(Ok(decided)) = &race.outcome
                 {
-                    return Ok(decided.clone());
+                    return Ok(Decided {
+                        ahead,
+                        ..decided.clone()
+                    });
                 }
                 if let Some(race) = queue.races.remove(&query)
                     && let Some(outcome) = race.outcome
                 {
-                    return outcome;
+                    return outcome.map(|decided| Decided { ahead, ..decided });
                 }
             }
             // Checked under the queue's lock, which `wake` takes to notify: a cancel can't
@@ -416,7 +429,10 @@ impl Workers {
                 }
                 release(&mut queue, &query);
                 self.shared.changed.notify_all();
-                return Ok(Cancel::given_up());
+                return Ok(Decided {
+                    ahead,
+                    ..Cancel::given_up()
+                });
             }
             queue = self.shared.wait(queue);
         }
@@ -453,6 +469,29 @@ impl Workers {
     /// Whether `ticket`'s race is still to be decided.
     pub(crate) fn pending(&self, ticket: &Ticket) -> bool {
         pending(&lock(&self.shared.queue), ticket)
+    }
+
+    /// Puts `ticket`'s race ahead of the prefetched ones, as if a consumer waited on it,
+    /// so its leader may stop a speculative run to start.
+    pub(crate) fn hurry(&self, Ticket(query): &Ticket) {
+        let mut queue = lock(&self.shared.queue);
+        let Some(race) = queue.races.get_mut(query) else {
+            return;
+        };
+        race.wanted = true;
+        if race.started.is_none() {
+            let id = race.id;
+            queue.urgent.push_back((Arc::clone(query), id));
+        }
+        preempt(&mut queue, Instant::now());
+        self.shared.changed.notify_all();
+    }
+
+    /// Whether asking for `ticket`'s answer would not wait on a solver: its race is
+    /// answered, and so is the query chained after it, if that went out. One no longer
+    /// held is settled too: asking solves it again, as it would have anyway.
+    pub(crate) fn settled(&self, ticket: &Ticket) -> bool {
+        settled(&lock(&self.shared.queue), ticket)
     }
 
     /// Waits until one of `tickets` is answered or no longer pending.
@@ -610,6 +649,7 @@ fn add(queue: &mut Queue, query: &Arc<Query>, wanted: bool, then: Option<Arc<Que
             runs,
             leader,
             started: None,
+            ended: None,
             delay: delay(query.class),
             wanted,
             tickets: usize::from(!wanted),
@@ -639,6 +679,22 @@ fn pending(queue: &Queue, ticket: &Ticket) -> bool {
         .races
         .get(&ticket.0)
         .is_some_and(|race| race.outcome.is_none())
+}
+
+fn settled(queue: &Queue, ticket: &Ticket) -> bool {
+    let Some(race) = queue.races.get(&ticket.0) else {
+        return true;
+    };
+    if race.outcome.is_none() {
+        return false;
+    }
+    match (&race.then, race.chained) {
+        (Some(then), true) => queue
+            .races
+            .get(then)
+            .is_none_or(|next| next.outcome.is_some()),
+        (Some(_) | None, _) => true,
+    }
 }
 
 /// Kills a running run's process; it fails only for one that has exited already.
@@ -1091,6 +1147,7 @@ fn record(queue: &mut Queue, pick: &Pick, id: u64, result: Result<Raw, SolverErr
                     by: kind,
                     reason: String::new(),
                     fallback: false,
+                    ahead: Duration::ZERO,
                 },
             };
             let credit = (decided.raw.answer == Answer::Unsat).then_some((pick.index, ran));
@@ -1103,6 +1160,7 @@ fn record(queue: &mut Queue, pick: &Pick, id: u64, result: Result<Raw, SolverErr
                 by: kind,
                 reason: String::new(),
                 fallback: false,
+                ahead: Duration::ZERO,
             };
             conclude(queue, pick, Ok(decided), Some((pick.index, ran)), now);
         }
@@ -1150,6 +1208,7 @@ fn unknown(by: SolverKind, reason: String) -> Decided {
         by,
         reason,
         fallback: false,
+        ahead: Duration::ZERO,
     }
 }
 
@@ -1175,6 +1234,7 @@ fn settle(queue: &mut Queue, pick: &Pick, now: Instant) {
             by,
             reason: String::new(),
             fallback: true,
+            ahead: Duration::ZERO,
         };
         // The one race a rival wins outright: Bitwuzla gave up.
         conclude(queue, pick, Ok(decided), Some((index, took)), now);
@@ -1251,6 +1311,7 @@ fn conclude(
         };
     }
     race.outcome = Some(outcome);
+    race.ended = Some(now);
     if let (Some(log), Some(record)) = (&mut queue.log, record) {
         log.push(record);
     }

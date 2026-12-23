@@ -3516,6 +3516,7 @@ dependencies = [
  "inferno",
  "libyaml-safer",
  "memchr",
+ "ouroboros-arith",
  "ouroboros-branch",
  "ouroboros-concrete",
  "ouroboros-evm",

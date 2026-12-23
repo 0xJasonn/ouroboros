@@ -4219,7 +4219,12 @@ impl<R: Recorder> Interp<'_, R> {
                 Op::Sub => compare!(Cmp::Sub, |a, b| word::sub(a, b)),
                 Op::Div => bin!(arith::div),
                 Op::SDiv => bin!(arith::sdiv),
-                Op::Mod => bin!(arith::rem),
+                Op::Mod => bin!(|a, b| {
+                    if R::COMPARE {
+                        self.rec.remainder(a, b);
+                    }
+                    arith::rem(a, b)
+                }),
                 Op::SMod => bin!(arith::smod),
                 Op::AddMod => {
                     let (a, b, n) = (pop!(), pop!(), pop!());

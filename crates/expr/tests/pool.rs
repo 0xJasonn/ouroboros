@@ -2084,3 +2084,83 @@ fn a_fresh_variable_is_read_by_its_id() {
     let named = pool.var(&name, Sort::BitVec(Width::WORD)).unwrap();
     assert_ne!(named, fresh);
 }
+
+/// A choice compared with one of its own arms is the comparison of the arms, under the
+/// condition: `max(v, 2) < v` is false without a solver, for any `v`.
+#[test]
+fn a_choice_compared_with_its_own_arm_folds() {
+    let mut pool = ExprPool::new();
+    let [v, w] = ["v", "w"].map(|name| pool.var(name, Sort::BitVec(Width::WORD)).unwrap());
+    let two = pool.word(U256::from(2u8));
+    for k in [two, w] {
+        let above = pool.ult(k, v).unwrap();
+        let max = pool.ite(above, v, k).unwrap();
+        let min = pool.ite(above, k, v).unwrap();
+        for never in [pool.ult(max, v), pool.ult(k, min)] {
+            assert_eq!(pool.bool_value(never.unwrap()), Some(false));
+        }
+        assert_eq!(pool.ult(k, max), Ok(above));
+        assert_eq!(pool.ult(min, v), Ok(above));
+    }
+}
+
+/// Over every value of two 2-bit words and either condition, each comparison of a choice with
+/// its own arm has the value it has unfolded.
+#[test]
+fn a_choice_compared_with_its_own_arm_keeps_its_value() {
+    let mut pool = ExprPool::new();
+    let width = Width::new(2).unwrap();
+    let [x, y] = ["x", "y"].map(|name| pool.var(name, Sort::BitVec(width)).unwrap());
+    let free = pool.var("c", Sort::Bool).unwrap();
+    let conds = [
+        free,
+        pool.ult(x, y).unwrap(),
+        pool.slt(y, x).unwrap(),
+        pool.eq(x, y).unwrap(),
+    ];
+    let ids = [x, y, free].map(|id| {
+        let &Node::Var(var) = pool.node(id) else {
+            panic!("a variable");
+        };
+        var
+    });
+    for (cond, arm, swapped, op) in conds.into_iter().flat_map(|cond| {
+        (0..12).map(move |case| (cond, case % 2 == 0, case / 2 % 2 == 0, case / 4))
+    }) {
+        let choice = pool.ite(cond, x, y).unwrap();
+        let arm = if arm { x } else { y };
+        let (a, b) = if swapped {
+            (arm, choice)
+        } else {
+            (choice, arm)
+        };
+        let folded = match op {
+            0 => pool.ult(a, b),
+            1 => pool.slt(a, b),
+            _ => pool.eq(a, b),
+        }
+        .unwrap();
+        for input in 0..32u8 {
+            let mut model = Model::new();
+            for (var, value) in ids.into_iter().zip([input & 3, input >> 2 & 3]) {
+                let value = U256::from(value);
+                model
+                    .assign(&pool, var, Value::Bv { value, width })
+                    .unwrap();
+            }
+            model
+                .assign(&pool, ids[2], Value::Bool(input >> 4 == 1))
+                .unwrap();
+            let word = |id| match eval(&pool, &model, id) {
+                Value::Bv { value, width: _ } => value,
+                other @ (Value::Bool(_) | Value::Array(_)) => panic!("{other:?}"),
+            };
+            let expected = match op {
+                0 => evm::ult(word(a), word(b)),
+                1 => evm::slt(word(a), word(b), width),
+                _ => word(a) == word(b),
+            };
+            assert_eq!(eval(&pool, &model, folded), Value::Bool(expected));
+        }
+    }
+}

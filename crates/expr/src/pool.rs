@@ -1548,6 +1548,9 @@ impl ExprPool {
         {
             return Ok(each);
         }
+        if let Some(each) = self.against_own_arm(a, b, &mut |pool, x, y| pool.eq(x, y))? {
+            return Ok(each);
+        }
         for (k, other) in [(a, b), (b, a)] {
             let Some(k) = self.const_value(k) else {
                 continue;
@@ -1881,6 +1884,9 @@ impl ExprPool {
         {
             return Ok(each);
         }
+        if let Some(each) = self.against_own_arm(a, b, &mut |pool, x, y| pool.ult(x, y))? {
+            return Ok(each);
+        }
         // Bounds settle a comparison with a constant: `c < x` fails if `x` can't exceed
         // `c`, and `x < c` holds if `x` can't reach it.
         if ca.is_some_and(|x| self.upper_bound(b) <= x) {
@@ -1944,6 +1950,9 @@ impl ExprPool {
         if !self.two_flags(a, b)
             && let Some(each) = self.per_leaf(a, b, &mut |pool, x, y| pool.slt(x, y))?
         {
+            return Ok(each);
+        }
+        if let Some(each) = self.against_own_arm(a, b, &mut |pool, x, y| pool.slt(x, y))? {
             return Ok(each);
         }
         Ok(self.intern(Node::Slt(a, b), Sort::Bool))
@@ -2486,6 +2495,32 @@ impl ExprPool {
             return Ok(None);
         }
         self.leafwise(a, b, f).map(Some)
+    }
+
+    /// The comparison `f` of a word that chooses between two with one of the two, arm by arm:
+    /// on that arm it is `f(x, x)`, a constant, so the term doesn't grow. Where the choice
+    /// itself compares the two, as in `max(x, k) >= x`, the rest often folds with it.
+    fn against_own_arm(
+        &mut self,
+        a: ExprId,
+        b: ExprId,
+        f: &mut impl FnMut(&mut Self, ExprId, ExprId) -> Result<ExprId, SortError>,
+    ) -> Result<Option<ExprId>, SortError> {
+        if self.sort(a) == Sort::Bool {
+            return Ok(None);
+        }
+        let (cond, then, other) = match (self.node(a), self.node(b)) {
+            (&Node::Ite(cond, then, other), _) if then == b || other == b => {
+                (cond, (then, b), (other, b))
+            }
+            (_, &Node::Ite(cond, then, other)) if then == a || other == a => {
+                (cond, (a, then), (a, other))
+            }
+            _ => return Ok(None),
+        };
+        let then = f(self, then.0, then.1)?;
+        let other = f(self, other.0, other.1)?;
+        self.choose(cond, then, other).map(Some)
     }
 
     /// Whether `id` is a word that is 1 where a condition holds and 0 elsewhere: a

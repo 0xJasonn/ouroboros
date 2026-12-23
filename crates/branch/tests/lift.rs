@@ -1461,3 +1461,138 @@ fn a_ceiling_division_that_wraps_is_refuted() {
     let (answer, work) = check(&pool, &query, exact_limits(&pool, &query));
     assert_eq!(answer, Lifted::Unsat, "{work:?}");
 }
+
+/// `z = x·y / d` and back, `x' = z·d / y`: how far below `x` it rounds. Uniswap's
+/// `check_uni_mulDiv` without overflow, which only Z3's integer race proved before.
+fn there_and_back(pool: &mut ExprPool, slack: u64) -> Vec<ExprId> {
+    let [x, y, d] = ["x", "y", "d"].map(|name| pool.var(name, WORD).unwrap());
+    let zero = pool.word(U256::ZERO);
+    let mut query = Vec::new();
+    for positive in [y, d] {
+        let is_zero = pool.eq(positive, zero).unwrap();
+        query.push(pool.not(is_zero).unwrap());
+    }
+    let product = pool.bin(BinOp::Mul, x, y).unwrap();
+    let high = pool.mul_high(x, y).unwrap();
+    query.push(pool.eq(high, zero).unwrap());
+    let quotient = pool.bin(BinOp::Div, product, d).unwrap();
+    let floor = pool.bin(BinOp::Mul, d, quotient).unwrap();
+    let back = pool.bin(BinOp::Div, floor, y).unwrap();
+    let above = pool.ult(x, back).unwrap();
+    query.push(pool.not(above).unwrap());
+    let lost = pool.bin(BinOp::Sub, x, back).unwrap();
+    let slack = pool.word(w(slack));
+    let bound = pool.bin(BinOp::Sub, d, slack).unwrap();
+    if slack != zero {
+        query.push(pool.ult(slack, d).unwrap());
+    }
+    let small = pool.ult(lost, bound).unwrap();
+    query.push(pool.not(small).unwrap());
+    query
+}
+
+/// Rounding there and back loses less than `d`: `x − x' ≥ d` makes `x·y − x'·y` at least
+/// `d + y − 1`, more than the two roundings lose.
+#[test]
+fn a_mul_div_there_and_back_loses_less_than_the_divisor() {
+    let mut pool = ExprPool::new();
+    let query = there_and_back(&mut pool, 0);
+    let (answer, work) = check(&pool, &query, exact_limits(&pool, &query));
+    assert_eq!(answer, Lifted::Unsat, "{work:?}");
+}
+
+/// The bound is tight: at `y = 1` the loss reaches `d − 1`, so no racer refutes `≥ d − 1`.
+#[test]
+fn a_mul_div_there_and_back_can_lose_one_less_than_the_divisor() {
+    let mut pool = ExprPool::new();
+    let query = there_and_back(&mut pool, 1);
+    let (answer, work) = check(&pool, &query, exact_limits(&pool, &query));
+    assert_ne!(answer, Lifted::Unsat, "{work:?}");
+    let answer = race(&pool, &query, Racer::Default, &Stop::default());
+    assert!(!matches!(answer, Some(Answer::Unsat(_))), "{answer:?}");
+}
+
+/// `z = ⌊x·y / d⌋ + 1` for an inexact division, and back: `z·d / y` is less than `d` above `x`.
+/// Uniswap's `check_uni_mulDivRoundingUp`, whose `d·(q + 1)` is `d·q + d` only by distributing
+/// over a sum of one variable and a constant, and only where `q + 1` doesn't wrap.
+#[test]
+fn a_mul_div_rounded_up_and_back_gains_less_than_the_divisor() {
+    let mut pool = ExprPool::new();
+    let [x, y, d] = ["x", "y", "d"].map(|name| pool.var(name, WORD).unwrap());
+    let zero = pool.word(U256::ZERO);
+    let one = pool.word(w(1));
+    let product = pool.bin(BinOp::Mul, x, y).unwrap();
+    let rest = pool.bin(BinOp::Mod, product, d).unwrap();
+    let mut query = Vec::new();
+    for positive in [y, d, rest] {
+        let is_zero = pool.eq(positive, zero).unwrap();
+        query.push(pool.not(is_zero).unwrap());
+    }
+    let high = pool.mul_high(x, y).unwrap();
+    query.push(pool.eq(high, zero).unwrap());
+    let quotient = pool.bin(BinOp::Div, product, d).unwrap();
+    let up = pool.bin(BinOp::Add, quotient, one).unwrap();
+    let high = pool.mul_high(d, up).unwrap();
+    query.push(pool.ult(high, y).unwrap());
+    let back = pool.mul_div(d, up, y).unwrap();
+    let below = pool.ult(back, x).unwrap();
+    query.push(pool.not(below).unwrap());
+    let gained = pool.bin(BinOp::Sub, back, x).unwrap();
+    let small = pool.ult(gained, d).unwrap();
+    query.push(pool.not(small).unwrap());
+    let (answer, work) = check(&pool, &query, exact_limits(&pool, &query));
+    assert_eq!(answer, Lifted::Unsat, "{work:?}");
+}
+
+/// The distribution holds only for a sum that doesn't wrap: `2·(x + 1)` is 0, not `2·x + 2`,
+/// at the largest `x`, so the query stays satisfiable.
+#[test]
+fn a_product_of_a_wrapped_sum_is_not_distributed() {
+    let mut pool = ExprPool::new();
+    let [x, d] = ["x", "d"].map(|name| pool.var(name, WORD).unwrap());
+    let one = pool.word(w(1));
+    let two = pool.word(w(2));
+    let largest = pool.word(U256::MAX);
+    let up = pool.bin(BinOp::Add, x, one).unwrap();
+    let whole = pool.bin(BinOp::Mul, d, up).unwrap();
+    let part = pool.bin(BinOp::Mul, d, x).unwrap();
+    let query = [
+        pool.eq(x, largest).unwrap(),
+        pool.ult(d, two).unwrap(),
+        pool.ult(whole, part).unwrap(),
+    ];
+    let (answer, work) = check(&pool, &query, exact_limits(&pool, &query));
+    assert!(matches!(answer, Lifted::Sat(_)), "{answer:?} {work:?}");
+}
+
+/// `a_mul_div_there_and_back_loses_less_than_the_divisor` where `x·y` is past the word, as
+/// Uniswap's 512-bit path. The other lemmas have something to say in every round, so the axioms
+/// decide it only by joining their rounds.
+#[test]
+fn a_wide_mul_div_there_and_back_loses_less_than_the_divisor() {
+    let mut pool = ExprPool::new();
+    let [x, y, d] = ["x", "y", "d"].map(|name| pool.var(name, WORD).unwrap());
+    let zero = pool.word(U256::ZERO);
+    let high = pool.mul_high(x, y).unwrap();
+    let mut query = Vec::new();
+    for positive in [x, y, d, high] {
+        let is_zero = pool.eq(positive, zero).unwrap();
+        query.push(pool.not(is_zero).unwrap());
+    }
+    query.push(pool.ult(high, d).unwrap());
+    let quotient = pool.mul_div(x, y, d).unwrap();
+    let high = pool.mul_high(d, quotient).unwrap();
+    for (factor, other) in [(y, x), (x, y)] {
+        query.push(pool.ult(high, factor).unwrap());
+        let back = pool.mul_div(d, quotient, factor).unwrap();
+        let above = pool.ult(other, back).unwrap();
+        query.push(pool.not(above).unwrap());
+        if factor == y {
+            let lost = pool.bin(BinOp::Sub, x, back).unwrap();
+            let small = pool.ult(lost, d).unwrap();
+            query.push(pool.not(small).unwrap());
+        }
+    }
+    let (answer, work) = check(&pool, &query, exact_limits(&pool, &query));
+    assert_eq!(answer, Lifted::Unsat, "{work:?}");
+}

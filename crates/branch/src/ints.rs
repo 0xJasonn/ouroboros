@@ -279,6 +279,8 @@ pub(crate) struct Lifter<'a, B: Backend> {
     multiplied: FxHashMap<(Sum, Sum), (Lin, Rat)>,
     /// Variables that stand for a sum: remainders below their divisor (see [`Lifter::divmod`]).
     sums: FxHashMap<usize, Sum>,
+    /// Variables counting how often a sum passed its word, zero where it didn't wrap.
+    carries: FxHashSet<usize>,
     /// Products registered with the solver so far.
     products: usize,
     /// Each division by a variable's dividend, divisor and quotient, in the order made.
@@ -370,6 +372,7 @@ impl<'a, B: Backend> Lifter<'a, B> {
             quotients: FxHashMap::default(),
             multiplied: FxHashMap::default(),
             sums: FxHashMap::default(),
+            carries: FxHashSet::default(),
             products: 0,
             divisions: Vec::new(),
             constant_divisions: Vec::new(),
@@ -721,6 +724,7 @@ impl<'a, B: Backend> Lifter<'a, B> {
             return value.clone();
         }
         let k = self.var(&Rat::ZERO, &(upper / &modulus).floor());
+        self.carries.extend(k.terms.iter().map(|(v, _)| *v));
         let s = value.minus(&k.scaled(&modulus));
         // A linear chain of wrapped additions and constant multiples stays one sum over its
         // inputs and wrap counts, so pinning its end to a constant is one constraint whose
@@ -846,6 +850,10 @@ impl<'a, B: Backend> Lifter<'a, B> {
     /// as a quotient and the `ite` that selects it, then give equal products: Uniswap's
     /// `mulDivRoundingUp` and Solady's `fullMulDiv` multiply the result by `d` again, and that
     /// product is the division's `d·q` only through these.
+    ///
+    /// The other way round, `x ≥ 1 ∧ y₁ > y₂ → x·y₁ − x·y₂ ≥ x + (y₁ − y₂) − 1`, from
+    /// `(x − 1)·(y₁ − y₂ − 1) ≥ 0`: a quotient that lost `d` or more to rounding costs its
+    /// dividend `d`, which bounds the loss of `mulDiv(mulDiv(x, y, d), d, y)`.
     fn pair_products(&mut self) {
         let mut products: Vec<((Sum, Sum), Lin)> = self
             .multiplied
@@ -882,6 +890,13 @@ impl<'a, B: Backend> Lifter<'a, B> {
                     y1.minus(&y2).against_zero(Rel::Gt),
                     p1.minus(p2).against_zero(Rel::Le),
                 ]);
+                let gap = y1.minus(&y2);
+                let least = x.plus(&gap).minus(&Lin::constant(Rat::ONE));
+                self.backend.axiom(vec![
+                    x.against_zero(Rel::Le),
+                    gap.against_zero(Rel::Le),
+                    p1.minus(p2).minus(&least).against_zero(Rel::Ge),
+                ]);
             }
         }
     }
@@ -890,6 +905,10 @@ impl<'a, B: Backend> Lifter<'a, B> {
     /// wherever it multiplies `x` by a sum and by each of the sum's variables, as an identity
     /// the solver adds when a model breaks it. Test32's `x·(y + z)` against `x·y + x·z` was
     /// refuted by Z3 alone before. It holds for the integers' products, so it drops nothing.
+    ///
+    /// A sum that may wrap has its carry among its variables, which nothing multiplies: then the
+    /// equation is an axiom for a carry of 0. Uniswap's `mulDivRoundingUp` multiplies `q + 1` by
+    /// the divisor again, which is `d·q + d` only through this.
     fn distribute(&mut self) {
         let mut pairs: Vec<(Sum, Sum)> = self.multiplied.keys().cloned().collect();
         // The map's order depends on hashing; sorted, the solver gets the same equations in
@@ -904,7 +923,7 @@ impl<'a, B: Backend> Lifter<'a, B> {
                     },
                     _ => sum,
                 };
-                if sum.0.len() < 2 {
+                if sum.0.len() + usize::from(!sum.1.is_zero()) < 2 {
                     continue;
                 }
                 let x = Lin {
@@ -912,6 +931,7 @@ impl<'a, B: Backend> Lifter<'a, B> {
                     constant: factor.1.clone(),
                 };
                 let mut parts = x.scaled(&sum.1);
+                let mut carry = None;
                 for (v, c) in &sum.0 {
                     let single = (vec![(*v, Rat::ONE)], Rat::ZERO);
                     let key = if *factor <= single {
@@ -920,6 +940,10 @@ impl<'a, B: Backend> Lifter<'a, B> {
                         (single, factor.clone())
                     };
                     let Some((p, _)) = self.multiplied.get(&key) else {
+                        if carry.is_none() && self.carries.contains(v) {
+                            carry = Some(Lin::var(*v));
+                            continue;
+                        }
                         parts = Lin::constant(Rat::ZERO);
                         break;
                     };
@@ -929,8 +953,18 @@ impl<'a, B: Backend> Lifter<'a, B> {
                     continue;
                 }
                 if let Some((whole, _)) = self.multiplied.get(&(a.clone(), b.clone())) {
-                    let (terms, constant) = whole.minus(&parts).canonical();
-                    self.backend.identity(terms, constant);
+                    let difference = whole.minus(&parts);
+                    if let Some(carry) = carry {
+                        for rel in [Rel::Le, Rel::Ge] {
+                            self.backend.axiom(vec![
+                                carry.against_zero(Rel::Gt),
+                                difference.against_zero(rel),
+                            ]);
+                        }
+                    } else {
+                        let (terms, constant) = difference.canonical();
+                        self.backend.identity(terms, constant);
+                    }
                 }
             }
         }

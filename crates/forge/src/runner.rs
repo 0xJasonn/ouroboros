@@ -23,7 +23,7 @@ use ouroboros_expr::{
     ArrayValue, ExprId, ExprPool, FunId, Model, Node, Sort, Value, VarId, Width, eval, snapshot,
 };
 use ouroboros_smt::{
-    Cancel, Checked, PrintError, Script, Solver, SolverError, SolverKind, Ticket,
+    Cancel, Checked, PrintError, QueryClass, Script, Solver, SolverError, SolverKind, Ticket,
     Verdict as SolverVerdict, crypto_axioms, held, keccak_axioms, pins, print, print_bounded,
     print_named, query_hash,
 };
@@ -428,6 +428,23 @@ pub const SOLVER_TIME_LIMIT_MS: u64 = 60_000;
 /// How long a final query's solver runs before cuts start beside it. Most queries are
 /// answered sooner, and cuts cost a Z3 context per check.
 const CUTS_GRACE: Duration = Duration::from_secs(1);
+
+/// How long a query with a nonlinear operation has its solver alone before the integer race
+/// starts. Products and quotients of unknowns are what the race answers in milliseconds and
+/// bit-blasting may not at all: over 0.1 s, overflow-bench and forge's arithmetic proofs took
+/// 22.2 s where they took 44.0 s over 1 s, and starting at once gained 3 s more. The other
+/// queries keep the longer grace: with no graces at all, an EIP-712 vault's went from 8.5 s to
+/// 47 s, as the race and cuts took the cores the solvers ran on.
+const NONLINEAR_RACE_GRACE: Duration = Duration::from_millis(100);
+
+/// How long the solver works on a query of `class` before the integer race starts beside it.
+fn race_grace(class: QueryClass) -> Duration {
+    if class.nonlinear {
+        NONLINEAR_RACE_GRACE
+    } else {
+        CUTS_GRACE
+    }
+}
 
 /// How long the integer race may run on after the solver answers `unknown` on a query solved
 /// ahead. Its work budget ends it within seconds on the queries measured, but one nlsat step can
@@ -3687,7 +3704,9 @@ type Timed<T> = Option<(T, Duration)>;
 /// 93 s more. Either's answer gives up the solver's check, which answers `unknown` then: on
 /// overflow-bench the race answered in under 0.2 s queries Bitwuzla ran 60 s on. Their answers
 /// are sound, so the verdict is the solver's or theirs, whichever comes first; the grace only
-/// keeps them off quick queries.
+/// keeps them off quick queries. A model is another matter: where the solver doesn't take the
+/// first one given, the race's waits for the solver to give up, so the counterexample is the
+/// solver's own whenever it has one, however loaded the machine is.
 fn checked_with_cuts(
     pool: &ExprPool,
     script: &Script,
@@ -3721,10 +3740,15 @@ fn checked_with_cuts(
             })
         });
         let racing = scope.spawn(|| {
-            (!race_stop.stopped_within(CUTS_GRACE)).then(|| {
+            (!race_stop.stopped_within(race_grace(script.class()))).then(|| {
                 let started = Instant::now();
                 let answer = nia::check(pool, conjuncts, &race_stop);
-                if matches!(answer, nia::Answer::Sat(..) | nia::Answer::Unsat(_)) {
+                let decides = match &answer {
+                    nia::Answer::Sat(..) => asker.solver.takes_first_model(),
+                    nia::Answer::Unsat(_) => true,
+                    nia::Answer::Unknown => false,
+                };
+                if decides {
                     cancel.cancel();
                     stop.stop();
                 }
@@ -3958,6 +3982,108 @@ mod tests {
             "{verdict:?}"
         );
         assert!(matches!(raced, Some(nia::Answer::Unsat(_))), "{raced:?}");
+    }
+
+    /// A solver that runs `before` as shell code and then `exec`s Bitwuzla on its input.
+    fn held_back(name: &str, before: &str) -> Solver {
+        let dir = std::env::temp_dir().join(format!("race-grace-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        // Written by a child, since a descriptor open for writing here could be inherited by
+        // another test's fork, and running the file would then fail with ETXTBSY.
+        let written = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "printf '%s' \"$2\" > \"$1\" && chmod 755 \"$1\"",
+                "sh",
+            ])
+            .arg(&path)
+            .arg(format!("#!/bin/sh\n{before}\nexec bitwuzla \"$@\"\n"))
+            .status()
+            .unwrap();
+        assert!(written.success());
+        Solver::new(path)
+    }
+
+    /// `x * y == 391` for `x` and `y` above 1, or `x + y == 391` unless `nonlinear`, checked
+    /// by `solver` with the race beside it.
+    fn raced(solver: &Solver, nonlinear: bool) -> (SolverVerdict, Option<nia::Answer>) {
+        let mut pool = ExprPool::new();
+        let (_, x) = word_var(&mut pool, "x");
+        let (_, y) = word_var(&mut pool, "y");
+        let op = if nonlinear {
+            ouroboros_expr::BinOp::Mul
+        } else {
+            ouroboros_expr::BinOp::Add
+        };
+        let result = pool.bin(op, x, y).unwrap();
+        let target = pool.word(U256::from(391u16));
+        let mut query = pool.eq(result, target).unwrap();
+        let (one, limit) = (
+            pool.word(U256::from(1u8)),
+            pool.word(U256::from(1u8) << 64usize),
+        );
+        for word in [x, y] {
+            let above = pool.ult(one, word).unwrap();
+            let below = pool.ult(word, limit).unwrap();
+            query = pool.and(query, above).unwrap();
+            query = pool.and(query, below).unwrap();
+        }
+        let script = print(&pool, query).unwrap();
+        assert_eq!(script.class().nonlinear, nonlinear);
+        let asker = Asker {
+            solver,
+            in_house: false,
+            verbosity: 0,
+        };
+        let (checked, _, raced) =
+            checked_with_cuts(&pool, &script, &conjuncts(&pool, query), asker, false);
+        (checked.unwrap().verdict, raced.map(|(answer, _)| answer))
+    }
+
+    /// The race starts sooner beside a solver on a nonlinear query than on another: one that
+    /// ends after half a second meets it on the first alone.
+    #[test]
+    fn the_race_starts_sooner_on_a_nonlinear_query() {
+        assert!(
+            race_grace(QueryClass {
+                nonlinear: true,
+                ..QueryClass::default()
+            }) < CUTS_GRACE
+        );
+        let ends = held_back("ends-early", "sleep 0.5; echo unknown; exit 0");
+        let (_, nonlinear) = raced(&ends, true);
+        assert!(nonlinear.is_some());
+        let (_, linear) = raced(&ends, false);
+        assert!(linear.is_none(), "{linear:?}");
+    }
+
+    /// Where the first model doesn't decide, a race that has one before the solver leaves the
+    /// solver to give its own; where it does, the race's ends the check.
+    #[test]
+    fn the_races_model_waits_for_the_solvers_unless_the_first_one_decides() {
+        let late = held_back("late", "sleep 3");
+        let (verdict, answer) = raced(&late, true);
+        assert!(matches!(verdict, SolverVerdict::Sat(_)), "{verdict:?}");
+        assert!(matches!(answer, Some(nia::Answer::Sat(..))), "{answer:?}");
+        let (verdict, answer) = raced(&late.with_race_fastest(true), true);
+        assert!(
+            matches!(verdict, SolverVerdict::Unknown { .. }),
+            "{verdict:?}"
+        );
+        assert!(matches!(answer, Some(nia::Answer::Sat(..))), "{answer:?}");
+    }
+
+    /// A race's model stands in for a solver that gives up.
+    #[test]
+    fn the_races_model_is_kept_when_the_solver_gives_up() {
+        let gives_up = held_back("gives-up", "sleep 2; echo unknown; exit 0");
+        let (verdict, answer) = raced(&gives_up, true);
+        assert!(
+            matches!(verdict, SolverVerdict::Unknown { .. }),
+            "{verdict:?}"
+        );
+        assert!(matches!(answer, Some(nia::Answer::Sat(..))), "{answer:?}");
     }
 
     #[test]

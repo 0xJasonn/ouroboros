@@ -52,6 +52,7 @@ pub mod domain;
 pub mod dump;
 pub mod flamegraph;
 mod invariant;
+pub(crate) mod raise;
 mod slots;
 
 /// The selector of `Panic(uint256)`, which a failing Solidity `assert` reverts with.
@@ -337,6 +338,13 @@ pub fn show(verdict: &Verdict) -> (&'static str, String) {
             "BOUNDED",
             format!("(paths: {paths}; {})", limits_text(limits)),
         ),
+        Verdict::Max { value, open, .. } => (
+            "MAX",
+            match open {
+                None => format!("{value}, the largest: no path returns more"),
+                Some(reason) => format!("{value}, the largest found; not proven: {reason}"),
+            },
+        ),
         Verdict::RevertAll => ("REVERT_ALL", String::from("every path reverted")),
         Verdict::Vacuous => (
             "VACUOUS",
@@ -518,6 +526,13 @@ pub enum Verdict {
         calls: u64,
         states: usize,
         seed: u64,
+    },
+    /// The largest value of an objective found, and the calls that return it, replayed. With
+    /// `open: None` it is the largest any input returns. Otherwise why it may not be.
+    Max {
+        value: alloy_primitives::I256,
+        inputs: Vec<(String, String)>,
+        open: Option<String>,
     },
 }
 

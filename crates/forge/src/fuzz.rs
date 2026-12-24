@@ -15,6 +15,7 @@
 //! dropped, arguments, values and waits simplified, each candidate replayed (`shrink`).
 
 mod buckets;
+pub(crate) mod climb;
 mod descent;
 mod dictionary;
 mod directed;
@@ -22,6 +23,7 @@ pub mod domains;
 pub mod found;
 mod kept;
 mod keys;
+mod objective;
 mod parallel;
 pub mod paths;
 mod reads;
@@ -42,7 +44,7 @@ use ouroboros_concrete::{
     Coverage, Halt, Interp, Origins, Outcome, Recorder, State, To, Trace, Tree, Tx, TxLists, World,
     setup,
 };
-use ouroboros_evm::abi::{self, ArgValue, Type};
+use ouroboros_evm::abi::{self, ArgValue, Scalar, Type};
 use ouroboros_evm::forge_env::{GAS_LIMIT, SENDER, TEST_CONTRACT};
 
 use crate::abi::real_selector;
@@ -57,9 +59,12 @@ use crate::repro::{Ending, Repro};
 use crate::runner::domain::{Budget, Label};
 use crate::runner::{self, Options, TestResult, Verdict};
 use buckets::Buckets;
+use climb::Setting;
 use directed::{Campaign, Director};
 use keys::Keys;
+use objective::Search;
 use reads::Reads;
+use rustc_hash::FxHashMap;
 use worker::{Jobs, Preimages};
 
 pub use descent::{Endings as SymbolicEndings, Stats as SymbolicStats};
@@ -277,6 +282,9 @@ struct Check<'a> {
     /// A property's goal and who calls it; an invariant is called from forge's sender and
     /// judged by [`replay::invariant_failure`].
     property: Option<(replay::Goal, Address)>,
+    /// For an objective, who calls it. It never fails: its campaign, its own, looks for the
+    /// most it returns ([`objective`]).
+    objective: Option<Address>,
     codes: PanicCodes,
     verdict: Option<Verdict>,
     /// A FAIL's calls, for [`TestResult::repro`].
@@ -285,7 +293,21 @@ struct Check<'a> {
     elsewhere: bool,
 }
 
-impl Check<'_> {
+impl<'a> Check<'a> {
+    /// An invariant's check, open.
+    fn new(function: &'a Function) -> Self {
+        Self {
+            function,
+            target: None,
+            property: None,
+            objective: None,
+            codes: PanicCodes::default(),
+            verdict: None,
+            repro: None,
+            elsewhere: false,
+        }
+    }
+
     /// Whether the campaign still checks it.
     fn open(&self) -> bool {
         self.verdict.is_none() && !self.elsewhere
@@ -332,13 +354,14 @@ struct Context<'c, 'a> {
 
 /// Whether `artifact` has an invariant `options` selects, which [`run`] fuzzes.
 pub fn fuzzes(artifact: &Artifact, options: &Options) -> bool {
-    artifact
-        .abi
-        .functions()
-        .any(|function| harness::is_invariant(function) && options.selects(function))
+    artifact.abi.functions().any(|function| {
+        (harness::is_invariant(function) || harness::is_objective(function))
+            && options.selects(function)
+    })
 }
 
-/// Fuzzes `artifact`'s invariants for `settings.calls` calls: each invariant's result, in
+/// Fuzzes `artifact`'s invariants for `settings.calls` calls, then each of its objectives for
+/// as many: each invariant's result, in
 /// the order the ABI lists them, a FAIL's counterexample as the engine shows one. When the
 /// harness can't be built (a tag doesn't parse, the deployment, `setUp()` or the getters
 /// fail, or there is nothing to call), every invariant gets an ERROR that says why.
@@ -363,10 +386,24 @@ pub fn run(artifact: &Artifact, index: &Index, options: &Options, settings: Sett
     };
     // In Chimera mode a tester's invariants are target functions, as in Echidna's
     // assertion mode.
+    let objectives: Vec<(&Function, Address)> = match chimera {
+        Some(chimera) => harness::chimera_objectives(artifact, chimera)
+            .into_iter()
+            .map(|function| (function, chimera.property_sender))
+            .collect(),
+        None => artifact
+            .abi
+            .functions()
+            .filter(|function| harness::is_objective(function))
+            .map(|function| (function, SENDER))
+            .collect(),
+    };
     let mut invariants: Vec<Check<'_>> = artifact
         .abi
         .functions()
-        .filter(|function| chimera.is_none() && harness::is_invariant(function))
+        .filter(|function| {
+            chimera.is_none() && harness::is_invariant(function) && !harness::is_objective(function)
+        })
         .map(|function| (function, None, None))
         .chain(
             properties
@@ -383,15 +420,20 @@ pub fn run(artifact: &Artifact, index: &Index, options: &Options, settings: Sett
             function,
             target,
             property,
-            codes: PanicCodes::default(),
-            verdict: None,
-            repro: None,
-            elsewhere: false,
+            ..Check::new(function)
+        })
+        .collect();
+    let mut objectives: Vec<Check<'_>> = objectives
+        .into_iter()
+        .filter(|(function, _)| options.selects(function))
+        .map(|(function, sender)| Check {
+            objective: Some(sender),
+            ..Check::new(function)
         })
         .collect();
     let ran = match malformed {
         // With nothing to check, the tester's own line says why.
-        Some(reason) if invariants.is_empty() => {
+        Some(reason) if invariants.is_empty() && objectives.is_empty() => {
             return Run {
                 results: vec![result(
                     artifact.name.clone(),
@@ -408,19 +450,20 @@ pub fn run(artifact: &Artifact, index: &Index, options: &Options, settings: Sett
             };
         }
         Some(reason) => Err(reason),
-        None if invariants.is_empty() => return Run::default(),
+        None if invariants.is_empty() => Ok(Ran::default()),
         None => parallel::campaigns(artifact, index, options, settings, &mut invariants),
+    };
+    let mut ran = or_errors(ran, &mut invariants);
+    for objective in &mut objectives {
+        let checks = std::slice::from_mut(objective);
+        let its = parallel::campaigns(artifact, index, options, settings, checks);
+        ran.absorb(or_errors(its, checks));
     }
-    .unwrap_or_else(|reason| {
-        for invariant in &mut invariants {
-            invariant
-                .verdict
-                .get_or_insert_with(|| Verdict::Error(reason.clone()));
-        }
-        Ran::default()
-    });
+    // A run with nothing to check gives nothing, as one of an objective alone counts no
+    // calls for the invariants it doesn't have.
     let results = invariants
         .into_iter()
+        .chain(objectives)
         .map(|inv| {
             let verdict = inv.verdict.unwrap_or(Verdict::NoFailure {
                 calls: ran.calls,
@@ -439,6 +482,18 @@ pub fn run(artifact: &Artifact, index: &Index, options: &Options, settings: Sett
         reverts: ran.reverts,
         paths: ran.paths,
     }
+}
+
+/// What a campaign did, or its `checks` still open each decided by why it couldn't run.
+fn or_errors(ran: Result<Ran, String>, checks: &mut [Check<'_>]) -> Ran {
+    ran.unwrap_or_else(|reason| {
+        for check in checks {
+            check
+                .verdict
+                .get_or_insert_with(|| Verdict::Error(reason.clone()));
+        }
+        Ran::default()
+    })
 }
 
 /// A check's result, `signature` the line names it by.
@@ -478,6 +533,27 @@ struct Ran {
     reverts: reverts::Reverts,
     /// Each function's path funnel.
     paths: paths::Paths,
+}
+
+impl Ran {
+    /// Adds what another campaign of the run did, but for its calls and states, which are
+    /// those the run's invariants held for. The symbolic worker's report stays the first
+    /// campaign's that had one.
+    fn absorb(&mut self, other: Self) {
+        self.default_senders |= other.default_senders;
+        if self.warnings.is_empty() {
+            self.warnings = other.warnings;
+        }
+        self.symbolic = self.symbolic.take().or(other.symbolic);
+        self.reverts.merge(&other.reverts);
+        self.paths.union(&other.paths);
+        self.found.merge(&other.found);
+        match (&mut self.domains, other.domains) {
+            (Some(own), Some(other)) => own.add(&other),
+            (own @ None, other) => *own = other,
+            (Some(_), None) => {}
+        }
+    }
 }
 
 /// The campaign behind [`run`], deciding what verdicts it can in `invariants`: alone, or as
@@ -685,7 +761,19 @@ fn campaign(
         &made,
         (&context, 0),
     );
+    // An objective has its campaign to itself.
+    let mut search = invariants.iter().find_map(|check| {
+        let mut call = Call::test(check.function.selector().to_vec());
+        call.sender = check.objective?;
+        let name = format!("{}()", check.function.name);
+        Some(Search::new(name, call, (&mut interp, &tree)))
+    });
+    let mut solving = (symbolic_ran && search.is_some())
+        .then(|| climb::Solving::new((index, artifact, &options)));
     if nothing_to_call {
+        if let Some(search) = search {
+            search.decide(invariants, &context, None, 0);
+        }
         kept.record(
             (&artifact.name, worker),
             (&tree, &made, &FixedBitSet::new()),
@@ -732,6 +820,39 @@ fn campaign(
             if !lead && settings.domains.is_some() {
                 hub.stock(&mut shelf_seen, &mut book);
             }
+            if let Some(search) = &mut search {
+                search.exchange(&hub.best);
+            }
+        }
+        if let Some(search) = &mut search
+            && search.climbs(calls)
+        {
+            if let Some(solving) = &mut solving {
+                solving.preimages = preimages.all();
+            }
+            search.climb(
+                (&mut interp, &mut tree),
+                Setting {
+                    context: &context,
+                    keys: &keys,
+                    senders: &senders,
+                    delays,
+                    chimera: options.chimera.as_ref(),
+                    solving: solving.as_mut(),
+                },
+                &mut rng,
+                &mut || {
+                    let within = in_time()
+                        && match hub {
+                            Some((hub, _)) => hub.reserve(settings.calls),
+                            None => calls < settings.calls,
+                        };
+                    calls += u64::from(within);
+                    within
+                },
+            );
+            progress::fuzz_calls(spent(calls));
+            continue;
         }
         // Some chains start with a directed call, from the state of the call it changes. The
         // attempts are lined up again once they run out.
@@ -972,8 +1093,15 @@ fn campaign(
                 symbolic_stats.run += 1;
                 released.push((state, serial));
                 (None, state, VecDeque::from([step]), source)
+            } else if let Some(steps) = search.as_mut().and_then(Search::take_waiting) {
+                (None, State::ROOT, steps.into(), "climb")
             } else if let Some(attempt) = attempt {
                 (None, attempt.state, attempt.calls.into(), "directed")
+            } else if let Some(state) = search
+                .as_ref()
+                .and_then(|search| search.draw_start(&tree, &made, &mut rng))
+            {
+                (None, state, VecDeque::new(), "directed")
             } else {
                 let (pick, from) = picks.pick(&mut rng);
                 (Some(pick), from, VecDeque::new(), "directed")
@@ -1302,6 +1430,8 @@ fn campaign(
             let codes = match own {
                 Some(Some(at)) => invariants.get(at).map(|check| &check.codes),
                 Some(None) => None,
+                // A call that fails gains an objective nothing, as one that reverts.
+                None if search.is_some() => None,
                 None => Some(&options.panic_codes),
             };
             if let Some(codes) = codes
@@ -1441,7 +1571,15 @@ fn campaign(
                 invariants,
                 &made,
                 (&context, spent(calls)),
-            ) | adds;
+            ) | search.as_mut().is_some_and(|search| {
+                search.reached(
+                    (&mut interp, &tree),
+                    &made,
+                    ran_from,
+                    &mut released,
+                    spent(calls),
+                )
+            }) | adds;
             // Each open property one of whose slots the call changed runs on the state it
             // made, at most [`MAX_TRIGGERED`], each a call of the run.
             let mut triggered: Vec<usize> = triggered
@@ -1591,6 +1729,7 @@ fn campaign(
                 .chain(asking.iter().map(|&(_, state, ..)| state))
                 .chain(gapping.iter().map(|&(_, state, ..)| state))
                 .chain(gapped.iter().map(|&(state, ..)| state))
+                .chain(search.as_ref().and_then(Search::held))
                 .collect();
             bound(
                 &mut tree,
@@ -1636,6 +1775,14 @@ fn campaign(
     // shared it, and the other workers would run on to the time limit.
     if let Some((hub, _)) = hub {
         hub.sync(invariants);
+    }
+    if let Some(search) = search {
+        search.decide(
+            invariants,
+            &context,
+            hub.map(|(hub, _)| &hub.best),
+            spent(calls).min(settings.calls),
+        );
     }
     progress::fuzz_event(if !open(invariants) {
         "every check failed: stopping"
@@ -2026,7 +2173,7 @@ fn check(
     let mut closer = false;
     let open = invariants
         .iter_mut()
-        .filter(|inv| inv.open() && inv.target.is_none());
+        .filter(|inv| inv.open() && inv.target.is_none() && inv.objective.is_none());
     for invariant in open {
         let mut check = Call::test(invariant.function.selector().to_vec());
         if let Some((_, sender)) = invariant.property {
@@ -2070,15 +2217,7 @@ fn confirm(
     failure: Failure,
     (context, run_calls): (&Context<'_, '_>, u64),
 ) -> (Verdict, Option<Repro>) {
-    let mut steps = Vec::new();
-    let mut at = Some(tree.loaded());
-    while let Some(state) = at {
-        if let Some(Some(step)) = made.get(state.index()) {
-            steps.push(step.clone());
-        }
-        at = tree.parent(state);
-    }
-    steps.reverse();
+    let mut steps = steps_to(tree, made, tree.loaded());
     steps.extend(last);
     if let Err(reason) = fails(&steps, &end, failure, context) {
         let verdict = Verdict::ReplayMismatch {
@@ -2133,6 +2272,20 @@ fn confirm(
     (verdict, Some(repro))
 }
 
+/// The calls that lead from the root of `tree` to `state`, by what `made` each state.
+fn steps_to(tree: &Tree, made: &[Option<Step>], state: State) -> Vec<Step> {
+    let mut steps = Vec::new();
+    let mut at = Some(state);
+    while let Some(state) = at {
+        if let Some(Some(step)) = made.get(state.index()) {
+            steps.push(step.clone());
+        }
+        at = tree.parent(state);
+    }
+    steps.reverse();
+    steps
+}
+
 /// Whether `steps`, ended as `end`, replay to `failure`.
 fn fails(
     steps: &[Step],
@@ -2165,7 +2318,7 @@ fn calls_of(steps: &[Step], end: &End) -> Vec<Call> {
 fn shrink(steps: &mut Vec<Step>, end: &End, failure: Failure, context: &Context<'_, '_>) {
     let original = steps.clone();
     if let Ok(mut replayer) = replay::Replayer::new(context.inputs) {
-        shrink_with(steps, end, context, |trial| {
+        shrink_with(steps, end, (context, context.shrink_limit), |trial| {
             replayer.replay(&calls_of(trial, end), failure).is_ok()
         });
         if fails(steps, end, failure, context).is_ok() {
@@ -2173,45 +2326,30 @@ fn shrink(steps: &mut Vec<Step>, end: &End, failure: Failure, context: &Context<
         }
         *steps = original;
     }
-    shrink_with(steps, end, context, |trial| {
+    shrink_with(steps, end, (context, context.shrink_limit), |trial| {
         fails(trial, end, failure, context).is_ok()
     });
 }
 
-/// Shrinks `steps` while `fails` holds of them, within the context's replays: drops each
-/// call it can (a failing target call stays last), then simplifies each call's arguments,
-/// value and wait, until a round changes nothing.
+/// Shrinks `steps` while `fails` holds of them, within `limit` replays: drops the
+/// calls it can ([`drop_steps`]; a failing target call stays last), simplifies each call's
+/// arguments, value and wait, lowers its numbers ([`minimize_numbers`]) and gives calls one
+/// sender where it can ([`unify_senders`]), until a round changes nothing. A sequence of
+/// calls tried once is never replayed again.
 fn shrink_with(
     steps: &mut Vec<Step>,
     end: &End,
-    context: &Context<'_, '_>,
+    (context, limit): (&Context<'_, '_>, u64),
     mut fails: impl FnMut(&[Step]) -> bool,
 ) {
-    let mut budget = context.shrink_limit;
-    let mut still_fails = |trial: &[Step]| {
-        let Some(left) = budget.checked_sub(1) else {
-            return false;
-        };
-        budget = left;
-        fails(trial)
-    };
+    let mut trials = Trials::new(limit);
+    let mut still_fails = |trial: &[Step]| trials.fails(trial, &mut fails);
     let droppable = |steps: &[Step]| match end {
         End::Invariant { .. } => steps.len(),
         End::Target => steps.len().saturating_sub(1),
     };
     loop {
-        let mut changed = false;
-        let mut at = 0;
-        while at < droppable(steps) {
-            let mut trial = steps.clone();
-            trial.remove(at);
-            if still_fails(&trial) {
-                *steps = trial;
-                changed = true;
-            } else {
-                at += 1;
-            }
-        }
+        let mut changed = drop_steps(steps, droppable, wait_with, &mut still_fails);
         for at in 0..steps.len() {
             'simpler: while let Some(step) = steps.get(at) {
                 for candidate in simpler(step, context) {
@@ -2228,10 +2366,265 @@ fn shrink_with(
                 break;
             }
         }
+        changed |= minimize_numbers(steps, context, &mut still_fails);
+        changed |= unify_senders(steps, &mut still_fails);
         if !changed {
             break;
         }
     }
+}
+
+/// Sends each call of `steps` from the lowest of their senders, one at a time, where
+/// `still_fails` still holds, as Echidna's shrinker pulls senders down: a counterexample
+/// that one account can run reads as one. Whether it moved any.
+fn unify_senders(steps: &mut Vec<Step>, still_fails: &mut impl FnMut(&[Step]) -> bool) -> bool {
+    let Some(lowest) = steps.iter().map(|step| step.call.sender).min() else {
+        return false;
+    };
+    let mut changed = false;
+    for at in 0..steps.len() {
+        let mut trial = steps.clone();
+        let Some(step) = trial.get_mut(at) else {
+            continue;
+        };
+        if step.call.sender == lowest {
+            continue;
+        }
+        step.call.sender = lowest;
+        if still_fails(&trial) {
+            *steps = trial;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// The shrink's replays: at most `left` more, and what each sequence of calls replayed to,
+/// so no sequence is replayed twice, as Foundry's and Hypothesis's shrinkers skip a
+/// candidate they tried.
+struct Trials {
+    left: u64,
+    seen: FxHashMap<Vec<Call>, bool>,
+}
+
+impl Trials {
+    fn new(left: u64) -> Self {
+        Self {
+            left,
+            seen: FxHashMap::default(),
+        }
+    }
+
+    /// Whether `trial` fails: what it replayed to before, else `fails`, one of the replays
+    /// left; false once none is.
+    fn fails(&mut self, trial: &[Step], fails: &mut impl FnMut(&[Step]) -> bool) -> bool {
+        let key = trial.iter().map(|step| step.call.clone()).collect();
+        let left = &mut self.left;
+        *self
+            .seen
+            .entry(key)
+            .or_insert_with(|| match left.checked_sub(1) {
+                Some(fewer) => {
+                    *left = fewer;
+                    fails(trial)
+                }
+                None => false,
+            })
+    }
+}
+
+/// Lowers each integer argument of `steps`, keeping its sign, then the value each call
+/// sends and the seconds and blocks it waits, in turn, to the least magnitude at which
+/// `still_fails` holds that [`lowest_failing`] finds. Whether it lowered any.
+fn minimize_numbers(
+    steps: &mut Vec<Step>,
+    context: &Context<'_, '_>,
+    still_fails: &mut impl FnMut(&[Step]) -> bool,
+) -> bool {
+    let mut changed = false;
+    for at in 0..steps.len() {
+        let Some(step) = steps.get(at) else {
+            continue;
+        };
+        for (leaf, (scalar, value)) in input::leaves(&step.args).into_iter().enumerate() {
+            let (mask, negative) = match scalar {
+                Some(Scalar::Uint(width)) => (width.mask(), false),
+                Some(Scalar::Int(width)) => {
+                    (width.mask(), value.bit(usize::from(width.bits()) - 1))
+                }
+                Some(Scalar::Address | Scalar::Bool | Scalar::FixedBytes(_)) | None => continue,
+            };
+            let signed = |magnitude: U256| {
+                if negative {
+                    U256::ZERO.wrapping_sub(magnitude) & mask
+                } else {
+                    magnitude
+                }
+            };
+            // Negating twice gives the value back, so `signed` also gives its magnitude.
+            let magnitude = signed(value);
+            changed |= lower(steps, at, magnitude, still_fails, |step, magnitude| {
+                let callee = context.callees.get(step.callee)?;
+                let args = input::set_leaf(&step.args, leaf, signed(magnitude));
+                Some(Step {
+                    call: Call {
+                        calldata: calldata(&callee.target, &args),
+                        ..step.call.clone()
+                    },
+                    callee: step.callee,
+                    args,
+                })
+            });
+        }
+        let Some(call) = steps.get(at).map(|step| step.call.clone()) else {
+            continue;
+        };
+        changed |= lower(steps, at, call.value, still_fails, |step, value| {
+            Some(Step {
+                call: Call {
+                    value,
+                    ..step.call.clone()
+                },
+                ..step.clone()
+            })
+        });
+        changed |= lower(steps, at, call.delay.0, still_fails, |step, seconds| {
+            Some(Step {
+                call: Call {
+                    delay: (seconds, step.call.delay.1),
+                    ..step.call.clone()
+                },
+                ..step.clone()
+            })
+        });
+        changed |= lower(steps, at, call.delay.1, still_fails, |step, blocks| {
+            Some(Step {
+                call: Call {
+                    delay: (step.call.delay.0, blocks),
+                    ..step.call.clone()
+                },
+                ..step.clone()
+            })
+        });
+    }
+    changed
+}
+
+/// Lowers one number of step `at`, now `magnitude`, with [`lowest_failing`]: `with` gives the
+/// step with it set to a candidate. Whether it lowered it.
+fn lower(
+    steps: &mut Vec<Step>,
+    at: usize,
+    magnitude: U256,
+    still_fails: &mut impl FnMut(&[Step]) -> bool,
+    with: impl Fn(&Step, U256) -> Option<Step>,
+) -> bool {
+    let lowest = lowest_failing(magnitude, |candidate| {
+        let Some(lowered) = steps.get(at).and_then(|step| with(step, candidate)) else {
+            return false;
+        };
+        let mut trial = steps.clone();
+        if let Some(slot) = trial.get_mut(at) {
+            *slot = lowered;
+        }
+        let fails = still_fails(&trial);
+        if fails {
+            *steps = trial;
+        }
+        fails
+    });
+    lowest != magnitude
+}
+
+/// The least value below `value`, at which `fails_at` holds, that the search reaches. First
+/// jumps: 0, 1, the low 8 and 16 bits of `value`, then `value` shifted right, least first,
+/// each below the least that held so far (Hypothesis's `shift_right`), which land in a band far below
+/// `value` where it holds. Then a bisection between the greatest value seen where it doesn't
+/// hold and the least where it does, as Foundry's shrinker lowers an integer. Halving alone
+/// stops at the first half that no longer fails: yETH's unbacked first deposits come in
+/// bands. `value` itself where nothing below holds.
+fn lowest_failing(value: U256, mut fails_at: impl FnMut(U256) -> bool) -> U256 {
+    let mut high = value;
+    let mut low = None;
+    let jumps = [
+        U256::ZERO,
+        U256::from(1u8),
+        value & U256::from(0xffu16),
+        value & U256::from(0xffffu32),
+    ];
+    let shifts = (1..value.bit_len()).rev().map(|by| value >> by);
+    for candidate in jumps.into_iter().chain(shifts) {
+        if candidate >= high {
+            continue;
+        }
+        if fails_at(candidate) {
+            high = candidate;
+        } else if low.is_none_or(|low| candidate > low) {
+            low = Some(candidate);
+        }
+    }
+    let Some(mut low) = low else {
+        return high;
+    };
+    while high - low > U256::from(1u8) {
+        let middle = low + ((high - low) >> 1usize);
+        if fails_at(middle) {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    high
+}
+
+/// Drops the runs of `steps` that `still_fails` holds without, among the first
+/// `droppable(steps)`: runs of half of those first, then halves of that, down to single
+/// steps, as delta debugging does. `fold` gives each dropped step to the step after the run,
+/// if there is one: a call's wait would go with it, and the calls after it would run earlier
+/// than the failure needs, as Foundry and Medusa carry a removed call's delay. Whether it
+/// dropped any.
+///
+/// A failure is found at the end of a long chain, and most often needs few of its calls: one
+/// at a time, each replay of all the rest, dropping 830 calls before a yETH first deposit
+/// replayed about 345,000 calls and took a minute, where halving takes a few replays.
+fn drop_steps<T: Clone>(
+    steps: &mut Vec<T>,
+    droppable: impl Fn(&[T]) -> usize,
+    fold: impl Fn(&mut T, &T),
+    still_fails: &mut impl FnMut(&[T]) -> bool,
+) -> bool {
+    let mut changed = false;
+    let mut run = (droppable(steps) / 2).max(1);
+    loop {
+        let mut at = 0;
+        while at < droppable(steps) {
+            let end = (at + run).min(droppable(steps));
+            let mut trial = steps.clone();
+            let dropped: Vec<T> = trial.drain(at..end).collect();
+            if let Some(next) = trial.get_mut(at) {
+                for step in &dropped {
+                    fold(next, step);
+                }
+            }
+            if still_fails(&trial) {
+                *steps = trial;
+                changed = true;
+            } else {
+                at = end;
+            }
+        }
+        if run == 1 {
+            return changed;
+        }
+        run /= 2;
+    }
+}
+
+/// `step` waiting as well what `dropped` waited before it.
+fn wait_with(step: &mut Step, dropped: &Step) {
+    let (seconds, blocks) = &mut step.call.delay;
+    *seconds = seconds.saturating_add(dropped.call.delay.0);
+    *blocks = blocks.saturating_add(dropped.call.delay.1);
 }
 
 /// The steps one simplification from `step`: each of its arguments shrunk
@@ -2900,9 +3293,175 @@ mod tests {
 
     use ouroboros_concrete::{Account, Code};
     use ouroboros_evm::Hardfork;
-    use ouroboros_evm::abi::Scalar;
     use ouroboros_expr::Width;
     use std::rc::Rc;
+
+    /// [`drop_steps`] over the numbers below `len`, failing while it keeps every one of
+    /// `needed`: what it keeps, how many trials it took, and whether it dropped any.
+    fn dropped(
+        len: usize,
+        needed: &[usize],
+        droppable: impl Fn(&[usize]) -> usize,
+    ) -> (Vec<usize>, usize, bool) {
+        let mut steps: Vec<usize> = (0..len).collect();
+        let mut trials = 0;
+        let changed = drop_steps(
+            &mut steps,
+            droppable,
+            |_, _| {},
+            &mut |trial: &[usize]| {
+                trials += 1;
+                needed.iter().all(|step| trial.contains(step))
+            },
+        );
+        (steps, trials, changed)
+    }
+
+    /// [`lowest_failing`] from `value` where `fails` says: what it returns, and the values it
+    /// tried.
+    fn lowered(value: u128, fails: impl Fn(u128) -> bool) -> (u128, Vec<u128>) {
+        let mut tried = Vec::new();
+        let lowest = lowest_failing(U256::from(value), |candidate| {
+            let candidate = candidate.to::<u128>();
+            tried.push(candidate);
+            fails(candidate)
+        });
+        (lowest.to::<u128>(), tried)
+    }
+
+    #[test]
+    fn a_number_is_lowered_to_where_its_failure_starts() {
+        // 2^94 - 1, failing from 10^6 up: halving it once more would never get there.
+        let (lowest, tried) = lowered((1 << 94) - 1, |value| value >= 1_000_000);
+        assert_eq!(lowest, 1_000_000);
+        assert!(tried.len() < 100, "{} tries", tried.len());
+    }
+
+    #[test]
+    fn a_failure_in_a_band_is_lowered_to_the_bands_low_end() {
+        // Fails only in 2^40..2^41 and at the value itself.
+        let value = (1u128 << 94) - 1;
+        let (lowest, _) = lowered(value, |v| v == value || (1 << 40..1 << 41).contains(&v));
+        assert_eq!(lowest, 1 << 40);
+    }
+
+    #[test]
+    fn a_jump_to_the_low_bits_skips_past_a_gap() {
+        // Below the value, fails only at its low byte, 9, or its low 16 bits, 0x509.
+        let value = (1u128 << 80) + 0x509;
+        assert_eq!(lowered(value, |v| v == value || v == 9).0, 9);
+        assert_eq!(lowered(value, |v| v == value || v == 0x509).0, 0x509);
+    }
+
+    #[test]
+    fn a_value_nothing_below_fails_at_is_kept() {
+        assert_eq!(lowered(1000, |value| value == 1000).0, 1000);
+        assert_eq!(lowered(0, |_| true), (0, Vec::new()));
+    }
+
+    #[test]
+    fn a_long_chain_is_cut_to_the_calls_its_failure_needs_in_few_trials() {
+        let (kept, trials, changed) = dropped(1000, &[700, 999], <[usize]>::len);
+        assert_eq!(kept, [700, 999]);
+        assert!(changed);
+        // One at a time takes a trial per call.
+        assert!(trials < 100, "{trials} trials");
+    }
+
+    #[test]
+    fn a_chain_that_needs_every_call_keeps_them() {
+        let (kept, _, changed) = dropped(7, &[0, 1, 2, 3, 4, 5, 6], <[usize]>::len);
+        assert_eq!(kept, [0, 1, 2, 3, 4, 5, 6]);
+        assert!(!changed);
+    }
+
+    #[test]
+    fn a_call_past_the_droppable_ones_stays() {
+        let (kept, _, changed) = dropped(10, &[], |steps: &[usize]| steps.len().saturating_sub(1));
+        assert_eq!(kept, [9]);
+        assert!(changed);
+    }
+
+    #[test]
+    fn a_dropped_steps_wait_goes_to_the_step_after_it() {
+        // (wait, id): only id 3 is needed, and only if it runs at least 60 after the start.
+        let mut steps: Vec<(u32, u32)> = vec![(10, 0), (20, 1), (30, 2), (0, 3)];
+        let changed = drop_steps(
+            &mut steps,
+            <[(u32, u32)]>::len,
+            |next, dropped| next.0 += dropped.0,
+            &mut |trial: &[(u32, u32)]| {
+                trial.iter().any(|&(_, id)| id == 3)
+                    && trial.iter().map(|&(wait, _)| wait).sum::<u32>() >= 60
+            },
+        );
+        assert!(changed);
+        assert_eq!(steps, [(60, 3)]);
+    }
+
+    /// A step of callee 0, no arguments, waiting `delay`.
+    fn waiting(delay: (u64, u64)) -> Step {
+        Step {
+            call: Call {
+                delay: (U256::from(delay.0), U256::from(delay.1)),
+                ..Call::test(Vec::new())
+            },
+            callee: 0,
+            args: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn calls_take_the_lowest_sender_where_the_failure_allows() {
+        let from = |sender: u8| Step {
+            call: Call {
+                sender: Address::with_last_byte(sender),
+                ..waiting((0, 0)).call
+            },
+            ..waiting((0, 0))
+        };
+        // The failure needs the last call from 3.
+        let mut steps = vec![from(2), from(1), from(3), from(3)];
+        let changed = unify_senders(&mut steps, &mut |trial: &[Step]| {
+            trial
+                .last()
+                .is_some_and(|step| step.call.sender == Address::with_last_byte(3))
+        });
+        assert!(changed);
+        let senders: Vec<u8> = steps.iter().map(|step| step.call.sender[19]).collect();
+        assert_eq!(senders, [1, 1, 1, 3]);
+        assert!(!unify_senders(&mut Vec::new(), &mut |_: &[Step]| true));
+    }
+
+    #[test]
+    fn a_step_takes_a_dropped_steps_seconds_and_blocks() {
+        let mut step = waiting((5, 1));
+        wait_with(&mut step, &waiting((60, 7)));
+        assert_eq!(step.call.delay, (U256::from(65u8), U256::from(8u8)));
+    }
+
+    #[test]
+    fn a_sequence_tried_once_is_never_replayed_again() {
+        let mut trials = Trials::new(2);
+        let mut replays = 0;
+        let mut fails = |trial: &[Step]| {
+            replays += 1;
+            trial.len() == 1
+        };
+        let (one, two) = ([waiting((1, 0))], [waiting((1, 0)), waiting((2, 0))]);
+        assert!(trials.fails(&one, &mut fails));
+        assert!(trials.fails(&one, &mut fails));
+        assert!(!trials.fails(&two, &mut fails));
+        // No replay left: a new sequence isn't replayed, a known one keeps its answer.
+        assert!(!trials.fails(&[waiting((3, 0))], &mut fails));
+        assert!(trials.fails(&one, &mut fails));
+        assert_eq!(replays, 2);
+    }
+
+    #[test]
+    fn an_empty_chain_is_left_empty() {
+        assert_eq!(dropped(0, &[], <[usize]>::len), (Vec::new(), 0, false));
+    }
 
     /// A full lineup refreshes after the minimum; a thin one waits in proportion, and an
     /// empty one as long as a lineup of one.

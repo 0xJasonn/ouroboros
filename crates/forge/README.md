@@ -267,7 +267,7 @@ How a campaign works:
 | `--max-tree-mb N` | 1,024 | Memory for the state tree. |
 | `--repro DIR` | off | Write each failure as a forge test in `DIR`. |
 | `--no-directed` | directed on | Turn off directed calls toward paths no call has run. |
-| `--symbolic-worker` | off | A depth-first symbolic descent beside the campaign. It asks the engine for calls that take branch sides no kept call took, then runs them first. |
+| `--symbolic-worker` | off | A depth-first symbolic descent beside the campaign. It asks the engine for calls that take branch sides no kept call took, then runs them first. For an objective it also asks for amounts that raise it. |
 | `--domains` | off | When a handler has stalled (30 of its last 32 undirected calls reverted), the engine explores it from the current state, and half its fresh calls then draw arguments from the ranges a path allows. |
 | `--domains-branch-only` | off | `--domains` without the SMT solver: only the in-house branch checker. |
 
@@ -284,6 +284,48 @@ with their senders, values, waits and calldata, and ends as the counterexample d
 ouroboros fuzz --repro test/repro
 forge test --match-path 'test/repro/*'     # fails until the bug is fixed
 ```
+
+### Objectives
+
+`ouroboros fuzz` also maximizes (experimental). An objective is a function without arguments
+that returns one `int256`, named `optimize…`, or `invariant…` as in forge's optimization mode:
+
+```solidity
+function optimize_profit() public returns (int256) {
+    attacker.withdrawEverythingAndSwapToWeth(); // undone after each reading
+    return int256(weth.balanceOf(address(attacker))) - int256(START);
+}
+```
+
+The objective is read after every kept call and what it changes is undone, so it can unwind
+the attacker's positions itself: the search then needs only the calls that make the profit,
+not those that collect it. Each objective gets a campaign of its own with the whole `--calls`
+budget. A handler's failed assertion counts as a revert there and doesn't end it.
+
+- **What is kept.** Besides new coverage, a state is kept when its call moved the value
+  further, down or up, than any call of its function after the same function had. States
+  aren't ranked by their value: an attack pays before it collects.
+- **Climbing.** Half the calls go to the best sequences found, one for each order of
+  functions. A climb drops the calls a sequence doesn't need, and then raises the value:
+  amounts together or alone in growing steps up to the edge of a revert, one amount after
+  another moved, one more call, and, once the amounts have settled, blocks of calls repeated.
+  A sequence that ends in a loss is only given more calls, since the one that collects may be
+  all it lacks. A call that reverts is mended from what it was compared with just before.
+- **Solving.** With `--symbolic-worker`, a climb also asks the engine for the integer
+  arguments and value of one of the sequence's last nine calls that end above what it has,
+  the calls after it run as they are. It bisects on how much more a path
+  can return, and each answer is run before it counts. It reaches what no step toward it hints at,
+  such as the pair two equations allow. Where steps do lead there, the same time spent on
+  more `--calls` found more on the protocols tried.
+- **The verdict** is `MAX`, the largest value found with its calls, returned again after a
+  fresh deployment and shrunk. It is never proven the largest. More calls are made only for
+  more than a millionth of the value, and a sequence has 200 at most: the verdict says when
+  the best one is that long, as an objective that rises with every call has no largest value.
+- With `--repro DIR` the calls become a forge test that fails while they still return that
+  much.
+
+In Chimera mode the objectives are those of Echidna's `testMode: optimization` (functions
+with `prefix`) and of Medusa's `optimizationTesting`.
 
 ## Forks and live contracts
 

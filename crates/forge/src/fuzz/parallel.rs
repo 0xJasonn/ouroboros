@@ -9,6 +9,7 @@
 //! worker's lines go to the LCOV report, and its paths to `paths.json`. Runs with more than
 //! one worker don't repeat.
 
+use std::cmp::Reverse;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
@@ -16,6 +17,7 @@ use std::thread;
 use alloy_primitives::{U256, keccak256};
 
 use super::domains::{Book, Shelf};
+use super::objective::Shared;
 use super::{Check, Ran, Settings, campaign};
 use crate::artifacts::{Artifact, Index};
 use crate::runner::{Options, Verdict};
@@ -32,6 +34,8 @@ pub(super) struct Hub {
     /// How many times the lead has shared its domains, and the last it shared.
     shared: AtomicU64,
     shelf: Mutex<Shelf>,
+    /// For an objective's campaigns, the best sequence any has found.
+    pub(super) best: Shared,
 }
 
 impl Hub {
@@ -41,6 +45,7 @@ impl Hub {
             failed: (0..checks).map(|_| AtomicBool::new(false)).collect(),
             shared: AtomicU64::new(0),
             shelf: Mutex::new(Shelf::default()),
+            best: Shared::default(),
         }
     }
 
@@ -106,7 +111,7 @@ fn seed(seed: u64, worker: usize) -> u64 {
 
 /// The campaigns behind [`super::run`]: `settings.jobs` of them, their verdicts merged into
 /// `checks`. A check fails if any worker failed it, with the shortest counterexample any
-/// found; the calls and states are every worker's.
+/// found, and an objective's largest value is the largest any found; the calls and states are every worker's.
 pub(super) fn campaigns(
     artifact: &Artifact,
     index: &Index,
@@ -179,12 +184,7 @@ fn merge(
             Some(merged) => {
                 merged.calls += ran.calls;
                 merged.states += ran.states;
-                merged.reverts.merge(&ran.reverts);
-                merged.paths.union(&ran.paths);
-                merged.found.merge(&ran.found);
-                if let (Some(merged), Some(ran)) = (&mut merged.domains, &ran.domains) {
-                    merged.add(ran);
-                }
+                merged.absorb(ran);
             }
         }
     }
@@ -194,8 +194,9 @@ fn merge(
             .filter_map(|copy| copy.get_mut(at))
             .filter(|copy| copy.verdict.is_some());
         let best = decided.min_by_key(|copy| match &copy.verdict {
-            Some(Verdict::Fail { counterexample }) => (0, counterexample.len()),
-            Some(_) | None => (1, 0),
+            Some(Verdict::Fail { counterexample }) => (0, None, counterexample.len()),
+            Some(Verdict::Max { value, inputs, .. }) => (1, Some(Reverse(*value)), inputs.len()),
+            Some(_) | None => (2, None, 0),
         });
         if let Some(best) = best {
             check.verdict = best.verdict.take();
@@ -214,7 +215,6 @@ mod tests {
     use super::*;
     use crate::fuzz::domains::Footprint;
     use crate::fuzz::paths::Paths;
-    use crate::natspec::PanicCodes;
     use crate::runner::domain::{Found, Label, Witness};
 
     /// The first worker keeps the run's seed; the others' are distinct and not the next
@@ -237,15 +237,7 @@ mod tests {
     }
 
     fn open(function: &Function) -> Check<'_> {
-        Check {
-            function,
-            target: None,
-            property: None,
-            codes: PanicCodes::default(),
-            verdict: None,
-            repro: None,
-            elsewhere: false,
-        }
+        Check::new(function)
     }
 
     /// A check one worker failed is decided elsewhere for the others, which stop checking
@@ -303,6 +295,26 @@ mod tests {
         let results = (0..3).map(|_| Ok(Ran::default())).collect();
         merge(&mut checks, &mut copies, results).unwrap();
         assert_eq!(checks[0].verdict, Some(fail(2)));
+    }
+
+    /// The merged run's largest value is the largest any worker found, with the fewest calls.
+    #[test]
+    fn the_merge_keeps_the_largest_value() {
+        let function = Function::parse("optimize_a() returns (int256)").unwrap();
+        let max = |value: &str, calls: usize| Verdict::Max {
+            value: value.parse().unwrap(),
+            inputs: vec![(String::from("call"), String::new()); calls],
+            open: None,
+        };
+        let mut checks = vec![open(&function)];
+        let mut copies: Vec<Vec<Check<'_>>> = (0..4).map(|_| checks.clone()).collect();
+        copies[0][0].verdict = Some(max("-3", 1));
+        copies[1][0].elsewhere = true;
+        copies[2][0].verdict = Some(max("8", 5));
+        copies[3][0].verdict = Some(max("8", 4));
+        let results = (0..4).map(|_| Ok(Ran::default())).collect();
+        merge(&mut checks, &mut copies, results).unwrap();
+        assert_eq!(checks[0].verdict, Some(max("8", 4)));
     }
 
     /// A worker other than the lead has no helper: it draws from the domains the lead shares,

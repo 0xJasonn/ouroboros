@@ -3328,6 +3328,7 @@ fn invariants_follow_forge() {
             | Verdict::RevertAll
             | Verdict::Vacuous
             | Verdict::Error(_)
+            | Verdict::Max { .. }
             | Verdict::NoFailure { .. } => panic!("{contract} {signature}: {verdict:?}"),
         };
         (limits, states.to_vec())
@@ -7311,6 +7312,7 @@ fn calls_from_the_test_run_as_transactions_of_their_own_as_in_forge() {
             | Verdict::Bounded { .. }
             | Verdict::Vacuous
             | Verdict::Error(_)
+            | Verdict::Max { .. }
             | Verdict::NoFailure { .. }) => panic!("{test}: {other:?}"),
         };
         assert_eq!(got, expected, "{test}");
@@ -9298,6 +9300,7 @@ fn profit_holds_where_only_privileged_actors_gain_or_no_one_does() {
             | Verdict::RevertAll
             | Verdict::Vacuous
             | Verdict::Error(_)
+            | Verdict::Max { .. }
             | Verdict::NoFailure { .. } => false,
         };
         assert!(holds, "{contract}: {results:?}");
@@ -9328,6 +9331,7 @@ fn profit_is_made_without_the_chain_moving_on() {
         | Verdict::RevertAll
         | Verdict::Vacuous
         | Verdict::Error(_)
+        | Verdict::Max { .. }
         | Verdict::NoFailure { .. } => false,
     };
     assert!(holds, "{timelock:?}");

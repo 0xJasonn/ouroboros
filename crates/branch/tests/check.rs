@@ -2821,6 +2821,37 @@ fn a_side_a_split_refutes_is_never_swept() {
 }
 
 #[test]
+fn a_side_stage_2b_refutes_is_never_swept() {
+    let mut pool = ExprPool::new();
+    let (path, cond, witness) = sixes(&mut pool, 10_004);
+    let (result, stage2) = counted(&pool, &path, &witness, cond, Budget::default());
+    assert!(matches!(result, Feasibility::Infeasible), "{result:?}");
+    assert_eq!((stage2.exact_unsat, stage2.sweeps), (1, 0), "{stage2:?}");
+}
+
+/// Stage 2B gives up on a fifth power that wraps, and the sweep still finds its model.
+#[test]
+fn a_side_stage_2b_leaves_open_is_swept() {
+    let mut pool = ExprPool::new();
+    let (x, path, _) = square_hits_a_window_constant(&mut pool);
+    let center = U256::from(8_000_000_000_000_000_000u64);
+    let (mut power, mut target) = (x, center);
+    for _ in 0..4 {
+        power = pool.bin(BinOp::Mul, power, x).unwrap();
+        target = target.wrapping_mul(center);
+    }
+    let target = pool.word(target);
+    let cond = pool.eq(power, target).unwrap();
+    let witness = model_of(&pool, &[(x, 7_999_999_000_000_000_000)]);
+    let (result, stage2) = counted(&pool, &path, &witness, cond, Budget::default());
+    let Feasibility::Feasible(model) = result else {
+        panic!("{result:?} {stage2:?}");
+    };
+    assert!(satisfies(&pool, &model, &path, cond));
+    assert_eq!((stage2.exact_sat, stage2.sweeps), (0, 1), "{stage2:?}");
+}
+
+#[test]
 fn a_side_nothing_refutes_is_swept() {
     let mut pool = ExprPool::new();
     let (x, path, cond) = square_hits_a_window_constant(&mut pool);

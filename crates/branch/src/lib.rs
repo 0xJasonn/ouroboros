@@ -157,8 +157,8 @@ pub struct Stage2 {
     pub exact_unsat: u64,
     /// Stage 2B's models that hold: the side is feasible.
     pub exact_sat: u64,
-    /// Sides the constant sweep ([`repair::sweep`]) searched: those no refutation before it
-    /// ruled out.
+    /// Sides the constant sweep ([`repair::sweep`]) searched: those no stage before it
+    /// decided.
     pub sweeps: u64,
 }
 
@@ -200,7 +200,10 @@ pub fn check_counting(
         slice(pool, path, cond)
     }) {
         Early::Decided(answer) => answer,
-        Early::Left(query, bounds) => exact(pool, (&query, bounds), path, witness, cond, stage2),
+        Early::Left(query, bounds, sweeps) => {
+            let answer = exact(pool, (&query, *bounds), path, witness, cond, stage2);
+            or_swept(pool, answer, &query, witness, sweeps, stage2)
+        }
     };
     snapshots::record(pool, path, witness, cond, &answer);
     answer
@@ -234,15 +237,16 @@ pub fn check_indexed(
         index.partition(pool, checked)
     }) {
         Early::Decided(answer) => answer,
-        Early::Left(query, bounds) => {
+        Early::Left(query, bounds, sweeps) => {
             let (query, bounds) = match lawful(pool, &query) {
                 Some(query) => {
                     let bounds = Bounds::new(pool, &query);
                     (query, bounds)
                 }
-                None => (query, bounds),
+                None => (query, *bounds),
             };
-            exact(pool, (&query, bounds), path, witness, checked, stage2)
+            let answer = exact(pool, (&query, bounds), path, witness, checked, stage2);
+            or_swept(pool, answer, &query, witness, sweeps, stage2)
         }
     };
     snapshots::record(pool, path, witness, checked, &answer);
@@ -272,8 +276,9 @@ fn lawful(pool: &mut ExprPool, query: &[ExprId]) -> Option<Vec<ExprId>> {
 /// What the stages before 2B made of a check.
 enum Early {
     Decided(Feasibility),
-    /// Undecided: the query stage 2B takes, of at most [`EXACT_NODES`] nodes, and its bounds.
-    Left(Vec<ExprId>, Bounds),
+    /// Undecided: the query stage 2B takes, of at most [`EXACT_NODES`] nodes, its bounds, and
+    /// whether [`or_swept`] may sweep it.
+    Left(Vec<ExprId>, Box<Bounds>, bool),
 }
 
 /// Checks the index against substituting and slicing the whole path afresh.
@@ -375,24 +380,38 @@ fn decide(
     } else {
         None
     };
-    // After the refutations above: on a side they rule out, such as the revert of a checked
-    // operation that can't overflow, the sweep would spend its whole budget finding nothing.
-    // On yETH's pool in Vyper, which checks every operation with a branch, the sweep in
-    // their place took 96% of the run.
-    if rest_holds && budget.repairs > 0 {
-        stage2.sweeps += 1;
-        if let Some(model) = repair::sweep(pool, &query, witness) {
-            return Early::Decided(Feasibility::Feasible(model));
-        }
-    }
+    // A model of the query alone says nothing of `rest` where the witness breaks it.
+    let sweeps = rest_holds && budget.repairs > 0;
     if !budget.exact || pool.reachable_all(&query).len() > EXACT_NODES {
-        return Early::Decided(Feasibility::Inconclusive);
+        let answer = Feasibility::Inconclusive;
+        return Early::Decided(or_swept(pool, answer, &query, witness, sweeps, stage2));
     }
     let bounds = built.unwrap_or_else(|| match knowledge {
         Some(knowledge) => Bounds::from_knowledge(pool, Some(knowledge)),
         None => Bounds::new(pool, &query),
     });
-    Early::Left(query, bounds)
+    Early::Left(query, Box::new(bounds), sweeps)
+}
+
+/// `answer`, or where it is inconclusive and `sweeps` is set, the model the constant sweep
+/// ([`repair::sweep`]) finds. It comes after every stage that can refute the side, stage 2B
+/// included: on a side they rule out, such as the revert of a checked operation that can't
+/// overflow, the sweep would spend its whole budget finding nothing. On yETH's pool in Vyper,
+/// which checks every operation with a branch, the sweep before bisection took 96% of the run,
+/// and before stage 2B it took 90% of Uniswap's `check_uni_mulDiv`.
+fn or_swept(
+    pool: &ExprPool,
+    answer: Feasibility,
+    query: &[ExprId],
+    witness: &Model,
+    sweeps: bool,
+    stage2: &mut Stage2,
+) -> Feasibility {
+    if !sweeps || !matches!(answer, Feasibility::Inconclusive) {
+        return answer;
+    }
+    stage2.sweeps += 1;
+    repair::sweep(pool, query, witness).map_or(answer, Feasibility::Feasible)
 }
 
 /// `Feasible` with `found` over the witness if the path and condition hold under it, with

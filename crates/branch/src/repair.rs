@@ -1215,8 +1215,10 @@ const SWEEP_NODES: usize = 1 << 22;
 /// others: arithmetic is worst conditioned there, so an answer that is wrong only in a
 /// sliver of the inputs most often sits beside one. Each term is then bisected again
 /// between the new neighbours ([`Probe::bands`]), and the conjuncts last, the pairs nearest
-/// an edge first. Only for a variable where some divisor changes sign between the constants:
-/// a product's wrap alone is what checked arithmetic guards. A model found here gives the
+/// an edge first. Only for a variable where some signed division's divisor changes sign between
+/// the constants: a product's wrap alone is what checked arithmetic guards, and an unsigned
+/// divisor has no sign. Read as signed, any input an unsigned division divides by changes it
+/// somewhere, which cost Uniswap's `mulDiv` checks 80% of their time for no model. A model found here gives the
 /// path a witness at its branch, so the path runs before the unwitnessed ones (the engine's
 /// `defer_unwitnessed`): only at the final query would the path come too late. The points
 /// near the edges and the bands each have a budget of [`SWEEP_NODES`]; the conjuncts'
@@ -1235,12 +1237,10 @@ pub(crate) fn sweep(pool: &ExprPool, conjuncts: &[ExprId], witness: &Model) -> O
     let mut vars = Vec::new();
     let mut singular = Vec::new();
     for &id in &readers.nodes {
+        singular.extend(Singular::of(pool, id));
         match *pool.node(id) {
             Node::Const { value: _, width: _ } => constants.extend(pool.const_value(id)),
             Node::Var(var) => vars.push(var),
-            Node::Bin(BinOp::Div | BinOp::SDiv | BinOp::Mod | BinOp::SMod, _, divisor)
-            | Node::MulDiv(_, _, divisor) => singular.push(Singular::Divisor(divisor)),
-            Node::Bin(BinOp::Mul, a, b) => singular.push(Singular::Product(id, a, b)),
             Node::Bool(_)
             | Node::Not(_)
             | Node::And(_, _)
@@ -1255,6 +1255,7 @@ pub(crate) fn sweep(pool: &ExprPool, conjuncts: &[ExprId], witness: &Model) -> O
             | Node::AddMod(_, _, _)
             | Node::MulMod(_, _, _)
             | Node::MulHigh(_, _)
+            | Node::MulDiv(_, _, _)
             | Node::Concat(_, _)
             | Node::Extract {
                 hi: _,
@@ -1409,8 +1410,8 @@ pub(crate) fn sweep(pool: &ExprPool, conjuncts: &[ExprId], witness: &Model) -> O
     None
 }
 
-/// A term whose behaviour changes at a point no constant names: a divisor, changing sign,
-/// or a product `a * b` (node, operands), starting to wrap as unsigned or signed words.
+/// A term whose behaviour changes at a point no constant names: a signed division's divisor, changing
+/// sign, or a product `a * b` (node, operands), starting to wrap as unsigned or signed words.
 #[derive(Clone, Copy, Debug)]
 enum Singular {
     Divisor(ExprId),
@@ -1418,6 +1419,30 @@ enum Singular {
 }
 
 impl Singular {
+    /// The term `id` makes, if it makes one.
+    fn of(pool: &ExprPool, id: ExprId) -> Option<Self> {
+        let Node::Bin(op, a, b) = *pool.node(id) else {
+            return None;
+        };
+        match op {
+            BinOp::SDiv | BinOp::SMod => Some(Self::Divisor(b)),
+            BinOp::Mul => Some(Self::Product(id, a, b)),
+            BinOp::Add
+            | BinOp::Sub
+            | BinOp::And
+            | BinOp::Or
+            | BinOp::Xor
+            | BinOp::Div
+            | BinOp::Mod
+            | BinOp::Exp
+            | BinOp::Shl
+            | BinOp::Shr
+            | BinOp::Sar
+            | BinOp::Byte
+            | BinOp::SignExtend => None,
+        }
+    }
+
     /// The node whose value the term reads.
     fn node(self) -> ExprId {
         match self {
@@ -1678,6 +1703,24 @@ impl Probe<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An unsigned divisor has no sign to change.
+    #[test]
+    fn only_a_signed_divisions_divisor_is_singular() {
+        let mut pool = ExprPool::new();
+        let [x, y] = ["x", "y"].map(|name| pool.var(name, Sort::BitVec(Width::WORD)).unwrap());
+        for (op, singular) in [
+            (BinOp::SDiv, true),
+            (BinOp::SMod, true),
+            (BinOp::Div, false),
+            (BinOp::Mod, false),
+        ] {
+            let term = pool.bin(op, x, y).unwrap();
+            let found = Singular::of(&pool, term);
+            let divisor = matches!(found, Some(Singular::Divisor(d)) if d == y);
+            assert_eq!(divisor, singular, "{op:?}: {found:?}");
+        }
+    }
 
     #[test]
     fn odd_numbers_have_inverses_and_even_ones_none() {

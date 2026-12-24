@@ -912,7 +912,12 @@ impl ExprPool {
             self.var_ids.insert(name.to_owned(), var);
             var
         };
-        Ok(self.intern(Node::Var(var), sort))
+        Ok(self.var_expr(var))
+    }
+
+    /// The expression that reads `var`, a fresh one included.
+    pub fn var_expr(&mut self, var: VarId) -> ExprId {
+        self.intern(Node::Var(var), self.var_sort(var))
     }
 
     /// A new variable that no other call returns, named `prefix#n` for display. It is
@@ -1543,6 +1548,9 @@ impl ExprPool {
         {
             return Ok(each);
         }
+        if let Some(each) = self.against_own_arm(a, b, &mut |pool, x, y| pool.eq(x, y))? {
+            return Ok(each);
+        }
         for (k, other) in [(a, b), (b, a)] {
             let Some(k) = self.const_value(k) else {
                 continue;
@@ -1876,6 +1884,9 @@ impl ExprPool {
         {
             return Ok(each);
         }
+        if let Some(each) = self.against_own_arm(a, b, &mut |pool, x, y| pool.ult(x, y))? {
+            return Ok(each);
+        }
         // Bounds settle a comparison with a constant: `c < x` fails if `x` can't exceed
         // `c`, and `x < c` holds if `x` can't reach it.
         if ca.is_some_and(|x| self.upper_bound(b) <= x) {
@@ -1941,6 +1952,9 @@ impl ExprPool {
         {
             return Ok(each);
         }
+        if let Some(each) = self.against_own_arm(a, b, &mut |pool, x, y| pool.slt(x, y))? {
+            return Ok(each);
+        }
         Ok(self.intern(Node::Slt(a, b), Sort::Bool))
     }
 
@@ -1976,6 +1990,14 @@ impl ExprPool {
             && let Some(each) = self.per_leaf(a, b, &mut |pool, x, y| pool.bin(op, x, y))?
         {
             return Ok(each);
+        }
+        // A pair that one condition swaps, combined in either order: the sum, product or `XOR`
+        // of a sorted pair is that of the pair.
+        if op.is_commutative()
+            && let (&Node::Ite(c, p, q), &Node::Ite(d, r, s)) = (self.node(a), self.node(b))
+            && (c, p, q) == (d, s, r)
+        {
+            return self.bin(op, p, q);
         }
         if let Some(rewritten) = self.rewritten_bin(op, a, b, width)? {
             return Ok(rewritten);
@@ -2481,6 +2503,32 @@ impl ExprPool {
             return Ok(None);
         }
         self.leafwise(a, b, f).map(Some)
+    }
+
+    /// The comparison `f` of a word that chooses between two with one of the two, arm by arm:
+    /// on that arm it is `f(x, x)`, a constant, so the term doesn't grow. Where the choice
+    /// itself compares the two, as in `max(x, k) >= x`, the rest often folds with it.
+    fn against_own_arm(
+        &mut self,
+        a: ExprId,
+        b: ExprId,
+        f: &mut impl FnMut(&mut Self, ExprId, ExprId) -> Result<ExprId, SortError>,
+    ) -> Result<Option<ExprId>, SortError> {
+        if self.sort(a) == Sort::Bool {
+            return Ok(None);
+        }
+        let (cond, then, other) = match (self.node(a), self.node(b)) {
+            (&Node::Ite(cond, then, other), _) if then == b || other == b => {
+                (cond, (then, b), (other, b))
+            }
+            (_, &Node::Ite(cond, then, other)) if then == a || other == a => {
+                (cond, (a, then), (a, other))
+            }
+            _ => return Ok(None),
+        };
+        let then = f(self, then.0, then.1)?;
+        let other = f(self, other.0, other.1)?;
+        self.choose(cond, then, other).map(Some)
     }
 
     /// Whether `id` is a word that is 1 where a condition holds and 0 elsewhere: a
@@ -3096,6 +3144,15 @@ impl ExprPool {
                         continue;
                     }
                 }
+                // A mask that keeps every bit read of a word joined from parts: solc's
+                // `abi.encodeCall` packs a word four bytes past a word boundary through
+                // `and(x, 2^224 - 1)`, and without this the word read back is another
+                // expression than the one written. Any other masked word is read whole, to
+                // join back into itself.
+                Node::Bin(BinOp::And, a, b) if let Some(kept) = self.kept_by_mask(a, b, hi, lo) => {
+                    arg = kept;
+                    continue;
+                }
                 Node::Bool(_)
                 | Node::Const { value: _, width: _ }
                 | Node::Var(_)
@@ -3134,6 +3191,17 @@ impl ExprPool {
             return Ok(self.mk_const(U256::ZERO, result));
         }
         Ok(self.intern(Node::Extract { hi, lo, arg }, Sort::BitVec(result)))
+    }
+
+    /// The operand of `a & b` that the other, a constant, leaves as it is in bits `hi` down to
+    /// `lo`, if it is a word joined from parts.
+    fn kept_by_mask(&self, a: ExprId, b: ExprId, hi: u16, lo: u16) -> Option<ExprId> {
+        let ones = Width::new(hi - lo + 1)?.mask();
+        [(a, b), (b, a)].into_iter().find_map(|(mask, kept)| {
+            let mask = self.const_value(mask)?;
+            let joined = matches!(self.node(kept), Node::Concat(_, _));
+            (joined && evm::extract(mask, hi, lo) == ones).then_some(kept)
+        })
     }
 
     /// Whether bits `hi` down to `lo` of `id` are known to be zero, from the bounded look

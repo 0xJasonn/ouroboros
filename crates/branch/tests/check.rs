@@ -19,7 +19,10 @@ use std::hash::{Hash, Hasher};
 use std::io::Write;
 
 use alloy_primitives::U256;
-use ouroboros_branch::{Budget, Feasibility, Stage2, bisection_candidate, check, check_counting};
+use ouroboros_branch::{
+    Budget, Feasibility, PathIndex, Stage2, bisection_candidate, check, check_counting,
+    check_indexed,
+};
 use ouroboros_expr::{BinOp, Evaluator, ExprId, ExprPool, Model, Node, Sort, Value, Width, eval};
 use ouroboros_smt::{Solver, Verdict, print};
 use proptest::prelude::*;
@@ -1932,22 +1935,16 @@ fn what_the_in_house_solver_cannot_decide_is_inconclusive() {
     );
 }
 
-/// `x·10^18 smod x ≠ 0` for `1 ≤ x < 2^30`: the lifting's remainder is a fresh value whose
-/// model the query rejects.
+/// `byte(y, x) > 10` for `x ≤ 10`: the lifting's byte is a fresh value whose model the query
+/// rejects.
 #[test]
 fn a_spurious_model_is_inconclusive() {
     let mut pool = ExprPool::new();
-    let x = pool.var("x", WORD).unwrap();
-    let (zero, bound, wad) = (
-        pool.word(w(0)),
-        pool.word(w(1 << 30)),
-        pool.word(w(10u64.pow(18))),
-    );
-    let path = [pool.ult(zero, x).unwrap(), pool.ult(x, bound).unwrap()];
-    let scaled = pool.bin(BinOp::Mul, x, wad).unwrap();
-    let remainder = pool.bin(BinOp::SMod, scaled, x).unwrap();
-    let divides = pool.eq(remainder, zero).unwrap();
-    let cond = pool.not(divides).unwrap();
+    let (x, y) = (pool.var("x", WORD).unwrap(), pool.var("y", WORD).unwrap());
+    let (ten, eleven) = (pool.word(w(10)), pool.word(w(11)));
+    let path = [pool.ult(x, eleven).unwrap()];
+    let byte = pool.bin(BinOp::Byte, y, x).unwrap();
+    let cond = pool.ult(ten, byte).unwrap();
     let (result, stage2) = counted(&pool, &path, &Model::new(), cond, Budget::default());
     assert!(matches!(result, Feasibility::Inconclusive), "{result:?}");
     assert_eq!((stage2.exact, stage2.exact_sat), (1, 0), "{stage2:?}");
@@ -2129,6 +2126,101 @@ fn wad_ratio_window(pool: &mut ExprPool, debt: ExprId, deposits: ExprId) -> (Vec
     let gap = pool.bin(BinOp::Sub, below_wad, ratio).unwrap();
     let cond = pool.ult(gap, billion).unwrap();
     (vec![under_deposits, at_least_floor, below_one], cond)
+}
+
+/// The zero witness most paths start with: `x * y` moves with neither factor alone, so one
+/// becomes 1. forge's `checkMaxExceedsValue` is this over `10 ** decimals`.
+#[test]
+fn repair_lifts_a_product_whose_factors_are_both_zero() {
+    let mut pool = ExprPool::new();
+    let x = pool.var("x", WORD).unwrap();
+    let y = pool.var("y", WORD).unwrap();
+    let d = pool.var("d", WORD).unwrap();
+    let product = pool.bin(BinOp::Mul, x, y).unwrap();
+    let quotient = pool.bin(BinOp::Div, product, d).unwrap();
+    let (two, four) = (pool.word(w(2)), pool.word(w(4)));
+    let zero = pool.word(w(0));
+    let no_divisor = pool.eq(d, zero).unwrap();
+    let path = [pool.not(no_divisor).unwrap()];
+    let above = pool.ult(two, quotient).unwrap();
+    let below = pool.ult(quotient, four).unwrap();
+    let cond = pool.and(above, below).unwrap();
+    let witness = witness_of(&pool, &[(x, 0), (y, 0), (d, 7)]);
+    let model = repaired_from(&pool, &path, &witness, cond);
+    let value = ouroboros_expr::eval(&pool, &model, quotient);
+    assert_eq!(value, Value::word(w(3)));
+}
+
+/// The same over `10 ** n`, one `ite` for each exponent: their comparisons come after the
+/// condition's own, so they don't take the whole budget.
+#[test]
+fn repair_tries_a_conditions_own_comparison_before_a_powers() {
+    let mut pool = ExprPool::new();
+    let x = pool.var("x", WORD).unwrap();
+    let y = pool.var("y", WORD).unwrap();
+    let n = pool.var("n", WORD).unwrap();
+    let product = pool.bin(BinOp::Mul, x, y).unwrap();
+    let mut power = pool.word(w(0));
+    for exponent in (0..77u64).rev() {
+        let this = pool.word(w(exponent));
+        let value = pool.word(w(10).pow(w(exponent)));
+        let is_this = pool.eq(n, this).unwrap();
+        power = pool.ite(is_this, value, power).unwrap();
+    }
+    let quotient = pool.bin(BinOp::Div, product, power).unwrap();
+    let two = pool.word(w(2));
+    let cond = pool.ult(two, quotient).unwrap();
+    let witness = witness_of(&pool, &[(x, 0), (y, 0), (n, 0)]);
+    repaired_from(&pool, &[], &witness, cond);
+}
+
+/// A remainder of a product, as Solidity writes it and as `%`, is hit through the other
+/// factor's inverse modulo the divisor, near the factor's own value so its bound holds.
+#[test]
+fn repair_solves_a_products_remainder_for_a_factor() {
+    for written_out in [false, true] {
+        let mut pool = ExprPool::new();
+        let x = pool.var("x", WORD).unwrap();
+        let y = pool.var("y", WORD).unwrap();
+        let d = pool.var("d", WORD).unwrap();
+        let bound = pool.word(w(1_000_000_000));
+        let path = [pool.ult(bound, x).unwrap(), pool.ult(bound, y).unwrap()];
+        let product = pool.bin(BinOp::Mul, x, y).unwrap();
+        let rest = if written_out {
+            let quotient = pool.bin(BinOp::Div, product, d).unwrap();
+            let floor = pool.bin(BinOp::Mul, quotient, d).unwrap();
+            pool.bin(BinOp::Sub, product, floor).unwrap()
+        } else {
+            pool.bin(BinOp::Mod, product, d).unwrap()
+        };
+        let target = pool.word(w(12_345));
+        let cond = pool.eq(rest, target).unwrap();
+        let start = [(x, 1_000_000_001), (y, 1_000_000_001), (d, 1_000_001)];
+        let witness = witness_of(&pool, &start);
+        repaired_from(&pool, &path, &witness, cond);
+    }
+}
+
+/// `2 * x` is never odd modulo an even divisor, so its remainder has no solution in `x`,
+/// and a divisor of 1 leaves no remainder but zero.
+#[test]
+fn repair_finds_no_factor_for_a_remainder_out_of_reach() {
+    for (divisor, target) in [(10, 3), (1, 1)] {
+        let mut pool = ExprPool::new();
+        let x = pool.var("x", WORD).unwrap();
+        let y = pool.var("y", WORD).unwrap();
+        let d = pool.word(w(divisor));
+        let two = pool.word(w(2));
+        let limit = pool.word(w(1_000));
+        let path = [pool.eq(y, two).unwrap(), pool.ult(x, limit).unwrap()];
+        let product = pool.bin(BinOp::Mul, x, y).unwrap();
+        let rest = pool.bin(BinOp::Mod, product, d).unwrap();
+        let target = pool.word(w(target));
+        let cond = pool.eq(rest, target).unwrap();
+        let witness = witness_of(&pool, &[(x, 5), (y, 2)]);
+        let answer = check(&pool, &path, &witness, cond, REPAIR_ONLY);
+        assert!(!matches!(answer, Feasibility::Feasible(_)), "{answer:?}");
+    }
 }
 
 #[test]
@@ -2949,4 +3041,48 @@ fn the_sign_of_a_value_of_either_sign_proves_nothing() {
     let above = pool.ult(zero, sign).unwrap();
     let witness = model_of(&pool, &[(t, 0)]);
     assert_not_infeasible_from(&mut pool, &path, &witness, above, 0);
+}
+
+/// The high word of `a * b` as OpenZeppelin's `mulDiv` computes it is nonzero, on a path that
+/// keeps `a` and `b` below `2^bits`: the check's answer, and how many queries stage 2B refuted.
+fn a_library_high_word_is_nonzero(bits: usize) -> (Feasibility, u64) {
+    let mut pool = ExprPool::new();
+    let [a, b] = ["a", "b"].map(|name| pool.var(name, WORD).unwrap());
+    let limit = pool.word(U256::from(1u8) << bits);
+    let path = [pool.ult(a, limit).unwrap(), pool.ult(b, limit).unwrap()];
+    let max = pool.word(U256::MAX);
+    let remainder = pool.mulmod(a, b, max).unwrap();
+    let low = pool.bin(BinOp::Mul, a, b).unwrap();
+    let below = pool.ult(remainder, low).unwrap();
+    let (zero, one) = (pool.word(U256::ZERO), pool.word(w(1)));
+    let borrow = pool.ite(below, one, zero).unwrap();
+    let high = pool.bin(BinOp::Sub, remainder, low).unwrap();
+    let high = pool.bin(BinOp::Sub, high, borrow).unwrap();
+    let is_zero = pool.eq(high, zero).unwrap();
+    let cond = pool.not(is_zero).unwrap();
+    let mut index = PathIndex::default();
+    index.catch_up(&mut pool, &path);
+    let mut stage2 = Stage2::default();
+    let answer = check_indexed(
+        &mut pool,
+        &index,
+        &Model::new(),
+        cond,
+        Budget::default(),
+        &mut stage2,
+    );
+    if let Feasibility::Feasible(model) = &answer {
+        assert!(satisfies(&pool, model, &path, cond));
+    }
+    (answer, stage2.exact_unsat)
+}
+
+#[test]
+fn a_branch_on_a_library_high_word_is_checked_as_the_product_it_computes() {
+    let (answer, refuted) = a_library_high_word_is_nonzero(128);
+    assert!(matches!(answer, Feasibility::Infeasible), "{answer:?}");
+    assert_eq!(refuted, 1);
+    // One bit more and the product can pass the word.
+    let (answer, _) = a_library_high_word_is_nonzero(129);
+    assert!(!matches!(answer, Feasibility::Infeasible), "{answer:?}");
 }

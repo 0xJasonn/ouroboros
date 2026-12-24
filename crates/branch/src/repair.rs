@@ -10,7 +10,12 @@
 //! variables. A candidate is kept if it makes more conjuncts hold. When none does alone,
 //! each is tried again with every equality it leaves failing solved for another variable:
 //! one level of follow-up, so `i := 30` can bring `f == i + a * t` along by changing `f`.
-//! Conditions over several variables are fixed one change at a time.
+//! Conditions over several variables are fixed one change at a time, with one exception: a
+//! product whose factors are both zero, as in the witness most paths start with, moves with
+//! neither alone, so one becomes 1 and the other takes the product's value.
+//!
+//! A remainder is hit by solving the congruence for a factor of its dividend, through the
+//! other factor's inverse modulo the divisor.
 //!
 //! Inversion keeps the model's value in bits an operator drops (outside a mask, shifted
 //! out), so it is exact only when those operators sit outside any addition: under one,
@@ -25,7 +30,7 @@
 //! every balance read there would turn zero and the change would break the conjuncts
 //! those reads keep.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 use alloy_primitives::U256;
 use fixedbitset::FixedBitSet;
@@ -76,7 +81,7 @@ pub(crate) fn repair(
             // carry their values along, on a copy of the model.
             let (var, value) = match change {
                 Change::Var(var, value) if unknown.is_empty() => (var, value),
-                change @ (Change::Var(_, _) | Change::Entry { .. }) => {
+                change @ (Change::Var(_, _) | Change::Pair(_, _) | Change::Entry { .. }) => {
                     let mut next = model.clone();
                     if change.clone().apply(pool, &mut next).is_err()
                         || carry(pool, &unknown, &model, &mut next).is_err()
@@ -290,8 +295,10 @@ fn followed(
     first: Change,
 ) -> Option<Model> {
     let mut changed = Vec::new();
-    if let Change::Var(var, _) = &first {
-        changed.push(*var);
+    match &first {
+        Change::Var(var, _) => changed.push(*var),
+        Change::Pair((a, _), (b, _)) => changed.extend([*a, *b]),
+        Change::Entry { .. } => {}
     }
     let mut model = {
         let mut next = model.clone();
@@ -319,7 +326,7 @@ fn followed(
         };
         let var = match &change {
             Change::Var(var, _) => Some(*var),
-            Change::Entry { .. } => None,
+            Change::Pair(_, _) | Change::Entry { .. } => None,
         };
         let mut next = model.clone();
         if change.apply(pool, &mut next).is_err()
@@ -373,6 +380,8 @@ fn bv_value(evaluator: &mut Evaluator<'_>, id: ExprId) -> Option<U256> {
 enum Change {
     /// A variable's value.
     Var(VarId, Value),
+    /// Two variables' values, where neither helps alone.
+    Pair((VarId, Value), (VarId, Value)),
     /// An unknown function's value at the arguments' values.
     Entry {
         fun: FunId,
@@ -385,18 +394,51 @@ impl Change {
     fn apply(self, pool: &ExprPool, model: &mut Model) -> Result<(), ouroboros_expr::SortError> {
         match self {
             Self::Var(var, value) => model.assign(pool, var, value),
+            Self::Pair((a, x), (b, y)) => {
+                model.assign(pool, a, x)?;
+                model.assign(pool, b, y)
+            }
             Self::Entry { fun, args, value } => model.define(pool, fun, args, value),
         }
     }
 }
 
-/// Candidate changes, in a fixed order, from the conjuncts the model falsifies.
-fn candidates(pool: &ExprPool, evaluator: &mut Evaluator<'_>, failing: &[ExprId]) -> Vec<Change> {
-    let mut out = Vec::new();
-    let nodes = pool.reachable_all(failing);
+/// How many comparisons are tried before the rest. A power such as `10 ** decimals` is an
+/// `ite` for each exponent, whose comparisons would take the whole budget before the one the
+/// condition makes of its quotient. Each gives up to 10 exact targets, so 4 leave a default
+/// budget room for their ranges.
+const NEAREST: usize = 4;
+
+/// The [`NEAREST`] nodes of `failing` closest to its roots that `compares`, breadth first.
+fn nearest(pool: &ExprPool, failing: &[ExprId], compares: impl Fn(&ExprId) -> bool) -> Vec<ExprId> {
+    let mut found = Vec::new();
+    let mut seen: FxHashSet<ExprId> = failing.iter().copied().collect();
+    let mut queue: VecDeque<ExprId> = failing.iter().copied().collect();
+    while let Some(id) = queue.pop_front() {
+        if compares(&id) {
+            found.push(id);
+            if found.len() == NEAREST {
+                break;
+            }
+        }
+        pool.for_each_child(id, |child| {
+            if seen.insert(child) {
+                queue.push_back(child);
+            }
+        });
+    }
+    found
+}
+
+/// Makes each side of a comparison hit the other side's value, or just miss it.
+fn hit_targets(
+    pool: &ExprPool,
+    evaluator: &mut Evaluator<'_>,
+    comparisons: &[ExprId],
+    out: &mut Vec<Change>,
+) {
     let one = U256::from(1u8);
-    // Make each side of a comparison hit the other side's value, or just miss it.
-    for &id in &nodes {
+    for &id in comparisons {
         let (a, b) = match pool.node(id) {
             Node::Eq(a, b) | Node::Ult(a, b) | Node::Slt(a, b) => (*a, *b),
             Node::Bool(_)
@@ -450,10 +492,19 @@ fn candidates(pool: &ExprPool, evaluator: &mut Evaluator<'_>, failing: &[ExprId]
             }
         }
     }
-    // Bring each side of a comparison into the range that flips it, through operators that
-    // are monotone in one operand: a ratio held to a narrow window, such as
-    // `1e18 * debt / deposits` within a billionth of one, has no exact target to invert.
-    for &id in &nodes {
+}
+
+/// Brings each side of a comparison into the range that flips it, through operators that
+/// are monotone in one operand: a ratio held to a narrow window, such as
+/// `1e18 * debt / deposits` within a billionth of one, has no exact target to invert.
+fn reach_ranges(
+    pool: &ExprPool,
+    evaluator: &mut Evaluator<'_>,
+    comparisons: &[ExprId],
+    out: &mut Vec<Change>,
+) {
+    let one = U256::from(1u8);
+    for &id in comparisons {
         let (a, b, equal) = match pool.node(id) {
             Node::Ult(a, b) => (*a, *b, false),
             Node::Eq(a, b) => (*a, *b, true),
@@ -522,8 +573,31 @@ fn candidates(pool: &ExprPool, evaluator: &mut Evaluator<'_>, failing: &[ExprId]
             }
         }
         for (term, lo, hi) in goals {
-            invert_range(pool, evaluator, term, lo, hi, &mut out);
+            invert_range(pool, evaluator, term, lo, hi, out);
         }
+    }
+}
+
+/// Candidate changes, in a fixed order, from the conjuncts the model falsifies.
+fn candidates(pool: &ExprPool, evaluator: &mut Evaluator<'_>, failing: &[ExprId]) -> Vec<Change> {
+    let mut out = Vec::new();
+    let nodes = pool.reachable_all(failing);
+    let one = U256::from(1u8);
+    let compares = |&id: &ExprId| {
+        matches!(
+            pool.node(id),
+            Node::Eq(_, _) | Node::Ult(_, _) | Node::Slt(_, _)
+        )
+    };
+    let near = nearest(pool, failing, compares);
+    let (near, far): (Vec<ExprId>, Vec<ExprId>) = nodes
+        .iter()
+        .copied()
+        .filter(compares)
+        .partition(|id| near.contains(id));
+    for group in [near, far] {
+        hit_targets(pool, evaluator, &group, &mut out);
+        reach_ranges(pool, evaluator, &group, &mut out);
     }
     // Every constant of the failing conjuncts, and its neighbours, for every variable.
     let mut constants = BTreeSet::new();
@@ -636,7 +710,9 @@ fn invert(
                     match &change {
                         None => change = Some(Change::Var(*var, value)),
                         Some(Change::Var(changed, old)) if changed == var && *old == value => {}
-                        Some(Change::Var(_, _) | Change::Entry { .. }) => return None,
+                        Some(Change::Var(_, _) | Change::Pair(_, _) | Change::Entry { .. }) => {
+                            return None;
+                        }
                     }
                     break;
                 }
@@ -657,7 +733,9 @@ fn invert(
                     match &change {
                         None => change = Some(entry),
                         Some(old) if *old == entry => {}
-                        Some(Change::Var(_, _) | Change::Entry { .. }) => return None,
+                        Some(Change::Var(_, _) | Change::Pair(_, _) | Change::Entry { .. }) => {
+                            return None;
+                        }
                     }
                     break;
                 }
@@ -669,7 +747,9 @@ fn invert(
                     let mut entries = match change.take() {
                         None => evaluator.eval(*array),
                         Some(Change::Var(changed, entries)) if changed == *var => entries,
-                        Some(Change::Var(_, _) | Change::Entry { .. }) => return None,
+                        Some(Change::Var(_, _) | Change::Pair(_, _) | Change::Entry { .. }) => {
+                            return None;
+                        }
                     };
                     let Value::Array(stored) = &mut entries else {
                         return None;
@@ -797,6 +877,9 @@ const RANGE_GOALS: usize = 32;
 /// extensions and low extracts. A variable gets the value of its range nearest its own and
 /// the range's middle, which keeps clear of a strict bound on the same ratio elsewhere. Any
 /// other operator takes the point of the range nearest its value, inverted exactly.
+///
+/// Under a product, a factor of zero is set to 1 ([`Goal::lifted`]) for the other to reach the
+/// range, and a remainder's dividend is solved for modulo its divisor ([`congruent`]).
 fn invert_range(
     pool: &ExprPool,
     evaluator: &mut Evaluator<'_>,
@@ -806,9 +889,20 @@ fn invert_range(
     out: &mut Vec<Change>,
 ) {
     let one = U256::from(1u8);
-    let mut goals = vec![(term, lo, hi)];
+    let mut goals = vec![Goal {
+        term,
+        lo,
+        hi,
+        lifted: None,
+    }];
     let mut worked = 0usize;
-    while let Some((term, lo, hi)) = goals.pop() {
+    while let Some(Goal {
+        term,
+        lo,
+        hi,
+        lifted,
+    }) = goals.pop()
+    {
         worked += 1;
         if worked > RANGE_GOALS {
             return;
@@ -822,11 +916,30 @@ fn invert_range(
             continue;
         }
         let nearest = now.clamp(lo, hi);
+        let goal = |term, lo, hi| Goal {
+            term,
+            lo,
+            hi,
+            lifted: lifted.clone(),
+        };
+        if lifted.is_none()
+            && let Some((dividend, divisor)) = remainder(pool, term)
+            && let Some(modulus) = bv_value(evaluator, divisor)
+            && lo < modulus
+        {
+            let target = now.clamp(lo, hi.min(modulus - one));
+            congruent(pool, evaluator, dividend, (target, modulus), &mut goals);
+        }
         match pool.node(term) {
             Node::Var(var) => {
                 let middle = lo + (hi - lo) / U256::from(2u8);
                 for value in [nearest, middle] {
-                    let change = Change::Var(*var, Value::Bv { value, width });
+                    let value = Value::Bv { value, width };
+                    let change = match &lifted {
+                        None => Change::Var(*var, value),
+                        Some((factor, _)) if factor == var => continue,
+                        Some(factor) => Change::Pair(factor.clone(), (*var, value)),
+                    };
                     if !out.contains(&change) {
                         out.push(change);
                     }
@@ -836,20 +949,20 @@ fn invert_range(
                 if let Some(inner) = width_of(pool, *arg)
                     && lo <= inner.mask()
                 {
-                    goals.push((*arg, lo, hi.min(inner.mask())));
+                    goals.push(goal(*arg, lo, hi.min(inner.mask())));
                 }
             }
             Node::Extract { hi: _, lo: 0, arg } => {
                 if let Some(whole) = bv_value(evaluator, *arg) {
                     let kept = whole & !mask;
-                    goals.push((*arg, kept | lo, kept | hi));
+                    goals.push(goal(*arg, kept | lo, kept | hi));
                 }
             }
             Node::Ite(c, a, b) => {
                 let taken = if is_true(evaluator, *c) { *a } else { *b };
-                goals.push((taken, lo, hi));
+                goals.push(goal(taken, lo, hi));
             }
-            Node::BvNot(a) => goals.push((*a, !hi & mask, !lo & mask)),
+            Node::BvNot(a) => goals.push(goal(*a, !hi & mask, !lo & mask)),
             Node::Bin(op, a, b) => {
                 let (a, b) = (*a, *b);
                 for (operand, other, left) in [(a, b, true), (b, a, false)] {
@@ -901,7 +1014,18 @@ fn invert_range(
                     if let Some((bottom, top)) = range
                         && bottom <= top
                     {
-                        goals.push((operand, bottom, top));
+                        goals.push(goal(operand, bottom, top));
+                    } else if *op == BinOp::Mul
+                        && k == U256::ZERO
+                        && lifted.is_none()
+                        && let Some(factor) = to_one(pool, evaluator, other)
+                    {
+                        goals.push(Goal {
+                            term: operand,
+                            lo,
+                            hi,
+                            lifted: Some(factor),
+                        });
                     } else if let Some(change) = invert(pool, evaluator, term, nearest)
                         && !out.contains(&change)
                     {
@@ -942,6 +1066,111 @@ fn invert_range(
                     out.push(change);
                 }
             }
+        }
+    }
+}
+
+/// A range [`invert_range`] brings a term into.
+struct Goal {
+    term: ExprId,
+    lo: U256,
+    hi: U256,
+    /// The variable that takes a zero factor above `term` to 1, and its value there: `term`
+    /// is then the whole product.
+    lifted: Option<(VarId, Value)>,
+}
+
+/// The change of one variable that makes `factor` 1.
+fn to_one(
+    pool: &ExprPool,
+    evaluator: &mut Evaluator<'_>,
+    factor: ExprId,
+) -> Option<(VarId, Value)> {
+    match invert(pool, evaluator, factor, U256::from(1u8))? {
+        Change::Var(var, value) => Some((var, value)),
+        Change::Pair(_, _) | Change::Entry { .. } => None,
+    }
+}
+
+/// `p` and `d` of a term that is `p mod d`, also written `p - p / d * d`.
+fn remainder(pool: &ExprPool, term: ExprId) -> Option<(ExprId, ExprId)> {
+    let &Node::Bin(op, p, subtracted) = pool.node(term) else {
+        return None;
+    };
+    if op == BinOp::Mod {
+        return Some((p, subtracted));
+    }
+    let &Node::Bin(BinOp::Mul, a, b) = pool.node(subtracted) else {
+        return None;
+    };
+    let quotient_by = |quotient, divisor| {
+        matches!(*pool.node(quotient), Node::Bin(BinOp::Div, dividend, by)
+            if dividend == p && by == divisor)
+    };
+    let divisor = [(a, b), (b, a)]
+        .into_iter()
+        .find_map(|(quotient, divisor)| quotient_by(quotient, divisor).then_some(divisor))?;
+    (op == BinOp::Sub).then_some((p, divisor))
+}
+
+/// Goals that make `dividend` congruent to `target` modulo `modulus`, one factor at a time
+/// where it is a product: `x * k = target` has the solution `target * k^-1`, once their
+/// common divisor with the modulus is divided out. Of the solutions, the next two at the
+/// factor's own value keep the bounds it already meets, and are tried first.
+fn congruent(
+    pool: &ExprPool,
+    evaluator: &mut Evaluator<'_>,
+    dividend: ExprId,
+    (target, modulus): (U256, U256),
+    goals: &mut Vec<Goal>,
+) {
+    let one = U256::from(1u8);
+    let factors = if let &Node::Bin(BinOp::Mul, a, b) = pool.node(dividend) {
+        vec![(a, Some(b)), (b, Some(a))]
+    } else {
+        vec![(dividend, None)]
+    };
+    for (factor, other) in factors {
+        if pool.const_value(factor).is_some() {
+            continue;
+        }
+        let Some(now) = bv_value(evaluator, factor) else {
+            continue;
+        };
+        let (k, lifted) = match other {
+            None => (one, None),
+            Some(other) => match bv_value(evaluator, other) {
+                None => continue,
+                Some(U256::ZERO) => match to_one(pool, evaluator, other) {
+                    None => continue,
+                    lifted => (one, lifted),
+                },
+                Some(k) => (k, None),
+            },
+        };
+        let common = k.gcd(modulus);
+        if target % common != U256::ZERO {
+            continue;
+        }
+        let period = modulus / common;
+        let solution = if period == one {
+            U256::ZERO
+        } else {
+            let Some(inverse) = (k / common).inv_mod(period) else {
+                continue;
+            };
+            (target / common).mul_mod(inverse, period)
+        };
+        let below = (now - now % period).checked_add(solution);
+        let above = below.and_then(|below| below.checked_add(period));
+        // The last goal pushed is worked first.
+        for value in [Some(solution), above, below].into_iter().flatten() {
+            goals.push(Goal {
+                term: factor,
+                lo: value,
+                hi: value,
+                lifted: lifted.clone(),
+            });
         }
     }
 }

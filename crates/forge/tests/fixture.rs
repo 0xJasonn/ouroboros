@@ -1015,22 +1015,22 @@ fn the_binary_runs_the_projects_evm_version() {
 }
 
 #[test]
-fn an_evm_version_before_berlin_is_an_error() {
+fn an_evm_version_after_osaka_is_an_error() {
     let fixture = Path::new(FORGE).join("tests/fixtures/cancun");
-    let dir = tmp_dir().join("istanbul_binary");
-    build("cancun", "istanbul_binary");
+    let dir = tmp_dir().join("amsterdam_binary");
+    build("cancun", "amsterdam_binary");
     std::fs::copy(fixture.join("foundry.toml"), dir.join("foundry.toml")).unwrap();
     let output = binary()
         .arg("--root")
         .arg(&dir)
         .arg("--no-build")
-        .env("FOUNDRY_EVM_VERSION", "istanbul")
+        .env("FOUNDRY_EVM_VERSION", "amsterdam")
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
-        "evm_version istanbul isn't supported: the oldest supported is berlin\n"
+        "evm_version amsterdam isn't supported: the newest supported is osaka\n"
     );
 }
 
@@ -8129,6 +8129,57 @@ fn signed_product_checks_by_either_factor_agree() {
     );
 }
 
+/// Uniswap's `mulDiv` followed by a test of `mulmod(x, y, d)`. Replacing the remainder by 0 in
+/// the finished quotient on the exact side hid what it computes, and no solver sees through
+/// its Newton steps. solc's and Solar's code spell the test differently.
+#[test]
+fn a_full_precision_quotient_rounds_the_same_under_solc_and_solar() {
+    for (into, args) in [
+        ("mul_div_solc", [].as_slice()),
+        ("mul_div_solar", &["--use", "solar"]),
+    ] {
+        let index = build_with("mul_div", into, args);
+        let built = tmp_dir()
+            .join(into)
+            .join("out/MulDivRounding.t.sol/MulDivRoundingTest.json");
+        let built = std::fs::read_to_string(built).unwrap();
+        assert_eq!(built.contains("solar"), !args.is_empty(), "{into}");
+        let test = (index.artifacts().iter())
+            .find(|artifact| artifact.name == "MulDivRoundingTest")
+            .unwrap();
+        let results =
+            run_contract(&mut ExprPool::new(), &index, test, &Options::default()).unwrap();
+        expect_verdicts(
+            &results,
+            &[
+                (
+                    "check_rounding_up_adds_one_unless_exact(uint256,uint256,uint256)",
+                    true,
+                ),
+                (
+                    "check_rounding_up_always_adds_one_fails(uint256,uint256,uint256)",
+                    false,
+                ),
+            ],
+        );
+    }
+}
+
+/// Negative `int24` quotients times their divisor: the integer lifting multiplies their
+/// magnitudes, where no solver finished on the wrapped words of Uniswap V3's `compress`.
+#[test]
+fn rounded_ticks_multiply_back_within_a_spacing() {
+    let results = run_fixture("basic", "TickRoundingTest");
+    expect_verdicts(
+        &results,
+        &[
+            ("check_compress_rounds_down(int24,int24)", true),
+            ("check_compress_is_within_one_spacing(int24,int24)", true),
+            ("check_division_rounds_down_fails(int24,int24)", false),
+        ],
+    );
+}
+
 #[test]
 fn ratios_order_their_terms_and_bound_a_share() {
     let results = run_fixture("basic", "RatioOrderTest");
@@ -9975,6 +10026,60 @@ fn bisection_narrows_tickmath_to_the_tick_that_fails() {
         matches!(verdict(&alone, signature), Verdict::Unknown { .. }),
         "{:?}",
         verdict(&alone, signature)
+    );
+}
+
+#[test]
+fn a_high_word_written_from_halves_is_the_products() {
+    let results = run_fixture("basic", "SplitHighWordTest");
+    expect_verdicts(
+        &results,
+        &[
+            ("check_karatsuba(uint256,uint256)", true),
+            ("check_mulhu(uint256,uint256)", true),
+            ("check_a_lost_carry_fails(uint256,uint256)", false),
+        ],
+    );
+}
+
+#[test]
+fn a_cheat_argument_with_few_values_splits_the_path() {
+    let results = run_fixture("basic", "CheatArgumentValuesTest");
+    expect_verdicts(
+        &results,
+        &[
+            ("check_a_size_chosen_by_a_condition(bool)", true),
+            ("check_a_bounded_array_length(uint8)", true),
+            ("check_a_bounded_array_length_fails(uint8)", false),
+            ("check_a_nonce_chosen_with_its_account(bool,bool)", true),
+        ],
+    );
+    let Verdict::Stuck(stuck) = verdict(&results, "check_an_open_size(uint16)") else {
+        panic!("{:?}", verdict(&results, "check_an_open_size(uint16)"));
+    };
+    assert!(
+        stuck
+            .iter()
+            .all(|at| at.reason == StuckReason::SymbolicCheatArgument),
+        "{stuck:?}"
+    );
+}
+
+#[test]
+fn signed_fixed_point_products_round_down() {
+    let results = run_fixture("basic", "SignedFixedPointTest");
+    expect_verdicts(
+        &results,
+        &[
+            (
+                "check_magnitudes_multiply_within_a_unit(int128,int128)",
+                true,
+            ),
+            (
+                "check_magnitudes_multiply_exactly_fails(int128,int128)",
+                false,
+            ),
+        ],
     );
 }
 

@@ -25,6 +25,7 @@ use crate::code::{
 };
 use crate::emit::Emits;
 use crate::expect::{End, Expects, Filter, Status};
+use crate::gas::{SStoreGas, Schedule};
 use crate::hook::{Hook, Hooks};
 use crate::mock::Mocks;
 use crate::origin::Cmp;
@@ -41,10 +42,12 @@ use crate::{
 /// frames can run (evm2's `CALL_DEPTH_LIMIT`, checked as `depth > limit`).
 const DEPTH_LIMIT: usize = 1024;
 
-// Gas from Berlin on, as evm2's `GasParams` has it.
+// Gas every fork charges alike, as evm2's `GasParams` has it; what forks change is in
+// `gas::Schedule`.
 /// A transaction's base cost.
 const TX_BASE: u64 = 21_000;
-/// Gas per calldata token: a zero byte is one token, any other byte four.
+/// Gas per calldata token: a zero byte is one token, any other byte four (from Istanbul,
+/// seventeen before).
 const TX_TOKEN: u64 = 4;
 /// EIP-7623 (Prague): what a transaction pays at least, per calldata token.
 const TX_FLOOR_TOKEN: u64 = 10;
@@ -59,39 +62,17 @@ const BLOB_GAS: u64 = 1 << 17;
 /// that exists.
 const AUTHORIZATION: u64 = 25_000;
 const AUTHORIZATION_REFUND: u64 = 12_500;
-/// EIP-2929: what touching an account or slot the transaction hasn't adds to the warm cost
-/// in the instruction's static gas.
-const COLD_ACCOUNT: u64 = 2_500;
 /// What reading a warm account costs: a call pays it for the code its target delegates to
 /// (EIP-7702), on top of the target's own access.
 const WARM_READ: u64 = 100;
-const COLD_SLOAD: u64 = 2_000;
-/// `SSTORE`'s cost when the slot is warm, and the cold slot's addition to it.
-const SSTORE_WARM: u64 = 100;
-const SSTORE_COLD: u64 = 2_100;
-/// EIP-2200 with EIP-2929: what a write to a slot unchanged in the transaction adds, setting a
-/// zero slot or changing a nonzero one, and refunds when a later write puts the original back.
-const SSTORE_SET: u64 = 19_900;
-const SSTORE_RESET: u64 = 2_800;
-/// The refund for clearing a slot: EIP-3529 (London) cut it from 15,000.
-const SSTORE_CLEARS: i64 = 4_800;
-const SSTORE_CLEARS_BERLIN: i64 = 15_000;
 /// EIP-2200: `SSTORE` fails with this much gas left or less (the call stipend).
 const SSTORE_SENTRY: i64 = 2_300;
 const CALL_VALUE: u64 = 9_000;
 const NEW_ACCOUNT: u64 = 25_000;
-/// `SELFDESTRUCT`'s cost for a cold beneficiary: the whole access, as its static gas has no
-/// warm part (EIP-2929).
-const SELFDESTRUCT_COLD: u64 = 2_600;
-/// Before London (EIP-3529), the refund for an account's first `SELFDESTRUCT`.
-const SELFDESTRUCT_REFUND: i64 = 24_000;
 const CALL_STIPEND: u64 = 2_300;
 const COPY_WORD: u64 = 3;
 const KECCAK_WORD: u64 = 6;
-const EXP_BYTE: u64 = 50;
 const LOG_TOPIC: u64 = 375;
-/// `SLOAD`'s static gas: a warm read (EIP-2929), what evm2 charges before the cold part.
-const SLOAD_STATIC: i64 = 100;
 const LOG_BYTE: u64 = 8;
 /// `CREATE`'s cost, and what a create transaction adds to its intrinsic gas.
 const CREATE: u64 = 32_000;
@@ -478,19 +459,27 @@ fn memory_gas(words: u64) -> u64 {
         .saturating_add(words.saturating_mul(words) / 512)
 }
 
-/// `EXP`'s cost for the bytes of `exponent`.
-fn exp_gas(exponent: U256) -> u64 {
-    EXP_BYTE * exponent.byte_len() as u64
+/// `EXP`'s cost for the bytes of `exponent`, at `per_byte` a byte.
+fn exp_gas(exponent: U256, per_byte: u64) -> u64 {
+    per_byte * exponent.byte_len() as u64
 }
 
-/// What an `SSTORE` of `new` adds to the warm cost (evm2's `GasParams::sstore_dynamic_gas`).
-fn sstore_gas(s: SStore, new: U256) -> u64 {
-    let cold = if s.cold { SSTORE_COLD } else { 0 };
+/// What an `SSTORE` of `new` adds to its static gas (evm2's `GasParams::sstore_dynamic_gas`):
+/// before EIP-2200 by the present value alone.
+fn sstore_gas(s: SStore, new: U256, gas: &SStoreGas) -> u64 {
+    if !gas.net {
+        return if is_zero(s.present) && !is_zero(new) {
+            gas.set
+        } else {
+            gas.reset
+        };
+    }
+    let cold = if s.cold { gas.cold } else { 0 };
     let write = if !eq(new, s.present) && eq(s.original, s.present) {
         if is_zero(s.original) {
-            SSTORE_SET
+            gas.set
         } else {
-            SSTORE_RESET
+            gas.reset
         }
     } else {
         0
@@ -498,11 +487,20 @@ fn sstore_gas(s: SStore, new: U256) -> u64 {
     cold + write
 }
 
-/// What an `SSTORE` of `new` adds to the refund counter (evm2's `GasParams::sstore_refund`).
-fn sstore_refund(s: SStore, new: U256, clears: i64) -> i64 {
+/// What an `SSTORE` of `new` adds to the refund counter (evm2's `GasParams::sstore_refund`):
+/// before EIP-2200 only clearing a slot earns one.
+fn sstore_refund(s: SStore, new: U256, gas: &SStoreGas) -> i64 {
     let SStore {
         original, present, ..
     } = s;
+    let clears = gas.clears;
+    if !gas.net {
+        return if !is_zero(present) && is_zero(new) {
+            clears
+        } else {
+            0
+        };
+    }
     if eq(new, present) {
         return 0;
     }
@@ -519,24 +517,26 @@ fn sstore_refund(s: SStore, new: U256, clears: i64) -> i64 {
     }
     if eq(original, new) {
         refund += if is_zero(original) {
-            SSTORE_SET.cast_signed()
+            gas.set.cast_signed()
         } else {
-            SSTORE_RESET.cast_signed()
+            gas.reset.cast_signed()
         };
     }
     refund
 }
 
 /// A transaction's intrinsic gas, and what EIP-7623 makes it pay at least (0 before Prague).
-/// A create also pays for making the account and, from Shanghai, for its initcode.
+/// A create also pays for making the account (from Homestead) and, from Shanghai, for its
+/// initcode.
 fn intrinsic_gas(input: &[u8], fork: Hardfork, create: bool) -> (u64, u64) {
+    let schedule = Schedule::of(fork);
     // Counted in byte-wide lanes, at most 255 bytes at a time so that none overflows: counted
     // into `usize` lanes, the loop took 2 bytes per step.
     let zeros: u64 = input
         .chunks(255)
         .map(|chunk| u64::from(chunk.iter().fold(0u8, |n, &b| n + u8::from(b == 0))))
         .sum();
-    let tokens = zeros + (input.len() as u64 - zeros) * 4;
+    let tokens = zeros + (input.len() as u64 - zeros) * schedule.nonzero_tokens;
     let floor = if fork >= Hardfork::Prague {
         TX_BASE + TX_FLOOR_TOKEN * tokens
     } else {
@@ -544,7 +544,7 @@ fn intrinsic_gas(input: &[u8], fork: Hardfork, create: bool) -> (u64, u64) {
     };
     let mut gas = TX_BASE + TX_TOKEN * tokens;
     if create {
-        gas += CREATE;
+        gas += schedule.create_tx;
         if fork >= Hardfork::Shanghai {
             gas += INITCODE_WORD * words(input.len());
         }
@@ -1946,21 +1946,39 @@ impl<R: Recorder> Interp<'_, R> {
         self.world.balance(address)
     }
 
+    /// Adds `value` to `address`'s balance, wrapping as evm2's `add_balance` does, which
+    /// before EIP-161 makes the account even with no value.
     fn credit(&mut self, address: Address, value: U256) {
         if !is_zero(value) {
             self.world
                 .set_balance(address, &self.empty, |b| b.wrapping_add(value));
+        } else if !self.gas().empty_is_absent {
+            self.world.id(address, &self.empty);
         }
     }
 
-    /// Gives `value`, moved by a call or `SELFDESTRUCT`, to `address`, as evm2's
-    /// `State::transfer` does: the balance stops at `2^256 - 1`, and what is past it is
-    /// burned.
+    /// Gives `value`, moved by a transaction, a call or `SELFDESTRUCT`, to `address`,
+    /// as evm2's `State::transfer` does: the balance stops at `2^256 - 1`, and what is past it
+    /// is burned. Before EIP-161 that makes the account even with no value: an account
+    /// reached exists.
     fn receive(&mut self, address: Address, value: U256) {
         if !is_zero(value) {
             self.world
                 .set_balance(address, &self.empty, |b| b.saturating_add(value));
+        } else if !self.gas().empty_is_absent {
+            self.world.id(address, &self.empty);
         }
+    }
+
+    /// This fork's gas.
+    fn gas(&self) -> &'static Schedule {
+        Schedule::of(self.config.hardfork)
+    }
+
+    /// Whether `address` holds an account, for a fork before EIP-161, where reaching one
+    /// costs more for that.
+    fn exists(&self, address: Address) -> bool {
+        self.world.exists(address)
     }
 
     /// Gives `value` to the account at index `id`.
@@ -2066,7 +2084,8 @@ impl<R: Recorder> Interp<'_, R> {
             }
             None => outcome,
         };
-        self.world.commit(&self.empty);
+        let delete = !self.gas().empty_is_absent;
+        self.world.commit(&self.empty, delete);
         outcome
     }
 
@@ -2690,13 +2709,15 @@ impl<R: Recorder> Interp<'_, R> {
     }
 
     /// Makes the account a create from the account at index `from` puts at `address`, which
-    /// doesn't collide, after the create's snapshot: nonce 1 (EIP-161) and `value` from
+    /// doesn't collide, after the create's snapshot: nonce 1 from EIP-161, and `value` from
     /// `from`, which has it. An account already there keeps the wei it holds, which wraps
     /// modulo `2^256` with `value`, as in evm2's `create_account`.
     fn begin_create(&mut self, from: usize, address: Address, value: U256) -> usize {
         let account = self.world.id(address, &self.empty);
         self.world.mark_created(account);
-        self.world.bump_nonce_at(account);
+        if self.config.hardfork.created_nonce() == 1 {
+            self.world.bump_nonce_at(account);
+        }
         self.debit_at(from, value);
         self.credit_at(account, value);
         account
@@ -2718,7 +2739,7 @@ impl<R: Recorder> Interp<'_, R> {
     fn pay(&mut self, tx: &Tx, sender: usize, left: u64, success: bool, floor: u64) {
         let fork = self.config.hardfork;
         let spent = tx.gas_limit - left;
-        let quotient = if fork >= Hardfork::London { 5 } else { 2 };
+        let quotient = self.gas().refund_quotient;
         let own = if success {
             u64::try_from(self.refund).unwrap_or(0)
         } else {
@@ -2887,11 +2908,7 @@ impl<R: Recorder> Interp<'_, R> {
         let spent = isolated.limit - left;
         let used = spent.max(isolated.floor);
         let refund = if success {
-            let quotient = if self.config.hardfork >= Hardfork::London {
-                5
-            } else {
-                2
-            };
+            let quotient = self.gas().refund_quotient;
             let refund = u64::try_from(self.refund)
                 .unwrap_or(0)
                 .min(spent / quotient);
@@ -2962,14 +2979,19 @@ impl<R: Recorder> Interp<'_, R> {
             | Halt::CreateCollision
             | Halt::InvalidDeployedCode => Vec::new(),
         };
-        if code.len() > self.config.code_size_limit {
+        let schedule = self.gas();
+        if schedule.code_size_limit && code.len() > self.config.code_size_limit {
             return (Halt::InvalidDeployedCode, false, 0);
         }
         if fork >= Hardfork::London && code.first() == Some(&0xef) {
             return (Halt::InvalidDeployedCode, false, 0);
         }
         let Some(left) = left.checked_sub(CODE_DEPOSIT * code.len() as u64) else {
-            return (Halt::OutOfGas, false, 0);
+            if schedule.deposit_fails {
+                return (Halt::OutOfGas, false, 0);
+            }
+            // Frontier: the account stays, with no code.
+            return (Halt::Return(Vec::new()), true, left);
         };
         // Analysed here, each time: measure before caching it (step 3 of the plan).
         self.world
@@ -3520,11 +3542,10 @@ impl<R: Recorder> Interp<'_, R> {
             call.gas
         };
         let snapshot = self.world.snapshot();
-        if transfer
-            && !is_zero(value)
-            && let Some(payer) = payer
-        {
-            self.debit_at(payer, value);
+        if transfer && let Some(payer) = payer {
+            if !is_zero(value) {
+                self.debit_at(payer, value);
+            }
             self.receive(address, value);
         }
         if self.config.hardfork.has_precompile(code_address) {
@@ -3608,6 +3629,8 @@ impl<R: Recorder> Interp<'_, R> {
         // The stream's own instructions, before its padding: every jump target is below this.
         let end = insts.len().saturating_sub(PAD);
         let limit = self.config.memory_limit;
+        // The fork can't change while a frame runs.
+        let schedule = self.gas();
         // The index into the stream run of a jump target, an index into `insts`.
         macro_rules! fast {
             ($orig:expr) => {{
@@ -3906,11 +3929,11 @@ impl<R: Recorder> Interp<'_, R> {
         macro_rules! sload {
             ($key:expr) => {{
                 let key: U256 = $key;
-                record!(key, false, SLOAD_STATIC);
+                record!(key, false, schedule.sload);
                 storage_cheats!(key, Access::Sload);
                 let (value, cold) = self.world.sload(frame.account, key);
                 if cold {
-                    charge!(COLD_SLOAD);
+                    charge!(schedule.cold_sload);
                 }
                 // Once paid for: a read that runs out of gas recorded nothing.
                 paid!();
@@ -3925,7 +3948,7 @@ impl<R: Recorder> Interp<'_, R> {
             ($word:expr) => {{
                 let address = address_of($word);
                 if self.touch(address) {
-                    charge!(COLD_ACCOUNT);
+                    charge!(schedule.cold_account);
                 }
                 address
             }};
@@ -4104,8 +4127,19 @@ impl<R: Recorder> Interp<'_, R> {
                 if transfers {
                     charge!(CALL_VALUE);
                 }
-                let mut cost = if self.touch(to) { COLD_ACCOUNT } else { 0 };
-                if matches!(kind, Kind::Call) && transfers && self.world.is_empty(to) {
+                // Before EIP-161 the account's existence decides, before the touch makes it.
+                let new_account = matches!(kind, Kind::Call)
+                    && if schedule.empty_is_absent {
+                        transfers && self.world.is_empty(to)
+                    } else {
+                        !self.exists(to)
+                    };
+                let mut cost = if self.touch(to) {
+                    schedule.cold_account
+                } else {
+                    0
+                };
+                if new_account {
                     cost += NEW_ACCOUNT;
                 }
                 // The delegate is read as well (evm2's `load_acc_and_calc_gas`). Warming it
@@ -4113,12 +4147,18 @@ impl<R: Recorder> Interp<'_, R> {
                 if let Some(delegate) = self.delegation(to) {
                     cost += WARM_READ;
                     if self.touch(delegate) {
-                        cost += COLD_ACCOUNT;
+                        cost += schedule.cold_account;
                     }
                 }
                 charge!(cost);
                 let left = u64::try_from(gas).unwrap_or(0);
-                let given = (left - left / 64).min(u64::try_from(asked).unwrap_or(u64::MAX));
+                let asked = u64::try_from(asked).unwrap_or(u64::MAX);
+                // Before EIP-150 what is asked for, which runs out if there isn't as much.
+                let given = if schedule.all_but_64th {
+                    (left - left / 64).min(asked)
+                } else {
+                    asked
+                };
                 charge!(given);
                 let input = slice(&frame.memory, input).to_vec();
                 frame.index = orig!(i) + 1;
@@ -4244,7 +4284,7 @@ impl<R: Recorder> Interp<'_, R> {
                 }
                 Op::Exp => {
                     let (a, b) = (in0!(), in1!());
-                    charge!(exp_gas(b));
+                    charge!(exp_gas(b, schedule.exp_byte));
                     out!(a.wrapping_pow(b));
                 }
                 Op::SignExtend => bin!(word::signextend),
@@ -4432,24 +4472,20 @@ impl<R: Recorder> Interp<'_, R> {
                     let (key, value) = (in0!(), in1!());
                     record!(key, true, 0);
                     no_writes!();
-                    if gas + rest!() <= SSTORE_SENTRY {
+                    let priced = &schedule.sstore;
+                    if priced.net && gas + rest!() <= SSTORE_SENTRY {
                         exit!(Exit::Halt(Halt::OutOfGas));
                     }
-                    charge!(SSTORE_WARM);
+                    charge!(priced.static_gas);
                     storage_cheats!(key, Access::Sstore);
                     let s = self.world.sstore(frame.account, key, value);
-                    charge!(sstore_gas(s, value));
+                    charge!(sstore_gas(s, value, priced));
                     if R::ON {
                         self.rec.storage(frame.address, key, true);
                         let pc = code.pcs.get(orig!(i)).copied().unwrap_or(NONE);
                         self.rec.sstore(frame.address, pc, key, s.present, value);
                     }
-                    let clears = if self.config.hardfork >= Hardfork::London {
-                        SSTORE_CLEARS
-                    } else {
-                        SSTORE_CLEARS_BERLIN
-                    };
-                    self.refund += sstore_refund(s, value, clears);
+                    self.refund += sstore_refund(s, value, priced);
                     done!();
                     if CAREFUL
                         && self.suspended.is_none()
@@ -4660,7 +4696,12 @@ impl<R: Recorder> Interp<'_, R> {
                         None
                     };
                     let left = u64::try_from(gas).unwrap_or(0);
-                    let given = left - left / 64;
+                    // Before EIP-150 all of it.
+                    let given = if schedule.all_but_64th {
+                        left - left / 64
+                    } else {
+                        left
+                    };
                     charge!(given);
                     let init = slice(&frame.memory, init).to_vec();
                     frame.index = orig!(i) + 1;
@@ -4678,12 +4719,17 @@ impl<R: Recorder> Interp<'_, R> {
                     let balance = self.world.balance_at(frame.account);
                     // evm2's `GasParams::selfdestruct_cost`, with a new account for value sent
                     // to an empty one.
+                    let new_account = if schedule.empty_is_absent {
+                        !is_zero(balance) && self.world.is_empty(target)
+                    } else {
+                        !self.exists(target)
+                    };
                     let mut cost = 0;
                     if self.touch(target) {
-                        cost += SELFDESTRUCT_COLD;
+                        cost += schedule.selfdestruct_cold;
                     }
-                    if !is_zero(balance) && self.world.is_empty(target) {
-                        cost += NEW_ACCOUNT;
+                    if new_account {
+                        cost += schedule.selfdestruct_new_account;
                     }
                     charge!(cost);
                     if target != frame.address {
@@ -4693,8 +4739,8 @@ impl<R: Recorder> Interp<'_, R> {
                     if self.world.was_created(frame.account) || fork < Hardfork::Cancun {
                         self.world.set_balance_at(frame.account, |_| U256::ZERO);
                         let again = self.world.destroy(frame.account);
-                        if !again && fork < Hardfork::London {
-                            self.refund += SELFDESTRUCT_REFUND;
+                        if !again {
+                            self.refund += schedule.selfdestruct_refund;
                         }
                     } else if target != frame.address {
                         self.world.set_balance_at(frame.account, |_| U256::ZERO);

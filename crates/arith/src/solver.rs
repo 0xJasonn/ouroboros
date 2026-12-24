@@ -1388,7 +1388,10 @@ impl Arith {
         added
     }
 
-    /// Adds every axiom the model breaks (see [`Solver::axiom`]).
+    /// Adds every axiom the model breaks (see [`Solver::axiom`]); whether there was one. Where a
+    /// product is wrong they join another lemma's round instead of having one of their own:
+    /// counted apart, they spent the lemma limit before the pins, and F23 and Quotient lost 21
+    /// models.
     fn axioms(&mut self, values: &[Rat], acts: &mut TheoryArg<'_>) -> bool {
         let mut added = false;
         let Some(model) = self
@@ -1430,15 +1433,6 @@ impl Arith {
             }
         }
         added
-    }
-
-    /// [`Self::refine`] with the axioms the model breaks in the same round. A model breaks an
-    /// axiom only where some product is wrong, so the axioms ride on refinement's round
-    /// instead of a round of their own: counted apart, they spent the lemma limit before the
-    /// pins, and F23 and Quotient lost 21 models.
-    fn refine_with_axioms(&mut self, values: &[Rat], acts: &mut TheoryArg<'_>) -> bool {
-        let _ = self.axioms(values, acts);
-        self.refine(values, acts)
     }
 
     /// Adds lemmas for every product whose value in the model is wrong; whether there was one.
@@ -2315,13 +2309,17 @@ impl platsat::Theory for Arith {
         // point, and a MulWad query walked its quotient down one unit a round while the
         // refutation needed `q < x`, a bound only a row implies. Rows before every pin derailed
         // a Solady sqrt query instead, which pins far apart.
+        // The axioms the model breaks join whatever round follows. Left to refinement's alone,
+        // which runs when no other lemma applies, one of Uniswap's `mulDiv` queries spent all 16
+        // rounds on the others without them.
+        let _ = self.axioms(&values, acts);
         if self.cells(&values, acts)
             || self.propagate_products(acts)
             || self.monotone(&values, acts)
             || (self.creeping(&values) && self.propagate(acts))
             || self.gaps(&values, acts)
             || self.identities(&values, acts)
-            || self.refine_with_axioms(&values, acts)
+            || self.refine(&values, acts)
         {
             return;
         }

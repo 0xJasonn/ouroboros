@@ -816,3 +816,116 @@ fn signed_product_checks_by_either_factor_share_their_high_word() {
     assert_eq!(shared.len(), 1, "{shared:?}");
     assert_eq!(highs(&pool, solar), shared);
 }
+
+/// How code writes a product's high word from its operands' 128-bit halves.
+#[derive(Clone, Copy, Debug)]
+enum Halves {
+    /// OpenZeppelin's tests: both middle products' low halves carried at once.
+    Together,
+    /// Hacker's Delight: the product of `a`'s high half carried first.
+    LeftFirst,
+    /// The product of `b`'s high half carried first.
+    RightFirst,
+}
+
+/// The high word of `a * b` as `halves` writes it, `off` added to the carry's sum, and each
+/// sum's operands swapped if `swap`.
+fn split_high(
+    pool: &mut ExprPool,
+    (a, b): (ExprId, ExprId),
+    halves: Halves,
+    off: u64,
+    swap: bool,
+) -> ExprId {
+    let mask = pool.word(U256::MAX >> 128usize);
+    let half = word(pool, 128);
+    let high = |pool: &mut ExprPool, x| bin(pool, BinOp::Shr, half, x);
+    let low = |pool: &mut ExprPool, x| bin(pool, BinOp::And, x, mask);
+    let add = |pool: &mut ExprPool, x, y| ordered(pool, BinOp::Add, x, y, swap);
+    let (x1, x0, y1, y0) = (high(pool, a), low(pool, a), high(pool, b), low(pool, b));
+    let top = bin(pool, BinOp::Mul, x1, y1);
+    let left = bin(pool, BinOp::Mul, x1, y0);
+    let right = bin(pool, BinOp::Mul, x0, y1);
+    let bottom = bin(pool, BinOp::Mul, x0, y0);
+    let bottom = high(pool, bottom);
+    let off = word(pool, off);
+    let bottom = add(pool, bottom, off);
+    let (first, second) = match halves {
+        Halves::Together => {
+            let (left_low, right_low) = (low(pool, left), low(pool, right));
+            let carry = add(pool, left_low, right_low);
+            let carry = add(pool, carry, bottom);
+            let (left, right, carry) = (high(pool, left), high(pool, right), high(pool, carry));
+            (add(pool, left, right), carry)
+        }
+        Halves::LeftFirst | Halves::RightFirst => {
+            let (first, second) = if matches!(halves, Halves::LeftFirst) {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            let first = add(pool, first, bottom);
+            let rest = low(pool, first);
+            let second = add(pool, rest, second);
+            (high(pool, first), high(pool, second))
+        }
+    };
+    let sum = add(pool, top, first);
+    add(pool, sum, second)
+}
+
+const HALVES: [Halves; 3] = [Halves::Together, Halves::LeftFirst, Halves::RightFirst];
+
+#[test]
+fn a_high_word_written_from_halves_is_the_products() {
+    for halves in HALVES {
+        for swap in [false, true] {
+            for squared in [false, true] {
+                let mut pool = ExprPool::new();
+                let v = vars(&mut pool);
+                let b = if squared { v.a } else { v.b };
+                let written = split_high(&mut pool, (v.a, b), halves, 0, swap);
+                let rewritten = pool.unoptimize(written).unwrap();
+                let high = pool.mul_high(v.a, b).unwrap();
+                assert_eq!(rewritten, high, "{halves:?} {swap} {squared}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_high_word_with_a_wrong_carry_stays_as_it_is() {
+    for halves in HALVES {
+        let mut pool = ExprPool::new();
+        let v = vars(&mut pool);
+        let written = split_high(&mut pool, (v.a, v.b), halves, 1, false);
+        let rewritten = pool.unoptimize(written).unwrap();
+        assert!(!contains(&pool, rewritten, is_mul_high), "{halves:?}");
+    }
+}
+
+proptest! {
+    /// The rewrite is an identity on every word, scaled and beside another term.
+    #[test]
+    fn a_high_word_written_from_halves_keeps_its_value(
+        a in edge_word(),
+        b in edge_word(),
+        d in edge_word(),
+        k in scale(),
+        halves in prop::sample::select(HALVES.to_vec()),
+        off in 0u64..2,
+    ) {
+        let mut pool = ExprPool::new();
+        let v = vars(&mut pool);
+        let written = split_high(&mut pool, (v.a, v.b), halves, off, false);
+        let k = pool.word(k);
+        let scaled = bin(&mut pool, BinOp::Mul, k, written);
+        let written = bin(&mut pool, BinOp::Add, scaled, v.d);
+        let rewritten = pool.unoptimize(written).unwrap();
+        prop_assert_eq!(contains(&pool, rewritten, is_mul_high), off == 0);
+        prop_assert_eq!(
+            evaluate(&pool, &v, written, (a, b, d)),
+            evaluate(&pool, &v, rewritten, (a, b, d))
+        );
+    }
+}

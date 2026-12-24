@@ -12,7 +12,7 @@ use crate::runner::Options;
 /// delay settings, as forge resolves them from `foundry.toml`, the profile and the
 /// environment, into `options`. A forge too old to report `isolate` ran without isolation,
 /// one too old to report a delay setting had none, and an unset code size limit is lifted,
-/// as forge does in tests; an `evm_version` before Berlin is refused. A memory limit above
+/// as forge does in tests; an `evm_version` after Osaka is refused. A memory limit above
 /// [`ouroboros_evm::forge_env::MEMORY_LIMIT`] leaves that one, where gas runs out first.
 pub fn load(root: &Path, options: &mut Options) -> Result<(), String> {
     let output = Command::new("forge")
@@ -39,7 +39,7 @@ pub fn load(root: &Path, options: &mut Options) -> Result<(), String> {
         .and_then(serde_json::Value::as_str)
         .ok_or("forge config reports no evm_version")?;
     let hardfork = Hardfork::from_evm_version(evm_version).ok_or_else(|| {
-        format!("evm_version {evm_version} isn't supported: the oldest supported is berlin")
+        format!("evm_version {evm_version} isn't supported: the newest supported is osaka")
     })?;
     let invariant = config.get("invariant");
     let delay = |name: &str| match invariant.and_then(|invariant| invariant.get(name)) {

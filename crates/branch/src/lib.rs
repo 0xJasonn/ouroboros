@@ -196,9 +196,12 @@ pub fn check_counting(
     budget: Budget,
     stage2: &mut Stage2,
 ) -> Feasibility {
-    let answer = decide(pool, path, witness, cond, budget, stage2, || {
+    let answer = match decide(pool, path, witness, cond, budget, stage2, || {
         slice(pool, path, cond)
-    });
+    }) {
+        Early::Decided(answer) => answer,
+        Early::Left(query, bounds) => exact(pool, (&query, bounds), path, witness, cond, stage2),
+    };
     snapshots::record(pool, path, witness, cond, &answer);
     answer
 }
@@ -226,13 +229,51 @@ pub fn check_indexed(
     };
     #[cfg(debug_assertions)]
     agrees_with_whole_path(pool, index, cond, checked);
-    let pool: &ExprPool = pool;
     let path = index.images();
-    let answer = decide(pool, path, witness, checked, budget, stage2, || {
+    let answer = match decide(pool, path, witness, checked, budget, stage2, || {
         index.partition(pool, checked)
-    });
+    }) {
+        Early::Decided(answer) => answer,
+        Early::Left(query, bounds) => {
+            let (query, bounds) = match lawful(pool, &query) {
+                Some(query) => {
+                    let bounds = Bounds::new(pool, &query);
+                    (query, bounds)
+                }
+                None => (query, bounds),
+            };
+            exact(pool, (&query, bounds), path, witness, checked, stage2)
+        }
+    };
     snapshots::record(pool, path, witness, checked, &answer);
     answer
+}
+
+/// `query` with the idioms of full-precision arithmetic replaced by what they compute
+/// ([`ExprPool::unoptimize`]), as final queries have them. Only for a query with a `mulmod`:
+/// every such idiom has one, except a high word built from halves. Left as written, OpenZeppelin's
+/// and Uniswap's `mulDiv` used up stage 2B's whole budget at every branch after them. The laws
+/// are identities, so the models are the same.
+fn lawful(pool: &mut ExprPool, query: &[ExprId]) -> Option<Vec<ExprId>> {
+    if !pool
+        .reachable_all(query)
+        .iter()
+        .any(|&id| matches!(pool.node(id), Node::MulMod(..)))
+    {
+        return None;
+    }
+    let rewritten: Vec<ExprId> = query
+        .iter()
+        .map(|&conjunct| pool.unoptimize(conjunct).unwrap_or(conjunct))
+        .collect();
+    (rewritten != query).then_some(rewritten)
+}
+
+/// What the stages before 2B made of a check.
+enum Early {
+    Decided(Feasibility),
+    /// Undecided: the query stage 2B takes, of at most [`EXACT_NODES`] nodes, and its bounds.
+    Left(Vec<ExprId>, Bounds),
 }
 
 /// Checks the index against substituting and slicing the whole path afresh.
@@ -270,15 +311,15 @@ fn decide(
     budget: Budget,
     stage2: &mut Stage2,
     partition: impl FnOnce() -> (Vec<ExprId>, Vec<ExprId>),
-) -> Feasibility {
+) -> Early {
     if pool.bool_value(cond) == Some(false) {
-        return Feasibility::Infeasible;
+        return Early::Decided(Feasibility::Infeasible);
     }
     // `cond` first: on the side the witness doesn't take it fails at once, and when it
     // holds with the path, the slice below is never built.
     let mut evaluator = Evaluator::new(pool, witness);
     if holds(&mut evaluator, &[cond]) && holds(&mut evaluator, path) {
-        return Feasibility::Feasible(witness.clone());
+        return Early::Decided(Feasibility::Feasible(witness.clone()));
     }
     let (mut slice, rest) = partition();
     slice.push(cond);
@@ -287,22 +328,22 @@ fn decide(
     let rest_holds = holds(&mut evaluator, &rest);
     let knowledge = Knowledge::build(pool, &slice, Site::Check);
     if !consistent(pool, knowledge.as_ref()) {
-        return Feasibility::Infeasible;
+        return Early::Decided(Feasibility::Infeasible);
     }
     match xor::solve(pool, &slice, &[path, &[cond]], witness) {
-        Solved::Unsat => return Feasibility::Infeasible,
-        Solved::Sat(model) => return Feasibility::Feasible(model),
+        Solved::Unsat => return Early::Decided(Feasibility::Infeasible),
+        Solved::Sat(model) => return Early::Decided(Feasibility::Feasible(model)),
         Solved::NotApplicable(_) => {}
     }
     let (query, knowledge) = if rest_holds {
         if let Some(model) = repair::repair(pool, &slice, witness, budget.repairs) {
-            return Feasibility::Feasible(model);
+            return Early::Decided(Feasibility::Feasible(model));
         }
         if knowledge.as_ref().is_some_and(|knowledge| {
             matches!(bisect(pool, knowledge, BISECT_PASSES), Bisection::Refuted)
         }) {
             stage2.bisected += 1;
-            return Feasibility::Infeasible;
+            return Early::Decided(Feasibility::Infeasible);
         }
         (slice, knowledge)
     } else {
@@ -321,14 +362,14 @@ fn decide(
         };
         if let Some(decided) = enumerate::decide_bounded(pool, &query, BRANCH_WORK, &mut bounds) {
             stage2.enumerated += 1;
-            return match decided {
+            return Early::Decided(match decided {
                 Enumerated::Unsat => Feasibility::Infeasible,
                 Enumerated::Sat(found) => witnessed(pool, path, witness, cond, found),
-            };
+            });
         }
         if enumerate::refuted_by_cuts(pool, &query, BRANCH_WORK, &mut bounds) {
             stage2.enumerated += 1;
-            return Feasibility::Infeasible;
+            return Early::Decided(Feasibility::Infeasible);
         }
         Some(bounds)
     } else {
@@ -341,16 +382,17 @@ fn decide(
     if rest_holds && budget.repairs > 0 {
         stage2.sweeps += 1;
         if let Some(model) = repair::sweep(pool, &query, witness) {
-            return Feasibility::Feasible(model);
+            return Early::Decided(Feasibility::Feasible(model));
         }
     }
-    let bounds = || {
-        built.unwrap_or_else(|| match knowledge {
-            Some(knowledge) => Bounds::from_knowledge(pool, Some(knowledge)),
-            None => Bounds::new(pool, &query),
-        })
-    };
-    exact(pool, &query, path, witness, cond, budget, stage2, bounds)
+    if !budget.exact || pool.reachable_all(&query).len() > EXACT_NODES {
+        return Early::Decided(Feasibility::Inconclusive);
+    }
+    let bounds = built.unwrap_or_else(|| match knowledge {
+        Some(knowledge) => Bounds::from_knowledge(pool, Some(knowledge)),
+        None => Bounds::new(pool, &query),
+    });
+    Early::Left(query, bounds)
 }
 
 /// `Feasible` with `found` over the witness if the path and condition hold under it, with
@@ -372,31 +414,18 @@ fn witnessed(
     }
 }
 
-/// Stage 2B, if `query` has at most [`EXACT_NODES`] nodes: the in-house solver, over the
-/// query's bounds as `bounds` builds them.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the check's state, passed down once"
-)]
+/// Stage 2B: the in-house solver on `query`, over its `bounds`.
 fn exact(
     pool: &ExprPool,
-    query: &[ExprId],
+    (query, bounds): (&[ExprId], Bounds),
     path: &[ExprId],
     witness: &Model,
     cond: ExprId,
-    budget: Budget,
     stage2: &mut Stage2,
-    bounds: impl FnOnce() -> Bounds,
 ) -> Feasibility {
-    if !budget.exact {
-        return Feasibility::Inconclusive;
-    }
-    if pool.reachable_all(query).len() > EXACT_NODES {
-        return Feasibility::Inconclusive;
-    }
     corpus::record(pool, query);
     stage2.exact += 1;
-    match lift::check_with(pool, query, exact_limits(pool, query), bounds()).0 {
+    match lift::check_with(pool, query, exact_limits(pool, query), bounds).0 {
         Lifted::Unsat => {
             stage2.exact_unsat += 1;
             Feasibility::Infeasible

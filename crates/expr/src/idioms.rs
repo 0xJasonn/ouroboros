@@ -25,6 +25,8 @@ impl ExprPool {
     ///
     /// - the high word of `a * b`, `mulmod(a, b, MAX) - a * b - lt(mulmod(a, b, MAX), a * b)`,
     ///   by `mul_high(a, b)` ([`Node::MulHigh`]);
+    /// - the same word computed from the operands' 128-bit halves, `x1 * y1` and the carries of
+    ///   the other three products, by `mul_high(a, b)`;
     /// - Euclid's `x % d + d * (x / d)` by `x`, and a quotient times its divisor,
     ///   `d * mul_div(a, b, d)`, by `a * b - mulmod(a, b, d)`, both 0 for `d = 0`, and its high
     ///   word by `mul_high(a, b) % d - lt(a * b, mulmod(a, b, d))`;
@@ -49,11 +51,14 @@ impl Normal<'_> {
         loop {
             let next = match self.high_word(&poly)? {
                 Some(next) => Some(next),
-                None => match self.quotient_product(&poly)? {
+                None => match self.split_high_word(&poly)? {
                     Some(next) => Some(next),
-                    None => match self.euclid(&poly)? {
+                    None => match self.quotient_product(&poly)? {
                         Some(next) => Some(next),
-                        None => self.full_quotient(&poly)?,
+                        None => match self.euclid(&poly)? {
+                            Some(next) => Some(next),
+                            None => self.full_quotient(&poly)?,
+                        },
                     },
                 },
             };
@@ -496,6 +501,106 @@ impl Normal<'_> {
             }
         }
         Ok(None)
+    }
+
+    /// The schoolbook law: for `a = x1 * 2^128 + x0` and `b = y1 * 2^128 + y0`, the high word of
+    /// `a * b` is `x1 * y1` plus what the middle products `x1 * y0` and `x0 * y1` and the low
+    /// one `x0 * y0` carry past `2^256`. Among `poly`'s terms, scaled by `k`, that is
+    /// `k * mul_high(a, b)`. Every partial sum is at most the high word or below `2^256`, so
+    /// nothing wraps and the identity holds for every `a` and `b`.
+    fn split_high_word(&mut self, poly: &Poly) -> Result<Option<Poly>, SortError> {
+        // The shortest form has three summands. `x1 * y1` alone is one of them, and building
+        // them for it would come back here for it.
+        if poly.terms().len() < 3 {
+            return Ok(None);
+        }
+        for &(monomial, k) in poly.terms() {
+            let mut atoms = monomial.atoms();
+            let (Some(first), Some(second), None) = (atoms.next(), atoms.next(), atoms.next())
+            else {
+                continue;
+            };
+            let (Some(a), Some(b)) = (self.halved(first), self.halved(second)) else {
+                continue;
+            };
+            for part in self.split_products(a, b)? {
+                let part = part.scaled(k);
+                if poly.contains(&part) {
+                    let high = self.pool.mul_high(a, b)?;
+                    let high = self.run(high)?;
+                    return Ok(Some(poly.minus(&part).plus(&Poly::atom(high).scaled(k))));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// `x` when `id` is `x >> 128`.
+    fn halved(&self, id: ExprId) -> Option<ExprId> {
+        // The shift amount comes first.
+        let &Node::Bin(BinOp::Shr, by, x) = self.pool.node(id) else {
+            return None;
+        };
+        (self.pool.const_value(by) == Some(U256::from(128u8))).then_some(x)
+    }
+
+    /// The high word of `a * b` as libraries write it from halves: the carries of both middle
+    /// products added at once (OpenZeppelin's tests), or one middle product after the other, in
+    /// either order (Hacker's Delight's `mulhu`). Each summand is put in normal form alone: the
+    /// whole sum's is `mul_high(a, b)`, by the law these are built for.
+    fn split_products(&mut self, a: ExprId, b: ExprId) -> Result<[Poly; 3], SortError> {
+        let (x1, x0) = (self.high_half(a)?, self.low_half(a)?);
+        let (y1, y0) = (self.high_half(b)?, self.low_half(b)?);
+        let top = self.pool.bin(BinOp::Mul, x1, y1)?;
+        let left = self.pool.bin(BinOp::Mul, x1, y0)?;
+        let right = self.pool.bin(BinOp::Mul, x0, y1)?;
+        let bottom = self.pool.bin(BinOp::Mul, x0, y0)?;
+        let bottom = self.high_half(bottom)?;
+        let together = {
+            let (left_low, right_low) = (self.low_half(left)?, self.low_half(right)?);
+            let carry = self.pool.bin(BinOp::Add, left_low, right_low)?;
+            let carry = self.pool.bin(BinOp::Add, carry, bottom)?;
+            [
+                top,
+                self.high_half(left)?,
+                self.high_half(right)?,
+                self.high_half(carry)?,
+            ]
+        };
+        let mut in_turn = |first: ExprId, second: ExprId| -> Result<[ExprId; 3], SortError> {
+            let first = self.pool.bin(BinOp::Add, first, bottom)?;
+            let rest = self.low_half(first)?;
+            let second = self.pool.bin(BinOp::Add, rest, second)?;
+            Ok([top, self.high_half(first)?, self.high_half(second)?])
+        };
+        let (left_first, right_first) = (in_turn(left, right)?, in_turn(right, left)?);
+        Ok([
+            self.sum(&together)?,
+            self.sum(&left_first)?,
+            self.sum(&right_first)?,
+        ])
+    }
+
+    /// The sum of `words`, each in normal form.
+    fn sum(&mut self, words: &[ExprId]) -> Result<Poly, SortError> {
+        let mut sum = Poly::default();
+        for &word in words {
+            let word = self.run(word)?;
+            sum = sum.plus(&self.poly(word));
+        }
+        Ok(sum)
+    }
+
+    /// `x >> 128`.
+    fn high_half(&mut self, x: ExprId) -> Result<ExprId, SortError> {
+        let half = self.pool.word(U256::from(128u8));
+        self.pool.bin(BinOp::Shr, half, x)
+    }
+
+    /// `x % 2^128`, as a mask.
+    fn low_half(&mut self, x: ExprId) -> Result<ExprId, SortError> {
+        let mask = self.pool.word(U256::MAX >> 128usize);
+        self.pool.bin(BinOp::And, x, mask)
     }
 
     /// Euclid's law: `k * (x % d + d * (x / d))` among `poly`'s terms is `k * x`, or 0 for

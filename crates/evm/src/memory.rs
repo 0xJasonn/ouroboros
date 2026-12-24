@@ -1043,8 +1043,8 @@ fn base_byte(
 
 /// How many values a symbolic offset may take for a read to be the choice between the
 /// reads at each, as for `actors[entropy % actors.length]`: within it, every value is
-/// covered exactly and the read needs no array.
-const ENUMERATED_OFFSETS: usize = 16;
+/// covered exactly and the read needs no array. A cheat's argument splits the path into as many.
+pub(crate) const ENUMERATED_OFFSETS: usize = 16;
 
 /// The values a symbolic `offset` can take, if there are a few.
 fn offsets(pool: &ExprPool, offset: Word) -> Option<Vec<U256>> {

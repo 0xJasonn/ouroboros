@@ -17,6 +17,7 @@ pub mod expect {
 }
 mod calldata;
 mod dependence;
+mod difference;
 mod entries;
 mod env;
 mod flow;

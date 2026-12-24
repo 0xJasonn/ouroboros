@@ -390,6 +390,12 @@ impl Solver {
         self
     }
 
+    /// Whether the first `sat` decides, also one from outside the race
+    /// ([`Self::with_race_fastest`]).
+    pub fn takes_first_model(&self) -> bool {
+        self.fastest
+    }
+
     /// At most `threads` solver processes at once, all on worker threads, which solve
     /// prefetched queries ahead; [`Self::check`] waits for them. One thread or none
     /// prefetches nothing and races nothing: [`Self::check`] runs Bitwuzla itself.

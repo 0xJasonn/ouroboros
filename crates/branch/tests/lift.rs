@@ -16,31 +16,33 @@
 
 use alloy_primitives::U256;
 use ouroboros_arith::Limits;
+use ouroboros_branch::cuts::Stop;
 use ouroboros_branch::exact_limits;
 use ouroboros_branch::lift::{Lifted, check};
-use ouroboros_expr::{BinOp, ExprId, ExprPool, Sort, Width, evm};
+use ouroboros_branch::nia::{Answer, Racer, race};
+use ouroboros_expr::{BinOp, Evaluator, ExprId, ExprPool, Model, Node, Sort, Value, Width, evm};
 use proptest::prelude::*;
 
 const WORD: Sort = Sort::BitVec(Width::WORD);
 const BYTE: Sort = Sort::BitVec(Width::BYTE);
 
 /// Operations the encoding takes exactly, with a variable second operand.
-const EXACT: [BinOp; 6] = [
+const EXACT: [BinOp; 7] = [
     BinOp::Add,
     BinOp::Sub,
     BinOp::Mul,
     BinOp::Div,
     BinOp::SDiv,
     BinOp::Mod,
+    BinOp::SMod,
 ];
 
 /// Operations encoded exactly only with a constant second operand, or by fresh values
 /// with bounds.
-const BOUNDED: [BinOp; 10] = [
+const BOUNDED: [BinOp; 9] = [
     BinOp::And,
     BinOp::Or,
     BinOp::Xor,
-    BinOp::SMod,
     BinOp::Exp,
     BinOp::Shl,
     BinOp::Shr,
@@ -163,6 +165,34 @@ fn cases(pool: &mut ExprPool, a: U256, b: U256) -> (Vec<ExprId>, Vec<(String, Ex
     let expr = pool.bin(BinOp::SignExtend, index, x).unwrap();
     let value = word(pool, evm::signextend(byte, a));
     out.push((format!("SignExtend const {byte}"), expr, value));
+    // Products whose signed values fit where the words' product wraps: `intN` factors, and each
+    // operation a signed bound passes through, against a factor of either sign.
+    let narrow = byte % w(14);
+    let index = pool.word(narrow);
+    let [sx, sy] = [x, y].map(|v| pool.bin(BinOp::SignExtend, index, v).unwrap());
+    let (sa, sb) = (evm::signextend(narrow, a), evm::signextend(narrow, b));
+    let mut factors = vec![("extended", sx, sa)];
+    for (name, op) in [
+        ("sum", BinOp::Add),
+        ("difference", BinOp::Sub),
+        ("quotient", BinOp::SDiv),
+    ] {
+        let factor = pool.bin(op, sx, sy).unwrap();
+        factors.push((name, factor, evm::bin(op, sa, sb, Width::WORD)));
+    }
+    let less = pool.ult(x, y).unwrap();
+    let chosen = pool.ite(less, sx, sy).unwrap();
+    factors.push(("choice", chosen, if a < b { sa } else { sb }));
+    for (name, factor, value) in factors {
+        let expr = pool.bin(BinOp::Mul, factor, sy).unwrap();
+        let value = word(pool, evm::bin(BinOp::Mul, value, sb, Width::WORD));
+        out.push((format!("Mul signed {name} {narrow}"), expr, value));
+    }
+    let remainder = pool.bin(BinOp::SMod, sx, sy).unwrap();
+    let expr = pool.bin(BinOp::Mul, remainder, sy).unwrap();
+    let value = evm::bin(BinOp::SMod, sa, sb, Width::WORD);
+    let value = word(pool, evm::bin(BinOp::Mul, value, sb, Width::WORD));
+    out.push((format!("SMod signed product {narrow}"), expr, value));
     let comparisons = [
         ("Ult", pool.ult(x, y).unwrap(), evm::ult(a, b)),
         ("Slt", pool.slt(x, y).unwrap(), evm::slt(a, b, Width::WORD)),
@@ -236,7 +266,7 @@ fn exact(name: &str) -> bool {
     let amount_constant = name.contains(" const ");
     match op {
         "Add" | "Sub" | "Ult" | "Slt" | "Not" | "Extract" | "Concat" | "ZeroExtend" | "Ite"
-        | "BoolOr" | "BoolIte" | "BoolEq" | "Mul" | "Div" | "SDiv" | "Mod" => true,
+        | "BoolOr" | "BoolIte" | "BoolEq" | "Mul" | "Div" | "SDiv" | "Mod" | "SMod" => true,
         "Shl" | "Shr" | "SignExtend" => amount_constant,
         "And" | "Or" | "Xor" => {
             name.contains(" disjoint ")
@@ -336,6 +366,93 @@ fn a_shift_is_the_composition_of_smaller_shifts() {
     let (answer, work) = check(&pool, &query, LIMITS);
     assert_eq!(answer, Lifted::Unsat);
     assert_eq!((work.conflicts, work.pivots), (0, 0));
+}
+
+/// One step of a random signed computation: the operation, which earlier values it takes, a
+/// constant for its other operand, and what a comparison with it says of the result.
+type Step = (usize, usize, usize, U256, usize);
+
+/// Terms built by `steps` from `x` and `y`, and conditions on them that hold where `x` is `a`
+/// and `y` is `b`: signed and unsigned comparisons with constants and with each other, which the
+/// encoding takes ranges and signs from.
+fn signed_steps(pool: &mut ExprPool, a: U256, b: U256, steps: &[Step]) -> Vec<ExprId> {
+    let mut model = Model::new();
+    let mut terms = Vec::new();
+    for (name, value) in [("x", a), ("y", b)] {
+        let var = pool.var(name, WORD).unwrap();
+        let Node::Var(id) = *pool.node(var) else {
+            panic!("a variable");
+        };
+        let width = Width::WORD;
+        model.assign(pool, id, Value::Bv { value, width }).unwrap();
+        let byte = pool.word(w(15));
+        terms.push(pool.bin(BinOp::SignExtend, byte, var).unwrap());
+    }
+    let mut held = Vec::new();
+    for &(op, i, j, constant, compare) in steps {
+        let (p, q) = (terms[i % terms.len()], terms[j % terms.len()]);
+        let small = pool.word(constant % w(260));
+        let constant = pool.word(constant);
+        let zero = pool.word(U256::ZERO);
+        let term = match op {
+            0 => pool.bin(BinOp::Add, p, q),
+            1 => pool.bin(BinOp::Sub, p, q),
+            2 => pool.bin(BinOp::Mul, p, q),
+            3 => pool.bin(BinOp::SDiv, p, q),
+            4 => pool.bin(BinOp::SMod, p, q),
+            5 => pool.bin(BinOp::Sar, small, p),
+            6 => pool.bin(BinOp::SignExtend, small, p),
+            7 => pool.bin(BinOp::SDiv, constant, p),
+            8 => pool.bin(BinOp::SDiv, p, constant),
+            9 => pool.bin(BinOp::SMod, p, constant),
+            10 => pool.bin(BinOp::Mul, p, constant),
+            11 => pool.bin(BinOp::Sub, zero, p),
+            _ => {
+                let less = pool.slt(p, q).unwrap();
+                pool.ite(less, p, q)
+            }
+        }
+        .unwrap();
+        terms.push(term);
+        let compared = match compare {
+            0 => pool.slt(term, zero),
+            1 => pool.slt(zero, term),
+            2 => pool.slt(term, constant),
+            3 => pool.slt(constant, term),
+            4 => pool.ult(term, constant),
+            5 => pool.eq(term, zero),
+            6 => pool.slt(p, term),
+            7 => pool.ult(term, q),
+            _ => pool.eq(term, q),
+        }
+        .unwrap();
+        let holds = Evaluator::new(pool, &model).eval(compared) == Value::Bool(true);
+        held.push(if holds {
+            compared
+        } else {
+            pool.not(compared).unwrap()
+        });
+    }
+    held
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(96))]
+
+    /// Chains of signed operations, with the ranges and signs that comparisons give their
+    /// results, are never refuted by conditions that hold at some input.
+    #[test]
+    fn signed_values_within_known_ranges_are_never_refuted(
+        a in word(),
+        b in word(),
+        steps in prop::collection::vec((0usize..13, 0usize..8, 0usize..8, word(), 0usize..9), 1..7),
+    ) {
+        let mut pool = ExprPool::new();
+        let held = signed_steps(&mut pool, a, b, &steps);
+        prop_assert!(!refuted(&pool, &held));
+        let answer = race(&pool, &held, Racer::Default, &Stop::default());
+        prop_assert!(!matches!(answer, Some(Answer::Unsat(_))), "{answer:?}");
+    }
 }
 
 proptest! {
@@ -862,10 +979,10 @@ fn a_rejected_model_whose_words_satisfy_the_query_is_sat() {
     assert!(matches!(answer, Lifted::Sat(_)), "{answer:?} {work:?}");
 }
 
-/// `1 ≤ x ≤ 10` and `x·10^18 smod x ≠ 0`: unsatisfiable, but the signed remainder is a fresh
-/// value in the lifting, whose model the query rejects. That model must not come back as `Sat`.
+/// `1 ≤ x ≤ 10` and `x·10^18 smod x ≠ 0`, and the same for `−x`: a multiple's signed remainder
+/// is zero, whatever the divisor's sign.
 #[test]
-fn a_model_of_the_lifting_that_fails_the_query_is_spurious() {
+fn a_signed_remainder_of_a_multiple_is_zero() {
     let mut pool = ExprPool::new();
     let x = pool.var("x", WORD).unwrap();
     let (zero, ten, wad) = (
@@ -877,9 +994,28 @@ fn a_model_of_the_lifting_that_fails_the_query_is_spurious() {
     let above_ten = pool.ult(ten, x).unwrap();
     let at_most_ten = pool.not(above_ten).unwrap();
     let scaled = pool.bin(BinOp::Mul, x, wad).unwrap();
-    let remainder = pool.bin(BinOp::SMod, scaled, x).unwrap();
-    let divides = pool.eq(remainder, zero).unwrap();
-    let query = [positive, at_most_ten, pool.not(divides).unwrap()];
+    let negated = pool.bin(BinOp::Sub, zero, x).unwrap();
+    for divisor in [x, negated] {
+        let remainder = pool.bin(BinOp::SMod, scaled, divisor).unwrap();
+        let divides = pool.eq(remainder, zero).unwrap();
+        let query = [positive, at_most_ten, pool.not(divides).unwrap()];
+        assert_eq!(check(&pool, &query, LIMITS).0, Lifted::Unsat);
+    }
+}
+
+/// `x ≤ 10` and `x >>s y > 10`: unsatisfiable, but the shift is a fresh value in the lifting,
+/// whose model the query rejects. That model must not come back as `Sat`.
+#[test]
+fn a_model_of_the_lifting_that_fails_the_query_is_spurious() {
+    let mut pool = ExprPool::new();
+    let (x, y) = (pool.var("x", WORD).unwrap(), pool.var("y", WORD).unwrap());
+    let ten = pool.word(w(10));
+    let above_ten = pool.ult(ten, x).unwrap();
+    let shifted = pool.bin(BinOp::Sar, y, x).unwrap();
+    let query = [
+        pool.not(above_ten).unwrap(),
+        pool.ult(ten, shifted).unwrap(),
+    ];
     assert_eq!(check(&pool, &query, LIMITS).0, Lifted::Spurious);
 }
 
@@ -1323,6 +1459,141 @@ fn a_ceiling_division_that_wraps_is_refuted() {
         short,
         wraps,
     ];
+    let (answer, work) = check(&pool, &query, exact_limits(&pool, &query));
+    assert_eq!(answer, Lifted::Unsat, "{work:?}");
+}
+
+/// `z = x·y / d` and back, `x' = z·d / y`: how far below `x` it rounds. Uniswap's
+/// `check_uni_mulDiv` without overflow, which only Z3's integer race proved before.
+fn there_and_back(pool: &mut ExprPool, slack: u64) -> Vec<ExprId> {
+    let [x, y, d] = ["x", "y", "d"].map(|name| pool.var(name, WORD).unwrap());
+    let zero = pool.word(U256::ZERO);
+    let mut query = Vec::new();
+    for positive in [y, d] {
+        let is_zero = pool.eq(positive, zero).unwrap();
+        query.push(pool.not(is_zero).unwrap());
+    }
+    let product = pool.bin(BinOp::Mul, x, y).unwrap();
+    let high = pool.mul_high(x, y).unwrap();
+    query.push(pool.eq(high, zero).unwrap());
+    let quotient = pool.bin(BinOp::Div, product, d).unwrap();
+    let floor = pool.bin(BinOp::Mul, d, quotient).unwrap();
+    let back = pool.bin(BinOp::Div, floor, y).unwrap();
+    let above = pool.ult(x, back).unwrap();
+    query.push(pool.not(above).unwrap());
+    let lost = pool.bin(BinOp::Sub, x, back).unwrap();
+    let slack = pool.word(w(slack));
+    let bound = pool.bin(BinOp::Sub, d, slack).unwrap();
+    if slack != zero {
+        query.push(pool.ult(slack, d).unwrap());
+    }
+    let small = pool.ult(lost, bound).unwrap();
+    query.push(pool.not(small).unwrap());
+    query
+}
+
+/// Rounding there and back loses less than `d`: `x − x' ≥ d` makes `x·y − x'·y` at least
+/// `d + y − 1`, more than the two roundings lose.
+#[test]
+fn a_mul_div_there_and_back_loses_less_than_the_divisor() {
+    let mut pool = ExprPool::new();
+    let query = there_and_back(&mut pool, 0);
+    let (answer, work) = check(&pool, &query, exact_limits(&pool, &query));
+    assert_eq!(answer, Lifted::Unsat, "{work:?}");
+}
+
+/// The bound is tight: at `y = 1` the loss reaches `d − 1`, so no racer refutes `≥ d − 1`.
+#[test]
+fn a_mul_div_there_and_back_can_lose_one_less_than_the_divisor() {
+    let mut pool = ExprPool::new();
+    let query = there_and_back(&mut pool, 1);
+    let (answer, work) = check(&pool, &query, exact_limits(&pool, &query));
+    assert_ne!(answer, Lifted::Unsat, "{work:?}");
+    let answer = race(&pool, &query, Racer::Default, &Stop::default());
+    assert!(!matches!(answer, Some(Answer::Unsat(_))), "{answer:?}");
+}
+
+/// `z = ⌊x·y / d⌋ + 1` for an inexact division, and back: `z·d / y` is less than `d` above `x`.
+/// Uniswap's `check_uni_mulDivRoundingUp`, whose `d·(q + 1)` is `d·q + d` only by distributing
+/// over a sum of one variable and a constant, and only where `q + 1` doesn't wrap.
+#[test]
+fn a_mul_div_rounded_up_and_back_gains_less_than_the_divisor() {
+    let mut pool = ExprPool::new();
+    let [x, y, d] = ["x", "y", "d"].map(|name| pool.var(name, WORD).unwrap());
+    let zero = pool.word(U256::ZERO);
+    let one = pool.word(w(1));
+    let product = pool.bin(BinOp::Mul, x, y).unwrap();
+    let rest = pool.bin(BinOp::Mod, product, d).unwrap();
+    let mut query = Vec::new();
+    for positive in [y, d, rest] {
+        let is_zero = pool.eq(positive, zero).unwrap();
+        query.push(pool.not(is_zero).unwrap());
+    }
+    let high = pool.mul_high(x, y).unwrap();
+    query.push(pool.eq(high, zero).unwrap());
+    let quotient = pool.bin(BinOp::Div, product, d).unwrap();
+    let up = pool.bin(BinOp::Add, quotient, one).unwrap();
+    let high = pool.mul_high(d, up).unwrap();
+    query.push(pool.ult(high, y).unwrap());
+    let back = pool.mul_div(d, up, y).unwrap();
+    let below = pool.ult(back, x).unwrap();
+    query.push(pool.not(below).unwrap());
+    let gained = pool.bin(BinOp::Sub, back, x).unwrap();
+    let small = pool.ult(gained, d).unwrap();
+    query.push(pool.not(small).unwrap());
+    let (answer, work) = check(&pool, &query, exact_limits(&pool, &query));
+    assert_eq!(answer, Lifted::Unsat, "{work:?}");
+}
+
+/// The distribution holds only for a sum that doesn't wrap: `2·(x + 1)` is 0, not `2·x + 2`,
+/// at the largest `x`, so the query stays satisfiable.
+#[test]
+fn a_product_of_a_wrapped_sum_is_not_distributed() {
+    let mut pool = ExprPool::new();
+    let [x, d] = ["x", "d"].map(|name| pool.var(name, WORD).unwrap());
+    let one = pool.word(w(1));
+    let two = pool.word(w(2));
+    let largest = pool.word(U256::MAX);
+    let up = pool.bin(BinOp::Add, x, one).unwrap();
+    let whole = pool.bin(BinOp::Mul, d, up).unwrap();
+    let part = pool.bin(BinOp::Mul, d, x).unwrap();
+    let query = [
+        pool.eq(x, largest).unwrap(),
+        pool.ult(d, two).unwrap(),
+        pool.ult(whole, part).unwrap(),
+    ];
+    let (answer, work) = check(&pool, &query, exact_limits(&pool, &query));
+    assert!(matches!(answer, Lifted::Sat(_)), "{answer:?} {work:?}");
+}
+
+/// `a_mul_div_there_and_back_loses_less_than_the_divisor` where `x·y` is past the word, as
+/// Uniswap's 512-bit path. The other lemmas have something to say in every round, so the axioms
+/// decide it only by joining their rounds.
+#[test]
+fn a_wide_mul_div_there_and_back_loses_less_than_the_divisor() {
+    let mut pool = ExprPool::new();
+    let [x, y, d] = ["x", "y", "d"].map(|name| pool.var(name, WORD).unwrap());
+    let zero = pool.word(U256::ZERO);
+    let high = pool.mul_high(x, y).unwrap();
+    let mut query = Vec::new();
+    for positive in [x, y, d, high] {
+        let is_zero = pool.eq(positive, zero).unwrap();
+        query.push(pool.not(is_zero).unwrap());
+    }
+    query.push(pool.ult(high, d).unwrap());
+    let quotient = pool.mul_div(x, y, d).unwrap();
+    let high = pool.mul_high(d, quotient).unwrap();
+    for (factor, other) in [(y, x), (x, y)] {
+        query.push(pool.ult(high, factor).unwrap());
+        let back = pool.mul_div(d, quotient, factor).unwrap();
+        let above = pool.ult(other, back).unwrap();
+        query.push(pool.not(above).unwrap());
+        if factor == y {
+            let lost = pool.bin(BinOp::Sub, x, back).unwrap();
+            let small = pool.ult(lost, d).unwrap();
+            query.push(pool.not(small).unwrap());
+        }
+    }
     let (answer, work) = check(&pool, &query, exact_limits(&pool, &query));
     assert_eq!(answer, Lifted::Unsat, "{work:?}");
 }

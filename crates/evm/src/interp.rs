@@ -38,6 +38,7 @@ use crate::access::{Access, Branch, Comparison, Relation, Slot, Wrap, Wraps};
 use crate::alias;
 use crate::calldata::{CallInput, padded};
 use crate::calldata::{as_array, byte_array};
+use crate::difference;
 use crate::env::{Calldata, Env, Input};
 use crate::flow::Join;
 use crate::hardfork::Hardfork;
@@ -1060,6 +1061,9 @@ pub struct Inconclusive {
 enum Exit {
     Halt(Halt),
     Stuck(StuckReason),
+    /// A cheat needs this argument's value, which the path leaves open. The call splits on its
+    /// values ([`Machine::cheat_with_values`]), so nothing past it sees one.
+    Open(ExprId),
 }
 
 impl From<OverLimit> for Exit {
@@ -1484,6 +1488,10 @@ pub fn explore_tx_until(
                         Err(Exit::Stuck(reason)) => {
                             paths.push(side.finish(Outcome::Stuck(Stuck { pc, reason })));
                         }
+                        Err(Exit::Open(_)) => {
+                            let reason = StuckReason::SymbolicCheatArgument;
+                            paths.push(side.finish(Outcome::Stuck(Stuck { pc, reason })));
+                        }
                     }
                 }
                 pending.extend(sides.into_iter().rev());
@@ -1561,6 +1569,10 @@ pub fn explore_tx_until(
                         None => pending.push(jumped),
                     },
                     Err(Exit::Stuck(reason)) => {
+                        paths.push(jumped.finish(Outcome::Stuck(Stuck { pc, reason })));
+                    }
+                    Err(Exit::Open(_)) => {
+                        let reason = StuckReason::SymbolicCheatArgument;
                         paths.push(jumped.finish(Outcome::Stuck(Stuck { pc, reason })));
                     }
                 }
@@ -2133,7 +2145,9 @@ fn inputs(
                         Err(Outcome::Halted(Halt::CreateCollision))
                     } else {
                         world.nonces.insert(sender, nonce.saturating_add(1));
-                        world.nonces.insert(address, 1);
+                        world
+                            .nonces
+                            .insert(address, config.hardfork.created_nonce());
                         world.code.insert(address, Rc::new(Program::decode(&[])));
                         // Credited, not moved from the caller, as for a call.
                         let key = address_word(address);
@@ -2285,10 +2299,12 @@ fn deployed_code(data: &[Byte]) -> Option<Program> {
     Some(Program::from_bytes(data))
 }
 
-/// Whether `code` may be deployed: the configured size limit (EIP-170's by default) and
-/// EIP-3541's ban on a leading `0xef`.
+/// Whether `code` may be deployed: from Spurious Dragon the configured size limit (EIP-170's by
+/// default), and from London EIP-3541's ban on a leading `0xef`.
 fn deployable(config: &Config, code: &[u8]) -> bool {
-    code.len() <= config.code_size_limit && code.first() != Some(&0xef)
+    let fork = config.hardfork;
+    (fork < Hardfork::SpuriousDragon || code.len() <= config.code_size_limit)
+        && (fork < Hardfork::London || code.first() != Some(&0xef))
 }
 
 /// A `vm.prank` or `vm.startPrank`: calls and creates that `setter` makes from the frame
@@ -3275,6 +3291,12 @@ impl Machine {
                         reason,
                     }));
                 }
+                Err(Exit::Open(_)) => {
+                    return Pause::Ended(Outcome::Stuck(Stuck {
+                        pc: instr.pc,
+                        reason: StuckReason::SymbolicCheatArgument,
+                    }));
+                }
             }
         }
     }
@@ -4067,6 +4089,10 @@ impl Machine {
     /// After the path takes `cond`: a term `cond` equates with a constant is that constant
     /// on every input left, so the stacks hold the constant in its place. An offset, size
     /// or cheat argument that `vm.assume(x == c)` pins is then concrete where it must be.
+    /// A remainder is replaced only in words that become constant: `mulDiv` subtracts
+    /// `mulmod(a, b, d)` from the product, and without it the final query's laws
+    /// ([`ExprPool::unoptimize`]) no longer find the quotient the word computes. The path
+    /// keeps `cond`, so nothing it says is lost.
     fn pin(&mut self, pool: &mut ExprPool, cond: ExprId) {
         let Node::Eq(a, b) = *pool.node(cond) else {
             return;
@@ -4088,9 +4114,12 @@ impl Machine {
             return;
         }
         let terms = FxHashMap::from_iter([(term, constant)]);
-        let Ok(image) = pool.replace(&roots, &terms) else {
+        let Ok(mut image) = pool.replace(&roots, &terms) else {
             return;
         };
+        if let Node::MulMod(..) | Node::Bin(BinOp::Mod, _, _) = pool.node(term) {
+            image.retain(|_, replaced| pool.const_value(*replaced).is_some());
+        }
         let pinned = |pool: &ExprPool, word: &mut Word| {
             if let Word::Symbolic(id) = *word
                 && let Some(&replaced) = image.get(&id)
@@ -4366,6 +4395,18 @@ impl Machine {
             }
         }
         self.push(result)?;
+        Ok(Next::Continue)
+    }
+
+    /// `AND` and `SHR`, which casts to narrower types are written with, less a mask the path's
+    /// facts show changes nothing ([`difference::unmasked`]).
+    fn narrow(&mut self, pool: &mut ExprPool, op: BinOp) -> Result<Next, Exit> {
+        let a = self.pop()?;
+        let b = self.pop()?;
+        let word = word::bin(pool, op, a, b);
+        let facts = &mut alias::PathFacts::shared(&self.constraints, &self.bounds);
+        let word = difference::unmasked(pool, word, facts).unwrap_or(word);
+        self.push(word)?;
         Ok(Next::Continue)
     }
 
@@ -4905,7 +4946,8 @@ impl Machine {
             };
             // forge refuses a `deployCode` in a static context, the call's own included.
             let is_static = self.frame.call.is_static || kind == CallKind::StaticCall;
-            let next = self.cheat(pool, config, host, (cheats, is_static), &input, ret, pc)?;
+            let callee = (cheats, is_static);
+            let next = self.cheat_with_values(pool, config, host, callee, &input, ret, pc)?;
             if matches!(next, Next::Split { .. } | Next::Restrict { .. }) {
                 for word in popped {
                     self.push(word)?;
@@ -5401,7 +5443,9 @@ impl Machine {
         if let Some(symbolic) = symbolic {
             self.world.symbolic.insert(address, symbolic);
         }
-        self.world.nonces.insert(address, 1);
+        self.world
+            .nonces
+            .insert(address, self.hardfork.created_nonce());
         self.world.created.insert(address);
         self.world
             .code
@@ -5760,12 +5804,12 @@ impl Machine {
             Opcode::SMod => self.binary(pool, BinOp::SMod),
             Opcode::Exp => self.binary(pool, BinOp::Exp),
             Opcode::SignExtend => self.binary(pool, BinOp::SignExtend),
-            Opcode::And => self.binary(pool, BinOp::And),
+            Opcode::And => self.narrow(pool, BinOp::And),
             Opcode::Or => self.binary(pool, BinOp::Or),
             Opcode::Xor => self.binary(pool, BinOp::Xor),
             Opcode::Byte => self.binary(pool, BinOp::Byte),
             Opcode::Shl => self.binary(pool, BinOp::Shl),
-            Opcode::Shr => self.binary(pool, BinOp::Shr),
+            Opcode::Shr => self.narrow(pool, BinOp::Shr),
             Opcode::Sar => self.binary(pool, BinOp::Sar),
             Opcode::AddMod | Opcode::MulMod => {
                 let a = self.pop()?;

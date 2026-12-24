@@ -127,7 +127,7 @@
 //!
 //! The fork is the project's `evm_version`, as `forge config` reports it: an instruction the
 //! fork doesn't have halts as `INVALID` does, and a call to a precompile it doesn't have
-//! calls an empty account. Berlin is the oldest fork supported.
+//! calls an empty account. Every fork from Homestead to Osaka is supported.
 //!
 //! A project's `code_size_limit` bounds the code a create may deploy, and twice it the init
 //! code (from Shanghai); unset, there is no limit, as forge has none in tests. Its
@@ -474,7 +474,7 @@ struct RunArgs {
     /// Panic codes that fail a test, or * for all [default: 0x01].
     #[arg(long, value_name = "CODE,...|*", value_parser = |value: &str| natspec_option("panic-error-codes", value), help_heading = "Symbolic execution")]
     panic_error_codes: Option<Overrides>,
-    /// Experimental: before a check test's symbolic run, run it on N drawn arguments.
+    /// Run a check test on N drawn arguments first (experimental).
     #[arg(long, value_name = "N", value_parser = |value: &str| natspec_option("sample", value), help_heading = "Symbolic execution")]
     sample: Option<Overrides>,
     /// Experimental: seconds an optimize test's symbolic search may run [default: 120].

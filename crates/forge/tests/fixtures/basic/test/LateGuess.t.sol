@@ -55,19 +55,19 @@ contract SymbolicSelectorTest is Cheats {
     }
 }
 
-/// Its first function has more paths than any search ends; only its last one can break it.
-contract EndlessFirst {
+/// Its first function has more paths than any search ends; only `spot` can break it.
+contract CrowdedFirst {
     uint256 public total;
     bool public broken;
 
-    function endless(uint256 bits) external {
+    function crowd(uint256 bits) external {
         for (uint256 i = 0; i < 64; i++) {
             if (bits >> i & 1 == 1) total += i;
         }
     }
 
     /// Needs both sides of a branch, so a search that has run out of paths misses it.
-    function last(uint256 bits) external {
+    function spot(uint256 bits) external {
         uint256 seen = 1;
         for (uint256 i = 0; i < 4; i++) {
             if (bits >> i & 1 == 1) {
@@ -82,11 +82,18 @@ contract EndlessFirst {
 }
 
 contract FairFunctionsTest is Cheats {
-    EndlessFirst target = new EndlessFirst();
+    CrowdedFirst target = new CrowdedFirst();
 
-    /// FAIL: `last` gets its turns while `endless` goes on.
+    /// FAIL: `spot` gets its turns while `crowd` goes on.
     function check_no_function_breaks_it() public {
-        (bool ok,) = address(target).call(svm.createCalldata("EndlessFirst"));
+        (bool ok,) = address(target).call(svm.createCalldata("CrowdedFirst"));
+        ok;
+        assert(!target.broken());
+    }
+
+    /// FAIL: as above, where only the target's own dispatcher tells the functions apart.
+    function check_no_raw_call_breaks_it() public {
+        (bool ok,) = address(target).call(svm.createBytes(36, "raw"));
         ok;
         assert(!target.broken());
     }

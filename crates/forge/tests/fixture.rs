@@ -6718,11 +6718,15 @@ fn a_function_whose_paths_go_on_leaves_the_others_their_turns() {
     options.config.loop_bound = None;
     let contract = "FairFunctionsTest";
     let results = run_fixture_with("basic", contract, contract, &options);
-    let test = "check_no_function_breaks_it()";
-    assert!(
-        matches!(verdict(&results, test), Verdict::Fail { .. }),
-        "{results:?}"
-    );
+    for test in [
+        "check_no_function_breaks_it()",
+        "check_no_raw_call_breaks_it()",
+    ] {
+        assert!(
+            matches!(verdict(&results, test), Verdict::Fail { .. }),
+            "{test}: {results:?}"
+        );
+    }
 }
 
 #[test]

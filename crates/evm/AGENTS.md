@@ -70,8 +70,9 @@ reason in its commit.
   `LATE_SHARE` once the others have cost `LATE_AFTER`: a search that never runs out of paths would
   otherwise never reach them, and an exploit is often what a guess calls unlikely. All of it counts
   cost, never time.
-- **Every function has the same share.** A path's first `createCalldata`, `setUp`'s included, puts
-  each function's paths in that function's `Lane`, and the lane that has built the fewest
+- **Every function has the same share.** A path's first `createCalldata`, `setUp`'s included, or the
+  called contract's comparison of a symbolic selector (`Machine::picked`), puts each function's
+  paths in that function's `Lane`, and the lane that has built the fewest
   expressions goes on, a turn of `LANE_TURN` at a time. One function whose paths don't run out would
   otherwise keep the rest from ever running. Groups, parked paths and late groups wait only for
   their own lane. Later calls on a path, and calls from an aimed or late group, stay where they are:

@@ -1578,6 +1578,7 @@ pub fn explore_tx_until(
                 // as many paths waiting as it has orders. A path from an aimed or late group
                 // stays there, or its turns would be the plain ones'.
                 let split = !execute
+                    && lane.function.is_empty()
                     && matches!(lane.group.kind, Kind::Plain)
                     && !(machine.created.iter())
                         .any(|created| matches!(created, Created::Calldata { .. }));
@@ -1634,6 +1635,9 @@ pub fn explore_tx_until(
             }
         };
         let not_taken = well_sorted(pool.not(taken));
+        let picked = (lane.function.is_empty() && matches!(lane.group.kind, Kind::Plain))
+            .then(|| machine.picked(pool, taken))
+            .flatten();
         let site = (machine.frame.call.account, pc);
         let head = machine.frame.loop_head(pc);
         let mut bounded = |pool: &mut ExprPool,
@@ -1703,7 +1707,12 @@ pub fn explore_tx_until(
                 match jump(&jumped.frame.program, target) {
                     Ok(index) => {
                         jumped.frame.index = index;
-                        lane.group.pending.push(jumped);
+                        match &picked {
+                            Some((function, Side::Jumped)) => {
+                                lanes.split(&lane, vec![(function.clone(), jumped)]);
+                            }
+                            Some((_, Side::FellThrough)) | None => lane.group.pending.push(jumped),
+                        }
                     }
                     Err(_) if !jumped.settle(pool, config, &mut branches, &mut recorded) => {}
                     // An invalid jump, with no revert data to judge.
@@ -1724,7 +1733,12 @@ pub fn explore_tx_until(
         if let Some(mut fell_through) = fell_through {
             fell_through.branched(pc, false);
             fell_through.frame.index += 1;
-            lane.group.pending.push(fell_through);
+            match picked {
+                Some((function, Side::FellThrough)) => {
+                    lanes.split(&lane, vec![(function, fell_through)]);
+                }
+                Some((_, Side::Jumped)) | None => lane.group.pending.push(fell_through),
+            }
         }
     }
     crate::progress::update(paths.len() - reported, 0);
@@ -3364,10 +3378,11 @@ impl Queue {
     }
 }
 
-/// The paths that called one function `createCalldata` picked, or the ones before any did.
+/// The paths that called one function, picked by `createCalldata` or by the called contract's
+/// comparison of a symbolic selector ([`Machine::picked`]), or the ones before any did.
 #[derive(Default)]
 struct Lane {
-    /// The function's signature, or empty before any was picked.
+    /// The function's signature or selector, or empty before any was picked.
     function: String,
     group: Group,
     queue: Queue,
@@ -4698,6 +4713,37 @@ impl Machine {
         sides: &mut Sides,
     ) -> Option<Self> {
         self.side_with(pool, config, at, cond, branches, sides, Search::Now)
+    }
+
+    /// The function a `JUMPI` on `taken` picks, by its selector, and the side that calls it,
+    /// where `taken` compares a symbolic selector of the test's call, or of the transaction,
+    /// with a constant. Proxies between, which pass their calldata on by `DELEGATECALL`, count
+    /// as the contract called; its own calls to others don't.
+    fn picked(&self, pool: &mut ExprPool, taken: ExprId) -> Option<(String, Side)> {
+        let (equal, side) = if let &Node::Not(equal) = pool.node(taken) {
+            (equal, Side::FellThrough)
+        } else {
+            (taken, Side::Jumped)
+        };
+        let &Node::Eq(a, b) = pool.node(equal) else {
+            return None;
+        };
+        let selector = pool.const_value(a).or_else(|| pool.const_value(b))?;
+        let selector = u32::try_from(selector).ok()?;
+        let account = self.frame.call.account;
+        if (self.callers.get(1)).is_some_and(|called| called.frame.call.account != account) {
+            return None;
+        }
+        let facts = &mut alias::PathFacts::shared(&self.constraints, &self.bounds);
+        let word = (self.frame.call.calldata).load(pool, Word::Concrete(U256::ZERO), facts);
+        let Word::Symbolic(word) = word else {
+            return None;
+        };
+        let shift = pool.word(U256::from(224u8));
+        let first = well_sorted(pool.bin(BinOp::Shr, shift, word));
+        let constant = pool.word(U256::from(selector));
+        (well_sorted(pool.eq(first, constant)) == equal)
+            .then(|| (format!("{selector:#010x}"), side))
     }
 
     /// [`Machine::side`], with the checker's costly stages when `search` says. A side

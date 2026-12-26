@@ -334,6 +334,8 @@ struct Reads {
     moved: Vec<ExprId>,
     /// How many of them are an operation on secp256k1.
     signatures: usize,
+    /// How many of them are a store.
+    stores: usize,
 }
 
 impl Reads {
@@ -342,8 +344,14 @@ impl Reads {
         self.nodes
             .len()
             .saturating_add(self.signatures.saturating_mul(SIGNATURE_COST))
+            .saturating_add(self.stores.saturating_mul(STORE_COST))
     }
 }
+
+/// What one store costs, in nodes: about 1 µs, as the array before it is kept and each store
+/// copies a path of its tree. Counted as one node, the sweeps of ButterSwap's router over a
+/// fork's storage took 85% of the run. [`repair`] pays it too: it evaluates the same stores.
+const STORE_COST: usize = 64;
 
 /// What one operation on secp256k1 costs, in nodes: over 100 µs. Counted as one node each,
 /// the recoveries of OpenZeppelin's `delegateBySig` kept one branch busy for minutes.
@@ -400,6 +408,7 @@ impl<'a> Readers<'a> {
                 nodes: Vec::new(),
                 moved: Vec::new(),
                 signatures: 0,
+                stores: 0,
             };
             for (i, &id) in nodes.iter().enumerate() {
                 let is_input = match (input, pool.node(id)) {
@@ -417,6 +426,7 @@ impl<'a> Readers<'a> {
                     read.insert(i);
                     out.nodes.push(id);
                     out.signatures += usize::from(is_signature(pool, id));
+                    out.stores += usize::from(matches!(pool.node(id), Node::Store { .. }));
                 }
                 if below && is_unknown_application(pool, id) {
                     out.moved.push(id);
@@ -1968,6 +1978,31 @@ mod tests {
         let model = sweep(&pool, &conjuncts, &Model::new()).unwrap();
         let mut evaluator = Evaluator::new(&pool, &model);
         assert!(crate::holds(&mut evaluator, &conjuncts));
+    }
+
+    #[test]
+    fn each_store_that_reads_an_input_counts_against_a_sweeps_budget() {
+        let mut pool = ExprPool::new();
+        let word = Sort::BitVec(Width::WORD);
+        let [x, y] = ["x", "y"].map(|name| pool.var(name, word).unwrap());
+        let zero = pool.word(U256::ZERO);
+        let mut array = pool.const_array(Width::WORD, zero).unwrap();
+        for i in 0..8u8 {
+            let index = pool.word(U256::from(i));
+            let value = if i < 4 { y } else { x };
+            array = pool.store(array, index, value).unwrap();
+        }
+        let read = pool.select(array, x).unwrap();
+        let conjunct = pool.eq(read, zero).unwrap();
+        let mut readers = Readers::new(&pool, &[conjunct]);
+        for (input, stores) in [(x, 4), (y, 8)] {
+            let &Node::Var(var) = pool.node(input) else {
+                panic!("an input is a variable");
+            };
+            let reads = readers.of(Input::Var(var));
+            assert_eq!(reads.stores, stores);
+            assert_eq!(reads.cost(), reads.nodes.len() + stores * STORE_COST);
+        }
     }
 
     #[test]

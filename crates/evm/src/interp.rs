@@ -1358,10 +1358,10 @@ pub fn explore_tx_until(
     host: &dyn Host,
     stop: &mut dyn FnMut(&mut ExprPool, &[Path]) -> bool,
 ) -> Exploration {
-    let mut group = Group::default();
+    let mut lane = Lane::default();
     let mut paths = Vec::new();
     match start(pool, state, tx, config, host.fork()) {
-        Ok(machine) => group.pending.push(machine),
+        Ok(machine) => lane.group.pending.push(machine),
         Err(path) => paths.push(path),
     }
     let mut branches = Branches::default();
@@ -1371,27 +1371,34 @@ pub fn explore_tx_until(
     let mut followed = 1;
     let mut reported = 0;
     let mut models = config.model_queries;
-    let mut queue = Queue::default();
+    let mut lanes = Lanes::default();
+    let mut built = pool.len();
     loop {
-        queue.turn(&mut group);
-        let Some(mut machine) = group.next() else {
+        lane.cost += 1 + (pool.len() - built) as u64;
+        built = pool.len();
+        lanes.turn(&mut lane);
+        lane.queue.turn(&mut lane.group);
+        let Some(mut machine) = lane.group.next() else {
             break;
         };
-        if config.defer_unwitnessed && machine.witness.is_none() && !group.pending.is_empty() {
-            group.parked.push(machine);
+        if config.defer_unwitnessed && machine.witness.is_none() && !lane.group.pending.is_empty() {
+            lane.group.parked.push(machine);
             continue;
         }
-        queue.spend(
-            &mut group,
+        lane.queue.spend(
+            &mut lane.group,
             1 + CHAINED_WRITE_COST * machine.frame.memory.writes_chained(),
         );
         if stop(pool, &paths) {
             break;
         }
+        // What `stop` builds is no lane's: how much depends on when the solvers answer, which
+        // must not change the order.
+        built = pool.len();
         if !machine.settle(pool, config, &mut branches, &mut recorded) {
             continue;
         }
-        let waiting = group.pending.len() + queue.len();
+        let waiting = lanes.paths + lane.len();
         crate::progress::update(paths.len() - reported, waiting + 1);
         reported = paths.len();
         let (pc, taken, target) = match machine.run(pool, config, host, &mut models) {
@@ -1422,7 +1429,7 @@ pub fn explore_tx_until(
                         search,
                     );
                     if let Some(side) = side {
-                        group.pending.push(side);
+                        lane.group.pending.push(side);
                     } else if machine.witness.is_none() {
                         // The other side is then the whole path, which was searched for a
                         // witness when it lost its own.
@@ -1434,11 +1441,11 @@ pub fn explore_tx_until(
             Pause::Likely { cond } => {
                 let at = machine.here();
                 let not = well_sorted(pool.not(cond));
-                queue.leave(machine.waiting(pool, at, not));
+                lane.queue.leave(machine.waiting(pool, at, not));
                 if let Some(side) =
                     machine.side(pool, config, at, cond, &mut branches, &mut recorded)
                 {
-                    group.pending.push(side);
+                    lane.group.pending.push(side);
                 }
                 continue;
             }
@@ -1448,7 +1455,7 @@ pub fn explore_tx_until(
                 if let Some(side) =
                     machine.side(pool, config, at, cond, &mut branches, &mut recorded)
                 {
-                    queue.push(Group {
+                    lane.queue.push(Group {
                         pending: vec![side],
                         parked: Vec::new(),
                         cost: 0,
@@ -1458,7 +1465,7 @@ pub fn explore_tx_until(
                 if let Some(side) =
                     machine.side(pool, config, at, not, &mut branches, &mut recorded)
                 {
-                    group.pending.push(side);
+                    lane.group.pending.push(side);
                 }
                 continue;
             }
@@ -1470,17 +1477,17 @@ pub fn explore_tx_until(
                     rest = well_sorted(pool.and(rest, not));
                 }
                 for hit in hits {
-                    queue.push(Group {
+                    lane.queue.push(Group {
                         pending: vec![machine.waiting(pool, at, hit)],
                         parked: Vec::new(),
-                        cost: group.cost,
-                        kind: group.kind,
+                        cost: lane.group.cost,
+                        kind: lane.group.kind,
                     });
                 }
                 if pool.bool_value(rest) != Some(false) {
                     let mut side = machine.waiting(pool, at, rest);
                     side.landed = true;
-                    queue.leave(side);
+                    lane.queue.leave(side);
                 }
                 // Ruling out the places writes can land seldom rules out the path, so stage 2B
                 // isn't worth its time: a side left open is followed, as any other is.
@@ -1497,7 +1504,7 @@ pub fn explore_tx_until(
                 {
                     side.unchecked = None;
                     side.landed = true;
-                    group.pending.push(side);
+                    lane.group.pending.push(side);
                 }
                 continue;
             }
@@ -1516,7 +1523,7 @@ pub fn explore_tx_until(
                     }
                 }
                 match machine.side(pool, config, pc, cond, &mut branches, &mut recorded) {
-                    Some(side) => group.pending.push(side),
+                    Some(side) => lane.group.pending.push(side),
                     None if own => assumed_away += 1,
                     None => {}
                 }
@@ -1532,7 +1539,7 @@ pub fn explore_tx_until(
                 if let Some(side) =
                     machine.side(pool, config, pc, cond, &mut branches, &mut recorded)
                 {
-                    group.pending.push(side);
+                    lane.group.pending.push(side);
                 }
                 continue;
             }
@@ -1546,7 +1553,7 @@ pub fn explore_tx_until(
                 if let Some(held) =
                     machine.side(pool, config, pc, cond, &mut branches, &mut recorded)
                 {
-                    group.pending.push(held);
+                    lane.group.pending.push(held);
                 }
                 continue;
             }
@@ -1567,6 +1574,13 @@ pub fn explore_tx_until(
                     condition: None,
                 });
                 let count = choices.len();
+                // Only a path's first call, `setUp`'s included: a sequence of calls would leave
+                // as many paths waiting as it has orders. A path from an aimed or late group
+                // stays there, or its turns would be the plain ones'.
+                let split = !execute
+                    && matches!(lane.group.kind, Kind::Plain)
+                    && !(machine.created.iter())
+                        .any(|created| matches!(created, Created::Calldata { .. }));
                 for (index, choice) in choices.into_iter().chain(stays).enumerate() {
                     let side = match choice.condition {
                         Some(cond) => {
@@ -1585,6 +1599,7 @@ pub fn explore_tx_until(
                         }
                         followed += 1;
                     }
+                    let function = choice.signature.clone();
                     let done = if !execute {
                         side.chosen(pool, ret, choice.signature, choice.bytes)
                     } else if index < count {
@@ -1593,11 +1608,11 @@ pub fn explore_tx_until(
                         side.execute(pool, ret, None)
                     };
                     match done {
-                        Ok(()) => sides.push(side),
+                        Ok(()) => sides.push((function, side)),
                         // A stack overflow at most, with no revert data to judge.
                         Err(Exit::Halt(halt)) => match side.end_frame(pool, config, halt) {
                             Some(outcome) => paths.push(side.finish(outcome)),
-                            None => sides.push(side),
+                            None => sides.push((function, side)),
                         },
                         Err(Exit::Stuck(reason)) => {
                             paths.push(side.finish(Outcome::Stuck(Stuck { pc, reason })));
@@ -1608,7 +1623,13 @@ pub fn explore_tx_until(
                         }
                     }
                 }
-                group.pending.extend(sides.into_iter().rev());
+                if split {
+                    lanes.split(&lane, sides);
+                } else {
+                    lane.group
+                        .pending
+                        .extend(sides.into_iter().rev().map(|(_, side)| side));
+                }
                 continue;
             }
         };
@@ -1682,13 +1703,13 @@ pub fn explore_tx_until(
                 match jump(&jumped.frame.program, target) {
                     Ok(index) => {
                         jumped.frame.index = index;
-                        group.pending.push(jumped);
+                        lane.group.pending.push(jumped);
                     }
                     Err(_) if !jumped.settle(pool, config, &mut branches, &mut recorded) => {}
                     // An invalid jump, with no revert data to judge.
                     Err(Exit::Halt(halt)) => match jumped.end_frame(pool, config, halt) {
                         Some(outcome) => paths.push(jumped.finish(outcome)),
-                        None => group.pending.push(jumped),
+                        None => lane.group.pending.push(jumped),
                     },
                     Err(Exit::Stuck(reason)) => {
                         paths.push(jumped.finish(Outcome::Stuck(Stuck { pc, reason })));
@@ -1703,7 +1724,7 @@ pub fn explore_tx_until(
         if let Some(mut fell_through) = fell_through {
             fell_through.branched(pc, false);
             fell_through.frame.index += 1;
-            group.pending.push(fell_through);
+            lane.group.pending.push(fell_through);
         }
     }
     crate::progress::update(paths.len() - reported, 0);
@@ -3225,7 +3246,7 @@ impl Group {
     }
 }
 
-/// The groups waiting, by cost and then by when they came. Where a write at a symbolic offset
+/// The groups of one [`Lane`] waiting, by cost and then by when they came. Where a write at a symbolic offset
 /// may have landed splits a path into many ([`Memory::landing`]), and each starts a group of
 /// its own. The group that has cost the least runs, so one place that leads somewhere isn't
 /// left behind a path whose memory stays symbolic, which costs many times more a step. The
@@ -3340,6 +3361,113 @@ impl Queue {
 
     fn len(&self) -> usize {
         self.aimed.len() + self.plain.len() + self.late.len()
+    }
+}
+
+/// The paths that called one function `createCalldata` picked, or the ones before any did.
+#[derive(Default)]
+struct Lane {
+    /// The function's signature, or empty before any was picked.
+    function: String,
+    group: Group,
+    queue: Queue,
+    /// The expressions built and the paths taken up following it, counted from the start of
+    /// the lane it split from. What the checker evaluates without building isn't counted.
+    /// [`Group::cost`] is no measure across functions: at
+    /// the same cost, ButterRouterV3's `swapAndBridge` had run six times as
+    /// long as its `swapAndCall`. By expressions the two are within a factor of two.
+    cost: u64,
+}
+
+impl Lane {
+    fn is_empty(&self) -> bool {
+        self.group.is_empty() && self.queue.len() == 0
+    }
+
+    fn len(&self) -> usize {
+        self.group.pending.len() + self.queue.len()
+    }
+
+    /// Where it stands among the lanes: the lowest runs first. A lane keeps its turn for
+    /// [`LANE_TURN`], so a function with few paths ends before the next one starts.
+    fn rank(&self) -> u64 {
+        self.cost / LANE_TURN
+    }
+}
+
+/// What a lane may cost before the next one goes on: about a tenth of a second on
+/// ButterRouterV3.
+const LANE_TURN: u64 = 1 << 12;
+
+/// The lanes waiting, by rank and then by when they came. Each function has the same share of
+/// the search: followed one after the other, ButterRouterV3's `swapAndBridge`, whose paths
+/// don't run out, kept `swapAndCall` and its bug from ever running.
+#[derive(Default)]
+struct Lanes {
+    waiting: BTreeMap<(u64, u64), Lane>,
+    /// The sum of [`Lane::len`] over them.
+    paths: usize,
+    started: u64,
+}
+
+impl Lanes {
+    /// Makes `lane` the one to follow next, putting it back if another's turn has come.
+    fn turn(&mut self, lane: &mut Lane) {
+        let Some((&(rank, _), _)) = self.waiting.first_key_value() else {
+            return;
+        };
+        if (lane.is_empty() || rank < lane.rank())
+            && let Some((_, next)) = self.waiting.pop_first()
+        {
+            self.paths -= next.len();
+            let last = std::mem::replace(lane, next);
+            if !last.is_empty() {
+                self.push(last);
+            }
+        }
+    }
+
+    fn push(&mut self, lane: Lane) {
+        self.paths += lane.len();
+        self.waiting.insert((lane.rank(), self.started), lane);
+        self.started += 1;
+    }
+
+    /// Gives each function in `sides`, the paths of `from` that called it, a lane, or a group
+    /// in the lane an earlier path started for it: a lane each would share the search by how
+    /// many paths came before the call.
+    fn split(&mut self, from: &Lane, sides: Vec<(String, Machine)>) {
+        // The host lists one function's calls together.
+        let mut functions: Vec<(String, Vec<Machine>)> = Vec::new();
+        for (function, side) in sides {
+            match functions.last_mut() {
+                Some((last, pending)) if *last == function => pending.push(side),
+                _ => functions.push((function, vec![side])),
+            }
+        }
+        for (function, mut pending) in functions {
+            // The last of them runs first.
+            pending.reverse();
+            let group = Group {
+                pending,
+                ..Group::default()
+            };
+            let started = (self.waiting.values_mut()).find(|lane| lane.function == function);
+            if let Some(lane) = started {
+                lane.queue.push(Group {
+                    cost: lane.group.cost,
+                    ..group
+                });
+                self.paths += 1;
+            } else {
+                self.push(Lane {
+                    function,
+                    group,
+                    queue: Queue::default(),
+                    cost: from.cost,
+                });
+            }
+        }
     }
 }
 

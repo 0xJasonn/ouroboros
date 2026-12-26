@@ -6712,6 +6712,20 @@ fn a_guess_left_for_last_takes_turns_with_a_search_that_goes_on() {
 }
 
 #[test]
+fn a_function_whose_paths_go_on_leaves_the_others_their_turns() {
+    let mut options = Options::default();
+    options.config.path_limit = 8192;
+    options.config.loop_bound = None;
+    let contract = "FairFunctionsTest";
+    let results = run_fixture_with("basic", contract, contract, &options);
+    let test = "check_no_function_breaks_it()";
+    assert!(
+        matches!(verdict(&results, test), Verdict::Fail { .. }),
+        "{results:?}"
+    );
+}
+
+#[test]
 fn a_cheats_selector_may_be_one_of_a_few() {
     let results = run_fixture("basic", "SymbolicSelectorTest");
     let test = "check_a_cheat_with_a_symbolic_selector_byte()";

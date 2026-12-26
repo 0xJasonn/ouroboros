@@ -160,7 +160,7 @@ pub struct Stage2 {
     pub exact_unsat: u64,
     /// Stage 2B's models that hold: the side is feasible.
     pub exact_sat: u64,
-    /// Sides the constant sweep ([`repair::sweep`]) searched: those no stage before it
+    /// Sides the constant sweep (`repair::sweep`) searched: those no stage before it
     /// decided.
     pub sweeps: u64,
 }

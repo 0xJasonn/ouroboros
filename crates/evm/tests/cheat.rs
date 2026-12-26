@@ -20,7 +20,7 @@ use ouroboros_evm::forge_env::{CHEATCODES as VM, SVM};
 use ouroboros_evm::{
     Account, Calldata, CalldataChoice, CalldataTarget, Config, Created, Env, Exploration, Halt,
     Hardfork, Host, InitialStorage, Input, Outcome, Path, Program, State, StuckReason, To, TxInput,
-    explore_tx,
+    explore_tx, explore_tx_until,
 };
 use ouroboros_expr::{ExprId, ExprPool, Model, Sort, Value, eval};
 
@@ -1259,6 +1259,97 @@ fn create_calldata_follows_each_choice_in_order() {
             "{path:?}"
         );
     }
+}
+
+/// Splits on `x`'s top bit, calls `createCalldata`, then splits on `forks` more bits of `x`.
+fn splits_around_create_calldata(forks: u8) -> Vec<u8> {
+    let mut code = Asm::default();
+    code.call(SVM, &abi("createUint256(string)", &[string("x")]))
+        .save(0x40);
+    let split = |code: &mut Asm, bit: u8| {
+        let after = u16::try_from(code.0.len() + 13).unwrap();
+        // PUSH1 1, x >> bit, AND, PUSH2 after, JUMPI, JUMPDEST
+        code.push(&[1])
+            .push(&[0x40])
+            .op(0x51)
+            .push(&[bit])
+            .op(0x1c)
+            .op(0x16)
+            .push_u16(after)
+            .op(0x57)
+            .op(0x5b);
+        assert_eq!(code.0.len(), usize::from(after) + 1);
+    };
+    split(&mut code, 255);
+    code.call(SVM, &abi("createCalldata(string)", &[string("X")]));
+    for bit in 0..forks {
+        split(&mut code, bit);
+    }
+    code.ret(1)
+}
+
+/// Each path's function and the sides of its forks, in the order they ended. `stop` builds
+/// `extra` expressions each time it is asked.
+fn picks_and_sides(code: &[u8], extra: usize) -> Vec<(String, Vec<ExprId>)> {
+    let env = Env {
+        address: TEST,
+        accounts: BTreeMap::new(),
+        ..Env::default()
+    };
+    let config = Config {
+        merge_diamonds: false,
+        ..Config::default()
+    };
+    let mut pool = ExprPool::new();
+    let state = State::new(&mut pool, &Program::decode(code), &env);
+    let exploration = explore_tx_until(
+        &mut pool,
+        &state,
+        &TxInput::new(&env),
+        &config,
+        &Choices,
+        &mut |pool, _| {
+            for _ in 0..extra {
+                pool.fresh_var("stop", Sort::Bool);
+            }
+            false
+        },
+    );
+    (exploration.paths.iter())
+        .map(|path| {
+            let [_, function] = picked(path)[..] else {
+                panic!("{path:?}");
+            };
+            (function.to_owned(), path.state.constraints().to_vec())
+        })
+        .collect()
+}
+
+#[test]
+fn functions_taking_turns_lose_no_path() {
+    let paths = picks_and_sides(&splits_around_create_calldata(11), 0);
+    // Both sides of the split before the call, each function, both sides of each after it.
+    assert_eq!(paths.len(), 2 * 3 * (1 << 11));
+    let distinct: std::collections::BTreeSet<_> = paths.iter().collect();
+    assert_eq!(distinct.len(), paths.len());
+    let functions: Vec<&str> = paths
+        .iter()
+        .map(|(function, _)| function.as_str())
+        .collect();
+    let turns = functions.chunk_by(|a, b| a == b).count();
+    assert!(turns > 3, "{turns} turns");
+}
+
+/// How much `stop` builds depends on when the solvers answer.
+#[test]
+fn what_stop_builds_changes_no_turn() {
+    let code = splits_around_create_calldata(11);
+    let functions = |extra| -> Vec<String> {
+        (picks_and_sides(&code, extra).into_iter())
+            .map(|(function, _)| function)
+            .collect()
+    };
+    assert_eq!(functions(0), functions(3));
 }
 
 #[test]

@@ -49,7 +49,7 @@ struct Signature {
 /// - `ecrecover` of a signature in the query, or of its twin `(55 - v, r, n - s)`, with
 ///   the digest it signed, is the address of its key.
 /// - `ecrecover` is no nonzero constant address in the query but one the run has a
-///   signature of ([`ouroboros_expr::Signers::may_be`]).
+///   signature of (`Signers::may_be`).
 pub fn crypto_axioms(pool: &mut ExprPool, query: ExprId) -> Result<ExprId, SortError> {
     let mut addresses = Vec::new();
     let mut signed = Vec::new();

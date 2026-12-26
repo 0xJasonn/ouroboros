@@ -18,8 +18,9 @@ use super::expect;
 use super::identity::decided_bytes;
 use super::mock;
 use super::{
-    CALL_DEPTH_LIMIT, CHEATCODES, Call, CalldataTarget, Config, Created, EnvOr, EnvType, Exit,
-    Frame, Halt, Host, Machine, Next, Prank, Resume, StuckReason, address_word, word_address,
+    CALL_DEPTH_LIMIT, CHEATCODES, Call, CalldataChoice, CalldataTarget, Config, Created, EnvOr,
+    EnvType, Exit, Frame, Halt, Host, Machine, Next, Offer, Prank, Resume, StuckReason,
+    address_word, word_address,
 };
 use crate::alias::{self, Bounds as _};
 use crate::calldata::{CALLDATA, CallInput, padded};
@@ -1173,9 +1174,7 @@ impl Machine {
                     .filter(|created| matches!(created, Created::Calldata { .. }))
                     .count();
                 let prefix = format!("calldata{earlier}_");
-                let choices = host
-                    .calldata(pool, &target, include_view, &prefix)
-                    .map_err(|reason| Exit::Stuck(StuckReason::Calldata(reason)))?;
+                let choices = self.offered(pool, host, target, include_view, prefix)?;
                 if choices.is_empty() {
                     return Err(Exit::Stuck(StuckReason::Calldata(String::from(
                         "the contract has no functions to call",
@@ -1291,14 +1290,40 @@ impl Machine {
                 .collect(),
             labels: self.labels.iter().copied().collect(),
         };
-        let choices = host
-            .calldata(pool, &target, false, &prefix)
-            .map_err(|reason| Exit::Stuck(StuckReason::Calldata(reason)))?;
+        let choices = self.offered(pool, host, target, false, prefix)?;
         Ok(Next::Choose {
             choices,
             ret,
             execute: true,
         })
+    }
+
+    /// The calls `host` offers for `target`, or offered the first path that asked.
+    fn offered(
+        &self,
+        pool: &mut ExprPool,
+        host: &dyn Host,
+        target: CalldataTarget,
+        include_view: bool,
+        prefix: String,
+    ) -> Result<Vec<CalldataChoice>, Exit> {
+        let earlier = self.tx.offers.borrow().iter().find_map(|offer| {
+            (offer.prefix == prefix && offer.include_view == include_view && offer.target == target)
+                .then(|| offer.choices.clone())
+        });
+        if let Some(choices) = earlier {
+            return Ok(choices);
+        }
+        let choices = host
+            .calldata(pool, &target, include_view, &prefix)
+            .map_err(|reason| Exit::Stuck(StuckReason::Calldata(reason)))?;
+        self.tx.offers.borrow_mut().push(Offer {
+            target,
+            include_view,
+            prefix,
+            choices: choices.clone(),
+        });
+        Ok(choices)
     }
 
     /// Makes `executeFromHere`'s `call` for this path, a function's signature and its

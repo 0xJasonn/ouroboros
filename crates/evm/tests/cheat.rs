@@ -22,7 +22,7 @@ use ouroboros_evm::{
     Hardfork, Host, InitialStorage, Input, Outcome, Path, Program, State, StuckReason, To, TxInput,
     explore_tx, explore_tx_until,
 };
-use ouroboros_expr::{ExprId, ExprPool, Model, Sort, Value, eval};
+use ouroboros_expr::{ExprId, ExprPool, Model, Sort, Value, Width, eval};
 
 const TEST: Address = address!("0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496");
 const CALLEE: Address = address!("0x00000000000000000000000000000000000000c0");
@@ -1259,6 +1259,104 @@ fn create_calldata_follows_each_choice_in_order() {
             "{path:?}"
         );
     }
+}
+
+/// Offers one call with a new variable each time it is asked, and counts the times.
+#[derive(Default)]
+struct Counting(std::cell::Cell<usize>);
+
+impl Host for Counting {
+    fn artifact(&self, _id: &str) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn calldata(
+        &self,
+        pool: &mut ExprPool,
+        _target: &CalldataTarget,
+        _include_view: bool,
+        prefix: &str,
+    ) -> Result<Vec<CalldataChoice>, String> {
+        self.0.set(self.0.get() + 1);
+        let byte = pool.fresh_var(prefix, Sort::BitVec(Width::BYTE));
+        Ok(vec![CalldataChoice {
+            signature: String::from("a()"),
+            bytes: vec![ouroboros_evm::Byte::Symbolic(byte)],
+            condition: None,
+        }])
+    }
+}
+
+#[test]
+fn paths_share_the_calls_offered_and_one_paths_calls_differ() {
+    // Two paths meet the first cheat, and each then calls it again.
+    let mut code = splits_around_create_calldata(0);
+    code.truncate(code.len() - Asm::default().ret(1).len());
+    let mut asm = Asm(code);
+    asm.call(SVM, &abi("createCalldata(string)", &[string("X")]));
+    let host = Counting::default();
+    let (_, exploration) = run_with(&asm.ret(1), &host);
+    assert_eq!(exploration.paths.len(), 2);
+    assert_eq!(host.0.get(), 2, "one offer for each call's place on a path");
+    let calls = |path: &Path| -> Vec<Created> { path.state.created().to_vec() };
+    let made: Vec<Vec<Created>> = exploration.paths.iter().map(calls).collect();
+    assert_eq!(made.first(), made.last());
+    let [_, first, second] = made.first().unwrap().as_slice() else {
+        panic!("{made:?}");
+    };
+    assert_ne!(first, second);
+}
+
+/// The next transaction after one that reverted names its calls from the start again, while the
+/// constraints of the reverted one stay: it must not meet its variables.
+#[test]
+fn a_call_after_a_reverted_transaction_is_offered_anew() {
+    let mut code = Asm::default();
+    code.call(SVM, &abi("createCalldata(string)", &[string("X")]))
+        .push(&[0])
+        .push(&[0])
+        .op(0xfd);
+    let host = Counting::default();
+    let mut pool = ExprPool::new();
+    let env = Env {
+        address: TEST,
+        accounts: BTreeMap::new(),
+        ..Env::default()
+    };
+    let start = State::new(&mut pool, &Program::decode(&code.0), &env);
+    let tx = TxInput::new(&env);
+    let mut run = |state: &State| {
+        let exploration = explore_tx(&mut pool, state, &tx, &Config::default(), &host);
+        let [path] = exploration.paths.as_slice() else {
+            panic!("{exploration:?}");
+        };
+        assert!(
+            matches!(path.outcome, Outcome::Halted(Halt::Revert(_))),
+            "{path:?}"
+        );
+        path.state.clone()
+    };
+    let first = run(&start);
+    let second = run(&first.clone().reverted_to(&start));
+    assert_eq!(second.created().len(), 1);
+    assert_ne!(first.created(), second.created());
+}
+
+#[test]
+fn paths_share_the_calls_execute_from_here_offers() {
+    let mut code = splits_around_create_calldata(0);
+    code.truncate(code.len() - Asm::default().ret(1).len());
+    let mut asm = Asm(code);
+    asm.call(SVM, &abi("executeFromHere()", &[]));
+    let host = Counting::default();
+    let config = Config {
+        reentry_depth: 1,
+        ..Config::default()
+    };
+    run_in(&asm.ret(1), &host, &[], &config);
+    // One for `createCalldata`, whose second time is from inside the callback, and one for the
+    // callback itself.
+    assert_eq!(host.0.get(), 3);
 }
 
 /// Splits on `x`'s top bit, calls `createCalldata`, then splits on `forks` more bits of `x`.

@@ -78,6 +78,10 @@ reason in its commit.
   their own lane. Later calls on a path, and calls from an aimed or late group, stay where they are:
   a sequence of calls would leave as many paths waiting as it has orders. What `stop` builds isn't
   charged, since it depends on when the solvers answer.
+- **Paths share the calls a host offers.** Paths of one transaction that reach `createCalldata` or
+  `executeFromHere` at the same place on their path get the same variables (`Tx::offers`). Never
+  keep them past the transaction: a reverted one leaves its constraints but not its `created`, so
+  the next one's names start over and would meet variables already constrained.
 - **On a fork, a flag at a symbolic key is fetched for what the path knows.** A read of a mapping
   whose one unknown key is an address or a `bytes4` seeds the chain's values for the path's
   accounts, or the selectors the program names (`Machine::fetch_flags`), when all are 0 or 1. Every

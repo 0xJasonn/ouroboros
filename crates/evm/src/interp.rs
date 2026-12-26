@@ -2,7 +2,7 @@
 //! symbolic. Calls run in frames on one machine. Halts and stuck paths are outcomes, not
 //! errors.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
@@ -1889,6 +1889,20 @@ struct Tx {
     start: World,
     /// For a transaction that creates a contract, where its code goes.
     creates: Option<Address>,
+    /// The calls the host offered `createCalldata` and `executeFromHere`, by the name their
+    /// variables start with: paths that reach the same cheat share them, as each path is a query
+    /// of its own and none is offered the same ones twice. Kept no longer than the transaction:
+    /// a reverted one leaves its constraints but not what it created, so the next one's names
+    /// start over.
+    offers: RefCell<Vec<Offer>>,
+}
+
+/// What the host offered for one target.
+struct Offer {
+    target: CalldataTarget,
+    include_view: bool,
+    prefix: String,
+    choices: Vec<CalldataChoice>,
 }
 
 /// The values `COINBASE`, `TIMESTAMP` and the other block instructions read.
@@ -2343,6 +2357,7 @@ fn inputs(
         gasprice: Word::Concrete(tx.gasprice),
         start,
         creates,
+        offers: RefCell::default(),
     };
     let code = match world
         .code

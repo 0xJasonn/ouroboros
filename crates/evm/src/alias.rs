@@ -653,6 +653,64 @@ pub fn slot_eq(
     Ok(all)
 }
 
+/// The slots the storage key `key` could be if it is an entry of a mapping, nested or not,
+/// under constant keys but for one, for each value `values` gives that one.
+pub(crate) fn guessed_slots(
+    pool: &mut ExprPool,
+    key: ExprId,
+    bounds: &mut dyn Bounds,
+    values: &dyn Fn(&ExprPool, ExprId) -> Vec<U256>,
+) -> Vec<U256> {
+    let Form::Slot(Slot {
+        key: HashKey::Term(_),
+        len: 64,
+        words,
+        constant,
+        terms,
+    }) = form(pool, key, bounds)
+    else {
+        return Vec::new();
+    };
+    if !terms.is_empty() {
+        return Vec::new();
+    }
+    let inputs: Vec<(U256, U256)> = match *words.as_slice() {
+        [Input::Term(entry), Input::Const(parent, _)] => values(pool, entry)
+            .into_iter()
+            .map(|entry| (entry, parent))
+            .collect(),
+        [Input::Const(entry, _), Input::Term(parent)] => {
+            guessed_slots(pool, parent, bounds, values)
+                .into_iter()
+                .map(|parent| (entry, parent))
+                .collect()
+        }
+        _ => return Vec::new(),
+    };
+    inputs
+        .into_iter()
+        .map(|(entry, parent)| {
+            let mut input = entry.to_be_bytes::<32>().to_vec();
+            input.extend(parent.to_be_bytes::<32>());
+            pool.guess_keccak(&input).wrapping_add(constant)
+        })
+        .collect()
+}
+
+/// The input's length in bytes, where `id` is a hash the path doesn't know.
+pub(crate) fn unknown_hash_len(pool: &ExprPool, id: ExprId) -> Option<usize> {
+    match form(pool, id, &mut NoFacts) {
+        Form::Slot(Slot {
+            key: HashKey::Term(_),
+            len,
+            words: _,
+            constant,
+            terms,
+        }) if constant.is_zero() && terms.is_empty() => Some(len),
+        Form::Slot(_) | Form::Plain(_) | Form::Other => None,
+    }
+}
+
 fn side(pool: &mut ExprPool, side: Side) -> Result<ExprId, SortError> {
     match side {
         Side::Term(id) | Side::Input(Input::Term(id)) => Ok(id),

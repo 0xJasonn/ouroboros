@@ -36,6 +36,16 @@ contract DeployJsonTest {
         assert(counter.count() != 7);
     }
 
+    /// solc's, Truffle's and combined JSON's shapes, each of a contract that answers 42.
+    function check_other_compilers_files() public {
+        string[3] memory files = ["Solc", "Truffle", "Combined"];
+        for (uint256 i = 0; i < files.length; i++) {
+            address made = vm.deployCode(string.concat("artifacts-files/", files[i], ".json"));
+            (bool ok, bytes memory data) = made.call("");
+            assert(ok && abi.decode(data, (uint256)) == 42);
+        }
+    }
+
     function check_a_missing_file() public {
         vm.deployCode("out/Nope.sol/Nope.json");
     }

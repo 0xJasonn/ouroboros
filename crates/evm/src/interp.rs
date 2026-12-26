@@ -2,6 +2,7 @@
 //! symbolic. Calls run in frames on one machine. Halts and stuck paths are outcomes, not
 //! errors.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
@@ -14,7 +15,7 @@ use ouroboros_expr::{
     ACCOUNT_ID_PREFIX, BinOp, Evaluator, ExprId, ExprPool, Model, Node, PoolId, Sort, Value, VarId,
     Width, evm,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 mod account;
 mod arbitrary;
@@ -42,7 +43,7 @@ use crate::difference;
 use crate::env::{Calldata, Env, Input};
 use crate::flow::Join;
 use crate::hardfork::Hardfork;
-use crate::memory::{self, Byte, MemSize, Memory, OverLimit, ReturnData, Source};
+use crate::memory::{self, Byte, Landing, MemSize, Memory, OverLimit, ReturnData, Source};
 use crate::opcode::Opcode;
 use crate::program::{Instr, Pc, Program};
 use crate::quotient;
@@ -101,11 +102,13 @@ pub struct Config {
     /// code a frame on the call stack is running continues that frame's counts.
     pub loop_bound: Option<u32>,
     /// How many values a symbolic size that must be concrete (hashed, logged, returned or
-    /// reverted, a call's input and output, init code) is split into. First, up to half of
-    /// these, the value of the path's witness, or of a model the [`Host`] solves for when
+    /// reverted, a call's output, its input where the callee isn't plain code, init code) is
+    /// split into. First, up to half of these, the value of the path's witness, or of a model the [`Host`] solves for when
     /// the path has none; then as many of the smallest values from the path's lower bound
     /// on it, multiples of the largest power of two up to 32 its known zero bits allow. The
-    /// path's branch checks drop the values it can't take. A path whose size is none of these ends stuck, for the opcode's reason.
+    /// path's branch checks drop the values it can't take. A witness's value past 64 KiB waits
+    /// until the smallest are used up. A path whose size is none of these ends stuck, for the
+    /// opcode's reason.
     pub size_values: u32,
     /// How many models of a path one exploration may ask the [`Host`] for, to split a
     /// size on. Each is a full solver query, but only a guess at the value to try first:
@@ -1095,6 +1098,18 @@ enum Next {
     Split {
         cond: ExprId,
     },
+    /// Nowhere yet: as [`Next::Split`], but `cond` holds on nearly every real input, so the side
+    /// where it fails waits until every other path has run.
+    Likely {
+        cond: ExprId,
+    },
+    /// Nowhere yet: as [`Next::Split`], on where a write at a symbolic offset landed.
+    Land(Landing),
+    /// Nowhere yet: as [`Next::Split`], on `cond` that a call the path doesn't control
+    /// reaches a contract the test reads ([`Machine::aim`]).
+    Aim {
+        cond: ExprId,
+    },
     /// Nowhere yet: the instruction runs again under `cond`, which the engine assumes; a
     /// path where it can't hold ends.
     Restrict {
@@ -1138,6 +1153,16 @@ enum Pause {
     /// memory it accesses at a symbolic offset or size stays within the limit, or whether
     /// an account can pay the value it sends.
     Split {
+        cond: ExprId,
+    },
+    /// As [`Next::Likely`].
+    Likely {
+        cond: ExprId,
+    },
+    /// The next instruction reads memory where a write at a symbolic offset may have landed.
+    Land(Landing),
+    /// As [`Next::Aim`].
+    Aim {
         cond: ExprId,
     },
     /// The host's solver found no model of the path's constraints ([`Host::model`]).
@@ -1219,8 +1244,8 @@ pub trait Host {
     }
 
     /// The test contract and the selectors of its tests and setup hooks, which a call to a
-    /// symbolic address is taken not to re-enter: the address may be the test contract, but
-    /// a deployed protocol never calls a test.
+    /// symbolic address, or by another contract, is taken not to re-enter: the address may
+    /// be the test contract, but a deployed protocol never calls a test.
     fn harness(&self) -> Option<(Address, &[[u8; 4]])> {
         None
     }
@@ -1333,10 +1358,10 @@ pub fn explore_tx_until(
     host: &dyn Host,
     stop: &mut dyn FnMut(&mut ExprPool, &[Path]) -> bool,
 ) -> Exploration {
-    let mut pending = Vec::new();
+    let mut group = Group::default();
     let mut paths = Vec::new();
     match start(pool, state, tx, config, host.fork()) {
-        Ok(machine) => pending.push(machine),
+        Ok(machine) => group.pending.push(machine),
         Err(path) => paths.push(path),
     }
     let mut branches = Branches::default();
@@ -1346,21 +1371,28 @@ pub fn explore_tx_until(
     let mut followed = 1;
     let mut reported = 0;
     let mut models = config.model_queries;
-    // Paths whose last side the branch checker left without a witness wait until every path
-    // with one has run: as forge --symbolic parks its hard branches, the cheap paths first.
-    let mut parked = Vec::new();
-    while let Some(mut machine) = pending.pop().or_else(|| parked.pop()) {
-        if config.defer_unwitnessed && machine.witness.is_none() && !pending.is_empty() {
-            parked.push(machine);
+    let mut queue = Queue::default();
+    loop {
+        queue.turn(&mut group);
+        let Some(mut machine) = group.next() else {
+            break;
+        };
+        if config.defer_unwitnessed && machine.witness.is_none() && !group.pending.is_empty() {
+            group.parked.push(machine);
             continue;
         }
+        queue.spend(
+            &mut group,
+            1 + CHAINED_WRITE_COST * machine.frame.memory.writes_chained(),
+        );
         if stop(pool, &paths) {
             break;
         }
         if !machine.settle(pool, config, &mut branches, &mut recorded) {
             continue;
         }
-        crate::progress::update(paths.len() - reported, pending.len() + 1);
+        let waiting = group.pending.len() + queue.len();
+        crate::progress::update(paths.len() - reported, waiting + 1);
         reported = paths.len();
         let (pc, taken, target) = match machine.run(pool, config, host, &mut models) {
             Pause::Ended(outcome) => {
@@ -1378,12 +1410,94 @@ pub fn explore_tx_until(
                 // the side where `cond` fails runs first.
                 let not = well_sorted(pool.not(cond));
                 let at = machine.here();
+                let mut search = Search::Now;
                 for cond in [cond, not] {
-                    if let Some(side) =
-                        machine.side(pool, config, at, cond, &mut branches, &mut recorded)
-                    {
-                        pending.push(side);
+                    let side = machine.side_with(
+                        pool,
+                        config,
+                        at,
+                        cond,
+                        &mut branches,
+                        &mut recorded,
+                        search,
+                    );
+                    if let Some(side) = side {
+                        group.pending.push(side);
+                    } else if machine.witness.is_none() {
+                        // The other side is then the whole path, which was searched for a
+                        // witness when it lost its own.
+                        search = Search::Never;
                     }
+                }
+                continue;
+            }
+            Pause::Likely { cond } => {
+                let at = machine.here();
+                let not = well_sorted(pool.not(cond));
+                queue.leave(machine.waiting(pool, at, not));
+                if let Some(side) =
+                    machine.side(pool, config, at, cond, &mut branches, &mut recorded)
+                {
+                    group.pending.push(side);
+                }
+                continue;
+            }
+            Pause::Aim { cond } => {
+                let at = machine.here();
+                let not = well_sorted(pool.not(cond));
+                if let Some(side) =
+                    machine.side(pool, config, at, cond, &mut branches, &mut recorded)
+                {
+                    queue.push(Group {
+                        pending: vec![side],
+                        parked: Vec::new(),
+                        cost: 0,
+                        kind: Kind::Aimed,
+                    });
+                }
+                if let Some(side) =
+                    machine.side(pool, config, at, not, &mut branches, &mut recorded)
+                {
+                    group.pending.push(side);
+                }
+                continue;
+            }
+            Pause::Land(Landing { missed, hits }) => {
+                let at = machine.here();
+                let mut rest = pool.bool_const(true);
+                for &side in missed.iter().chain(&hits) {
+                    let not = well_sorted(pool.not(side));
+                    rest = well_sorted(pool.and(rest, not));
+                }
+                for hit in hits {
+                    queue.push(Group {
+                        pending: vec![machine.waiting(pool, at, hit)],
+                        parked: Vec::new(),
+                        cost: group.cost,
+                        kind: group.kind,
+                    });
+                }
+                if pool.bool_value(rest) != Some(false) {
+                    let mut side = machine.waiting(pool, at, rest);
+                    side.landed = true;
+                    queue.leave(side);
+                }
+                // Ruling out the places writes can land seldom rules out the path, so stage 2B
+                // isn't worth its time: a side left open is followed, as any other is.
+                if let Some(missed) = missed
+                    && let Some(mut side) = machine.side_with(
+                        pool,
+                        config,
+                        at,
+                        missed,
+                        &mut branches,
+                        &mut recorded,
+                        Search::Later,
+                    )
+                {
+                    side.unchecked = None;
+                    side.landed = true;
+                    group.pending.push(side);
                 }
                 continue;
             }
@@ -1402,7 +1516,7 @@ pub fn explore_tx_until(
                     }
                 }
                 match machine.side(pool, config, pc, cond, &mut branches, &mut recorded) {
-                    Some(side) => pending.push(side),
+                    Some(side) => group.pending.push(side),
                     None if own => assumed_away += 1,
                     None => {}
                 }
@@ -1418,7 +1532,7 @@ pub fn explore_tx_until(
                 if let Some(side) =
                     machine.side(pool, config, pc, cond, &mut branches, &mut recorded)
                 {
-                    pending.push(side);
+                    group.pending.push(side);
                 }
                 continue;
             }
@@ -1432,7 +1546,7 @@ pub fn explore_tx_until(
                 if let Some(held) =
                     machine.side(pool, config, pc, cond, &mut branches, &mut recorded)
                 {
-                    pending.push(held);
+                    group.pending.push(held);
                 }
                 continue;
             }
@@ -1494,7 +1608,7 @@ pub fn explore_tx_until(
                         }
                     }
                 }
-                pending.extend(sides.into_iter().rev());
+                group.pending.extend(sides.into_iter().rev());
                 continue;
             }
         };
@@ -1521,7 +1635,15 @@ pub fn explore_tx_until(
             }
         };
         let mut decided = Branches::default();
-        let jumped = machine.side_with(pool, config, pc, taken, &mut decided, &mut recorded, true);
+        let jumped = machine.side_with(
+            pool,
+            config,
+            pc,
+            taken,
+            &mut decided,
+            &mut recorded,
+            Search::Later,
+        );
         let jumped = bounded(pool, jumped, Side::Jumped, &mut decided, &mut recorded);
         let fell_through = machine.side_with(
             pool,
@@ -1530,7 +1652,7 @@ pub fn explore_tx_until(
             not_taken,
             &mut decided,
             &mut recorded,
-            true,
+            Search::Later,
         );
         let fell_through = bounded(
             pool,
@@ -1560,13 +1682,13 @@ pub fn explore_tx_until(
                 match jump(&jumped.frame.program, target) {
                     Ok(index) => {
                         jumped.frame.index = index;
-                        pending.push(jumped);
+                        group.pending.push(jumped);
                     }
                     Err(_) if !jumped.settle(pool, config, &mut branches, &mut recorded) => {}
                     // An invalid jump, with no revert data to judge.
                     Err(Exit::Halt(halt)) => match jumped.end_frame(pool, config, halt) {
                         Some(outcome) => paths.push(jumped.finish(outcome)),
-                        None => pending.push(jumped),
+                        None => group.pending.push(jumped),
                     },
                     Err(Exit::Stuck(reason)) => {
                         paths.push(jumped.finish(Outcome::Stuck(Stuck { pc, reason })));
@@ -1581,7 +1703,7 @@ pub fn explore_tx_until(
         if let Some(mut fell_through) = fell_through {
             fell_through.branched(pc, false);
             fell_through.frame.index += 1;
-            pending.push(fell_through);
+            group.pending.push(fell_through);
         }
     }
     crate::progress::update(paths.len() - reported, 0);
@@ -1657,6 +1779,11 @@ fn start(
             enables: 0,
             reentries: 0,
             harness_split: false,
+            landed: false,
+            unpinned: false,
+            swept: false,
+            guessed: None,
+            watched: OrdSet::new(),
             steps: 0,
             gas_reads: 0,
             constraints,
@@ -2463,6 +2590,16 @@ enum CreateKind {
     Create2,
 }
 
+/// Which of an instruction's memory accesses need a size that is a value.
+#[derive(Clone, Copy)]
+enum Fixed {
+    None,
+    /// A call's output, its second access: what takes its input reads any size of it, or
+    /// splits on it once the callee is known ([`Machine::split_size`]).
+    Output,
+    All,
+}
+
 /// Where an operand of a memory access gives its size.
 #[derive(Clone, Copy)]
 enum Extent {
@@ -2476,40 +2613,40 @@ enum Extent {
 /// size is, whether the opcode needs the sizes concrete (copies take symbolic ones), and how
 /// many stack items it takes. `None` for an opcode that doesn't touch memory, so the
 /// interpreter skips the check.
-type MemoryOperands = ([Option<(usize, Extent)>; 2], bool, usize);
+type MemoryOperands = ([Option<(usize, Extent)>; 2], Fixed, usize);
 
 fn memory_operands(op: &Opcode) -> Option<MemoryOperands> {
     Some(match op {
-        Opcode::MLoad => ([Some((0, Extent::Bytes(32))), None], false, 1),
-        Opcode::MStore => ([Some((0, Extent::Bytes(32))), None], false, 2),
-        Opcode::MStore8 => ([Some((0, Extent::Bytes(1))), None], false, 2),
+        Opcode::MLoad => ([Some((0, Extent::Bytes(32))), None], Fixed::None, 1),
+        Opcode::MStore => ([Some((0, Extent::Bytes(32))), None], Fixed::None, 2),
+        Opcode::MStore8 => ([Some((0, Extent::Bytes(1))), None], Fixed::None, 2),
         Opcode::MCopy => (
             [Some((0, Extent::Operand(2))), Some((1, Extent::Operand(2)))],
-            false,
+            Fixed::None,
             3,
         ),
         Opcode::CallDataCopy | Opcode::CodeCopy | Opcode::ReturnDataCopy => {
-            ([Some((0, Extent::Operand(2))), None], false, 3)
+            ([Some((0, Extent::Operand(2))), None], Fixed::None, 3)
         }
-        Opcode::ExtCodeCopy => ([Some((1, Extent::Operand(3))), None], false, 4),
+        Opcode::ExtCodeCopy => ([Some((1, Extent::Operand(3))), None], Fixed::None, 4),
         Opcode::Call | Opcode::CallCode => (
             [Some((3, Extent::Operand(4))), Some((5, Extent::Operand(6)))],
-            true,
+            Fixed::Output,
             7,
         ),
-        Opcode::Create => ([Some((1, Extent::Operand(2))), None], true, 3),
-        Opcode::Create2 => ([Some((1, Extent::Operand(2))), None], true, 4),
+        Opcode::Create => ([Some((1, Extent::Operand(2))), None], Fixed::All, 3),
+        Opcode::Create2 => ([Some((1, Extent::Operand(2))), None], Fixed::All, 4),
         Opcode::DelegateCall | Opcode::StaticCall => (
             [Some((2, Extent::Operand(3))), Some((4, Extent::Operand(5)))],
-            true,
+            Fixed::Output,
             6,
         ),
         Opcode::Return | Opcode::Revert | Opcode::Keccak256 => {
-            ([Some((0, Extent::Operand(1))), None], true, 2)
+            ([Some((0, Extent::Operand(1))), None], Fixed::All, 2)
         }
         Opcode::Log { topics } => (
             [Some((0, Extent::Operand(1))), None],
-            true,
+            Fixed::All,
             2 + usize::from(*topics),
         ),
         Opcode::Stop
@@ -2587,6 +2724,8 @@ enum Bounds {
     Over,
     /// That the accesses are within the memory limit, to split on first.
     Unknown(ExprId),
+    /// That they end well below the limit, to split on before [`Bounds::Unknown`].
+    Likely(ExprId),
     /// That a size which must be concrete has a value, to split on first; `witnessed` if
     /// the value is the witness's.
     Size {
@@ -2595,6 +2734,9 @@ enum Bounds {
         witnessed: bool,
     },
 }
+
+/// Accounts a mapping's unknown address is tried as ([`Machine::fetch_flags`]).
+const FLAG_ACCOUNTS: usize = 64;
 
 /// How many times a path split one size ([`Machine::size_splits`]).
 #[derive(Clone, Copy, Default)]
@@ -2671,6 +2813,7 @@ const FIXED_POINT_FLOOR: U256 = U256::from_limbs([0, 1, 0, 0]);
 const SIDE_BUDGET: Budget = Budget {
     repairs: 0,
     exact: true,
+    sweeps: false,
 };
 
 /// Whether every path from instruction `at` reverts, known from the code alone: it runs
@@ -2984,6 +3127,222 @@ fn jump(program: &Program, target: Word) -> Result<usize, Exit> {
         .ok_or(Exit::Halt(Halt::InvalidJump))
 }
 
+/// The largest size a path splits on before the smallest it allows
+/// ([`Machine::size_value`]): 64 KiB, more than code copies in practice.
+const LARGE_SIZE: U256 = U256::from_limbs([1 << 16, 0, 0, 0]);
+
+/// What a write in a path's symbolic memory adds to the cost of a step ([`Group::cost`]). On
+/// ButterRouterV3 a step with some 30 of them took about 100 times one on plain memory.
+const CHAINED_WRITE_COST: u64 = 4;
+
+/// When the checker's costly stages, the solver and the search for a witness, run on a side
+/// ([`Machine::side_with`]).
+#[derive(Clone, Copy)]
+enum Search {
+    Now,
+    /// Once the side runs.
+    Later,
+    /// Not at all: they have run on the same path already.
+    Never,
+}
+
+/// Where [`Machine::tail_split`] looks for an offset's own word.
+#[derive(Clone, Copy)]
+enum Head {
+    Memory,
+    CallData,
+}
+
+/// How many nodes an operand has before [`Machine::guess_operand`] tries one value of it first.
+/// Every branch check past it walks the operand again: after one Uniswap v4 swap the terms had
+/// 70,000 nodes, and a path took a minute.
+const GUESSED_OPERAND: usize = 1024;
+
+/// How many words of a head [`Machine::tail_split`] looks for the offset in.
+const HEAD_WORDS: usize = 16;
+
+/// How far below the memory limit a path's pointers are first taken to stay
+/// ([`Machine::unknown_bounds`]): more than contracts add to one pointer.
+const MEMORY_ROOM: usize = 1 << 16;
+
+/// That every one of `accesses`, an offset and a size each, is within `limit`; `None` for no
+/// accesses.
+fn all_in_bounds(pool: &mut ExprPool, accesses: &[(Word, Word)], limit: MemSize) -> Option<ExprId> {
+    let mut all = None;
+    for &(offset, size) in accesses {
+        let within = memory::in_bounds(pool, offset, size, limit);
+        all = Some(match all {
+            None => within,
+            Some(all) => well_sorted(pool.and(all, within)),
+        });
+    }
+    all
+}
+
+/// Paths followed depth first, apart from the other groups ([`explore_tx_until`]).
+#[derive(Default)]
+struct Group {
+    pending: Vec<Machine>,
+    /// Paths whose last side the branch checker left without a witness wait until every
+    /// path of the group with one has run: as forge --symbolic parks its hard branches, the
+    /// cheap paths first.
+    parked: Vec<Machine>,
+    /// What following it has cost, in steps weighed by the symbolic memory they ran on and
+    /// counted from the start of the group it split from. Counted, not timed, so that every
+    /// run follows the same order.
+    cost: u64,
+    kind: Kind,
+}
+
+/// Which turns a [`Group`] is followed in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Kind {
+    #[default]
+    Plain,
+    /// Its paths made a call they don't control to a contract the test reads
+    /// ([`Machine::aim`]).
+    Aimed,
+    /// Left over: where a guess that nearly always holds fails ([`Next::Likely`]), or a
+    /// write landed in no place the memory names. `came` numbers them.
+    Late { came: u64 },
+}
+
+impl Group {
+    fn next(&mut self) -> Option<Machine> {
+        self.pending.pop().or_else(|| self.parked.pop())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pending.is_empty() && self.parked.is_empty()
+    }
+
+    /// Where it stands among the groups of its kind: the lowest runs first.
+    fn rank(&self) -> u64 {
+        match self.kind {
+            Kind::Plain | Kind::Aimed => self.cost,
+            Kind::Late { came } => came + self.cost / LATE_TURN,
+        }
+    }
+}
+
+/// The groups waiting, by cost and then by when they came. Where a write at a symbolic offset
+/// may have landed splits a path into many ([`Memory::landing`]), and each starts a group of
+/// its own. The group that has cost the least runs, so one place that leads somewhere isn't
+/// left behind a path whose memory stays symbolic, which costs many times more a step. The
+/// aimed groups, which can change what the test asserts, take turns with the plain ones by
+/// what each kind has cost: half the search for them, however many the others are.
+///
+/// The late ones come after every other group, but for one turn in [`LATE_SHARE`] once the
+/// others have cost [`LATE_AFTER`]: a search that never runs out of paths would otherwise
+/// never see where its guesses fail, as calldata laid out as no ABI lays it out.
+#[derive(Default)]
+struct Queue {
+    aimed: BTreeMap<(u64, u64), Group>,
+    plain: BTreeMap<(u64, u64), Group>,
+    /// By when each came, a turn of [`LATE_TURN`] counting as one that came later, so each
+    /// goes on in time however many come after it.
+    late: BTreeMap<(u64, u64), Group>,
+    /// What the groups of each kind have cost.
+    aimed_cost: u64,
+    plain_cost: u64,
+    late_cost: u64,
+    started: u64,
+    left: u64,
+}
+
+/// What the search costs before a late group takes a turn beside the others.
+const LATE_AFTER: u64 = 2048;
+
+/// The late groups' part of the search while others wait: one in this many.
+const LATE_SHARE: u64 = 4;
+
+/// What a late group may cost before the one that came next goes first.
+const LATE_TURN: u64 = 256;
+
+impl Queue {
+    /// Makes `group` the one to follow next, putting it back if another's turn has come.
+    fn turn(&mut self, group: &mut Group) {
+        let going = |kind: Kind| {
+            !group.is_empty()
+                && std::mem::discriminant(&group.kind) == std::mem::discriminant(&kind)
+        };
+        let late_kind = Kind::Late { came: 0 };
+        let aimed = !self.aimed.is_empty() || going(Kind::Aimed);
+        let plain = !self.plain.is_empty() || going(Kind::Plain);
+        let late = !self.late.is_empty() || going(late_kind);
+        let others_cost = self.aimed_cost + self.plain_cost;
+        let kind = if late
+            && (!(aimed || plain)
+                || (others_cost > LATE_AFTER && self.late_cost * (LATE_SHARE - 1) < others_cost))
+        {
+            late_kind
+        } else if aimed && (!plain || self.aimed_cost <= self.plain_cost) {
+            Kind::Aimed
+        } else {
+            Kind::Plain
+        };
+        let keep = going(kind);
+        let waiting = match kind {
+            Kind::Aimed => &mut self.aimed,
+            Kind::Plain => &mut self.plain,
+            Kind::Late { came: _ } => &mut self.late,
+        };
+        let keep =
+            keep && (waiting.first_key_value()).is_none_or(|(&(rank, _), _)| group.rank() <= rank);
+        if !keep && let Some((_, next)) = waiting.pop_first() {
+            let last = std::mem::replace(group, next);
+            if !last.is_empty() {
+                self.push(last);
+            }
+        }
+    }
+
+    fn push(&mut self, group: Group) {
+        let key = (group.rank(), self.started);
+        self.started += 1;
+        match group.kind {
+            Kind::Aimed => {
+                if self.aimed.is_empty() {
+                    // Time that no aimed group was there to use isn't owed to the next one.
+                    self.aimed_cost = self.aimed_cost.max(self.plain_cost);
+                }
+                self.aimed.insert(key, group);
+            }
+            Kind::Plain => {
+                self.plain.insert(key, group);
+            }
+            Kind::Late { came: _ } => {
+                self.late.insert(key, group);
+            }
+        }
+    }
+
+    /// Leaves `machine` for later, as a late group of its own.
+    fn leave(&mut self, machine: Machine) {
+        let came = self.left;
+        self.left += 1;
+        self.push(Group {
+            pending: vec![machine],
+            parked: Vec::new(),
+            cost: 0,
+            kind: Kind::Late { came },
+        });
+    }
+
+    fn spend(&mut self, group: &mut Group, cost: u64) {
+        group.cost += cost;
+        match group.kind {
+            Kind::Aimed => self.aimed_cost += cost,
+            Kind::Plain => self.plain_cost += cost,
+            Kind::Late { came: _ } => self.late_cost += cost,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.aimed.len() + self.plain.len() + self.late.len()
+    }
+}
+
 /// One path's state. Forking clones it; the transaction's inputs are shared.
 #[derive(Clone)]
 struct Machine {
@@ -3044,6 +3403,20 @@ struct Machine {
     /// the test's own functions ([`Host::harness`]). A split runs the same instruction
     /// again at once, and every call takes the mark, so it never outlives it.
     harness_split: bool,
+    /// Whether the instruction about to run again split on where writes landed
+    /// ([`Memory::landing`]) and is on a side that doesn't split so again.
+    landed: bool,
+    /// Whether [`Machine::pin`] still has to run for the last constraint, which
+    /// [`Machine::waiting`] added.
+    unpinned: bool,
+    /// Whether the constant sweep has failed on this path since it lost its witness. It
+    /// starts from the last witness and changes one variable, so a model it found further
+    /// down would nearly always have held here already.
+    swept: bool,
+    /// The last value [`Machine::guess_operand`] guessed, as the equality it split on.
+    guessed: Option<ExprId>,
+    /// The contracts the test's own frame has read with a `STATICCALL`.
+    watched: OrdSet<Address>,
     /// Instructions executed, in every frame.
     steps: u64,
     /// The `GAS` instructions executed, in every frame: the `n`th pushes `gas.n#i`, so a
@@ -3097,6 +3470,101 @@ impl Machine {
             }
             Word::Concrete(_) | Word::Symbolic(_) => Ok(()),
         }
+    }
+
+    /// Fetches the flags a read at the symbolic `key` of `account` tests, from a fork: an
+    /// entry of a mapping whose one unknown key is an address, for each account the path
+    /// knows, or a `bytes4`, for each selector the program names. A path that calls one of
+    /// those accounts then has the chain's answer to `approved[target]` rather than an
+    /// unknown one that only the final query would refute. Other values (balances) decide
+    /// few branches and would only lengthen every read, so a mapping that holds any is left
+    /// unknown.
+    ///
+    /// An unknown key that is itself a hash is an id made of a struct's fields, such as a
+    /// pool's, a market's or an order's. The chain holds something only under ids somebody
+    /// used, so the entries fetched are those of the ids the run has hashed: a test names the
+    /// ones in scope by reading them in `setUp`. Their values can be anything.
+    ///
+    /// Where some of those flags are set, or the key is an id, returns what holds of nearly every other key, unless
+    /// the path decides it: that the read gives zero or `key` is one of the set ones. The
+    /// other side, a whitelisted contract or a pool nobody named, waits until every other path has run
+    /// ([`Next::Likely`]): the final query would guess one such address after another.
+    fn fetch_flags(&mut self, pool: &mut ExprPool, key: Word) -> Option<ExprId> {
+        let Word::Symbolic(key) = key else {
+            return None;
+        };
+        let account = self.frame.call.account;
+        let fork = self.fork.clone()?;
+        if !(self.world.storage.get(&account)).is_some_and(Storage::reads_unfetched) {
+            return None;
+        }
+        let accounts: Vec<U256> = self
+            .world
+            .code
+            .keys()
+            .filter(|&&known| !reserved(known))
+            .map(|known| U256::from_be_slice(known.as_slice()))
+            .take(FLAG_ACCOUNTS)
+            .collect();
+        let id = Cell::new(false);
+        let values = |pool: &ExprPool, entry| {
+            if let Some(len) = alias::unknown_hash_len(pool, entry) {
+                id.set(true);
+                pool.keccaks_of_len(len).take(FLAG_ACCOUNTS).collect()
+            } else if pool.known_zero(entry, 255, 160) {
+                accounts.clone()
+            } else if pool.known_zero(entry, 223, 0) {
+                pool.selector_keys().to_vec()
+            } else {
+                Vec::new()
+            }
+        };
+        let slots = alias::guessed_slots(
+            pool,
+            key,
+            &mut alias::PathFacts::shared(&self.constraints, &self.bounds),
+            &values,
+        );
+        let id = id.get();
+        if slots.is_empty() && !id {
+            return None;
+        }
+        // Left unknown, as without a try, where the chain doesn't answer.
+        let Ok(fetched) = fork.slots(account, &slots) else {
+            return None;
+        };
+        let one = U256::from(1u8);
+        if !id && fetched.iter().any(|&value| value > one) {
+            return None;
+        }
+        // Hundreds of selectors would each add a comparison to the read, so past the
+        // accounts' number only the flags that are set are recorded.
+        let all = slots.len() <= FLAG_ACCOUNTS;
+        let storage = self.world.storage.get_mut(&account)?;
+        let mut set = Vec::new();
+        for (slot, value) in slots.into_iter().zip(fetched) {
+            let is_set = !value.is_zero();
+            if is_set {
+                set.push(slot);
+            }
+            if storage.unseeded(slot) && (all || is_set) {
+                storage.seed(slot, value);
+            }
+        }
+        if set.is_empty() && !id {
+            return None;
+        }
+        let bounds = &mut alias::PathFacts::shared(&self.constraints, &self.bounds);
+        let read = storage.load(pool, Word::Symbolic(key), bounds).ok()?;
+        let read = read.expr(pool);
+        let zero = pool.word(U256::ZERO);
+        let mut likely = well_sorted(pool.eq(read, zero));
+        for slot in set {
+            let slot = pool.word(slot);
+            let same = well_sorted(alias::slot_eq(pool, slot, key, bounds));
+            likely = well_sorted(pool.or(likely, same));
+        }
+        self.decided(pool, likely).is_none().then_some(likely)
     }
 
     /// Runs until the path ends or reaches a fork, which leaves the frame's index at the
@@ -3186,6 +3654,7 @@ impl Machine {
                         self.witness = Some(model);
                         self.verified = 0;
                         self.hint = None;
+                        self.swept = false;
                         if let Some(operands) = operands {
                             bounds = self.bounds(pool, operands, config);
                         }
@@ -3198,6 +3667,7 @@ impl Machine {
                 Bounds::Within => self.step(pool, &program, config, host, instr),
                 Bounds::Over => Err(Exit::Halt(Halt::MemoryLimit)),
                 Bounds::Unknown(cond) => Ok(Next::Split { cond }),
+                Bounds::Likely(cond) => Ok(Next::Likely { cond }),
                 Bounds::Size {
                     cond,
                     size,
@@ -3224,6 +3694,18 @@ impl Machine {
                     // Not run: it runs again on each side.
                     self.steps -= 1;
                     return Pause::Split { cond };
+                }
+                Ok(Next::Likely { cond }) => {
+                    self.steps -= 1;
+                    return Pause::Likely { cond };
+                }
+                Ok(Next::Land(landing)) => {
+                    self.steps -= 1;
+                    return Pause::Land(landing);
+                }
+                Ok(Next::Aim { cond }) => {
+                    self.steps -= 1;
+                    return Pause::Aim { cond };
                 }
                 Ok(Next::Assume { cond, own }) => {
                     self.frame.index += 1;
@@ -3494,6 +3976,9 @@ impl Machine {
             }
             Next::Called
             | Next::Split { .. }
+            | Next::Likely { .. }
+            | Next::Land(_)
+            | Next::Aim { .. }
             | Next::Assume { .. }
             | Next::Restrict { .. }
             | Next::Cut { .. }
@@ -3753,6 +4238,125 @@ impl Machine {
         None
     }
 
+    /// What to split on before a load through a free ABI offset, the word on top of the
+    /// stack being a base plus the offset: that the tail starts right after the offset's own
+    /// word, as encoders lay out the last dynamic value of a head. Where the path rules that
+    /// out, as it does once the next word is another argument that is no length, and the head
+    /// is calldata of a known size: that the tail starts in the middle of what follows, clear
+    /// of any head and with as much room again. The offset then has a value, where every read
+    /// through it chose among all the bytes there are.
+    fn tail_split(&self, pool: &mut ExprPool, head: Head) -> Option<ExprId> {
+        let at = self.peek(0)?;
+        let Word::Symbolic(at) = at else {
+            return None;
+        };
+        let Node::Bin(BinOp::Add, a, b) = *pool.node(at) else {
+            return None;
+        };
+        let (offset, base) = match (pool.const_value(a), pool.const_value(b)) {
+            (Some(base), None) => (b, base),
+            (None, Some(base)) => (a, base),
+            (Some(_), Some(_)) | (None, None) => return None,
+        };
+        let base = usize::try_from(base).ok()?;
+        let facts = &mut alias::PathFacts::shared(&self.constraints, &self.bounds);
+        for word in 0..HEAD_WORDS {
+            let own = base.checked_add(word * 32)?;
+            let read = match head {
+                Head::Memory => self.frame.memory.plain_word(pool, own)?,
+                Head::CallData => {
+                    let own = Word::Concrete(U256::from(own));
+                    self.frame.call.calldata.load(pool, own, facts)
+                }
+            };
+            if read == Word::Symbolic(offset) {
+                let after = (word + 1) * 32;
+                let middle = match (head, self.frame.call.calldata.size().concrete()) {
+                    (Head::CallData, Some(size)) => usize::try_from(size)
+                        .ok()
+                        .and_then(|size| size.checked_sub(base + after))
+                        .map(|rest| after + (rest / 64) * 32),
+                    (Head::CallData, None) | (Head::Memory, _) => None,
+                };
+                for tail in [Some(after), middle].into_iter().flatten() {
+                    let tail = pool.word(U256::from(tail));
+                    let cond = well_sorted(pool.eq(offset, tail));
+                    match pool.bool_value(cond).or_else(|| self.truth(pool, cond)) {
+                        None => return Some(cond),
+                        Some(true) => return None,
+                        Some(false) => {}
+                    }
+                }
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Before a product or quotient of an operand past [`GUESSED_OPERAND`] nodes: that the
+    /// operand has the value the path's witness gives it, for the path to go on with numbers
+    /// instead of terms that grow with every operation. Every other value waits until all other
+    /// paths have run ([`Next::Likely`]), and guesses no more: one value after another would
+    /// never end. An operand whose value the path has is replaced by it.
+    fn guess_operand(&mut self, pool: &mut ExprPool, operands: usize) -> Option<ExprId> {
+        for depth in 0..operands {
+            let Some(Word::Symbolic(term)) = self.peek(depth) else {
+                continue;
+            };
+            if !larger_than(pool, term, GUESSED_OPERAND) {
+                continue;
+            }
+            if let Some(last) = self.guessed
+                && self.decided(pool, last) != Some(true)
+            {
+                return None;
+            }
+            let value = match Evaluator::new(pool, self.witness.as_ref()?).eval(term) {
+                Value::Bv { value, width: _ } => value,
+                Value::Bool(_) | Value::Array(_) => return None,
+            };
+            let constant = pool.word(value);
+            let cond = well_sorted(pool.eq(term, constant));
+            match self.decided(pool, cond) {
+                None => {
+                    self.guessed = Some(cond);
+                    return Some(cond);
+                }
+                Some(true) => {
+                    let at = self.frame.stack.len().checked_sub(depth + 1)?;
+                    *self.frame.stack.get_mut(at)? = Word::Concrete(value);
+                }
+                Some(false) => return None,
+            }
+        }
+        None
+    }
+
+    /// What to split on where the path leaves it open whether `accesses` are within the
+    /// limit, which `exact` says: first whether they end well below it. A path that goes
+    /// on that side has an answer for every small offset from the same pointer, where each
+    /// was a split of its own; the few pointers near the limit wait. Only where writes at
+    /// symbolic offsets are chained, and one pointer serves many accesses: a lone symbolic
+    /// load gets one split.
+    fn unknown_bounds(
+        &self,
+        pool: &mut ExprPool,
+        accesses: &[(Word, Word)],
+        exact: ExprId,
+        config: &Config,
+    ) -> Bounds {
+        let limit = config.memory_limit.get();
+        let roomy = (self.frame.memory.chained())
+            .then(|| limit.checked_sub(MEMORY_ROOM))
+            .flatten()
+            .and_then(|limit| all_in_bounds(pool, accesses, MemSize::new(limit)))
+            .filter(|&roomy| pool.bool_value(roomy).is_none() && self.truth(pool, roomy).is_none());
+        match roomy {
+            Some(cond) => Bounds::Likely(cond),
+            None => Bounds::Unknown(exact),
+        }
+    }
+
     /// Whether the memory accesses `operands` describe are within the limit, for the
     /// operands on the stack. Only an operand that is symbolic can leave this unknown.
     fn bounds(&self, pool: &mut ExprPool, operands: MemoryOperands, config: &Config) -> Bounds {
@@ -3777,18 +4381,13 @@ impl Machine {
             };
             peek(offset).zip(size)
         });
-        let mut all = None;
-        for (offset, size) in regions.into_iter().flatten() {
-            if offset.concrete().is_some() && size.concrete().is_some() {
-                // `region` checks concrete accesses itself.
-                continue;
-            }
-            let within = memory::in_bounds(pool, offset, size, config.memory_limit);
-            all = Some(match all {
-                None => within,
-                Some(all) => well_sorted(pool.and(all, within)),
-            });
-        }
+        // `region` checks concrete accesses itself.
+        let symbolic: Vec<(Word, Word)> = regions
+            .into_iter()
+            .flatten()
+            .filter(|(offset, size)| offset.concrete().is_none() || size.concrete().is_none())
+            .collect();
+        let all = all_in_bounds(pool, &symbolic, config.memory_limit);
         let within = match all.map(|all| (all, pool.bool_value(all))) {
             None | Some((_, Some(true))) => true,
             Some((_, Some(false))) => false,
@@ -3796,25 +4395,31 @@ impl Machine {
             // access with the same operands.
             Some((all, None)) if self.constraints.contains(&all) => true,
             Some((all, None)) if self.constraints.contains(&well_sorted(pool.not(all))) => false,
-            Some((all, None)) => return Bounds::Unknown(all),
+            Some((all, None)) => match self.truth(pool, all) {
+                Some(known) => known,
+                None => return self.unknown_bounds(pool, &symbolic, all, config),
+            },
         };
         if !within {
             return Bounds::Over;
         }
-        if fixed {
-            for (_, size) in regions.into_iter().flatten() {
-                if let SizeValue::Split {
+        let skipped = match fixed {
+            Fixed::None => regions.len(),
+            Fixed::Output => 1,
+            Fixed::All => 0,
+        };
+        for (_, size) in regions.into_iter().skip(skipped).flatten() {
+            if let SizeValue::Split {
+                cond,
+                size,
+                witnessed,
+            } = self.size_value(pool, size, config)
+            {
+                return Bounds::Size {
                     cond,
                     size,
                     witnessed,
-                } = self.size_value(pool, size, config)
-                {
-                    return Bounds::Size {
-                        cond,
-                        size,
-                        witnessed,
-                    };
-                }
+                };
             }
         }
         Bounds::Within
@@ -3864,12 +4469,15 @@ impl Machine {
     /// (see [`Config::size_values`]): the witness's value first, which is the size when it
     /// is constant but folding can't show it, as `end - start` with `start` read back
     /// through a symbolic write, and on each other side the next model's, up to half the
-    /// limit; then the smallest values.
+    /// limit; then the smallest values. A witness's value past [`LARGE_SIZE`] comes last: a
+    /// model is as likely to pick megabytes as any other size, and each of their bytes is
+    /// one the path carries from then on.
     fn size_value(&self, pool: &mut ExprPool, size: Word, config: &Config) -> SizeValue {
         if let Some(value) = size.concrete() {
             return SizeValue::Is(value);
         }
         let size = size.expr(pool);
+        let mut last = SizeValue::Unknown;
         if let Some(witness) = &self.witness
             && let Value::Bv { value, width: _ } = ouroboros_expr::eval(pool, witness, size)
         {
@@ -3878,11 +4486,15 @@ impl Machine {
             match self.decided(pool, cond) {
                 Some(true) => return SizeValue::Is(value),
                 None if self.witness_tries(size, config) => {
-                    return SizeValue::Split {
+                    let split = SizeValue::Split {
                         cond,
                         size,
                         witnessed: true,
                     };
+                    if value <= LARGE_SIZE {
+                        return split;
+                    }
+                    last = split;
                 }
                 Some(false) | None => {}
             }
@@ -3906,7 +4518,7 @@ impl Machine {
             .map_or(0, |splits| splits.smallest)
             >= config.size_values
         {
-            return SizeValue::Unknown;
+            return last;
         }
         for _ in 0..config.size_values {
             let candidate = pool.word(value);
@@ -3924,7 +4536,27 @@ impl Machine {
             }
             value = value.saturating_add(step);
         }
-        SizeValue::Unknown
+        last
+    }
+
+    /// The condition that gives `size` a value to try next, counted as tried, unless it has
+    /// one or none is left.
+    fn split_size(&mut self, pool: &mut ExprPool, size: Word, config: &Config) -> Option<ExprId> {
+        let SizeValue::Split {
+            cond,
+            size,
+            witnessed,
+        } = self.size_value(pool, size, config)
+        else {
+            return None;
+        };
+        let splits = self.size_splits.entry(size).or_default();
+        if witnessed {
+            splits.witnessed += 1;
+        } else {
+            splits.smallest += 1;
+        }
+        Some(cond)
     }
 
     /// This path continued under `cond`, unless the branch checker proves it can't hold.
@@ -3937,11 +4569,11 @@ impl Machine {
         branches: &mut Branches,
         sides: &mut Sides,
     ) -> Option<Self> {
-        self.side_with(pool, config, at, cond, branches, sides, false)
+        self.side_with(pool, config, at, cond, branches, sides, Search::Now)
     }
 
-    /// [`Machine::side`], leaving stage 2B for later when `defer` is set: a side the cheap
-    /// stages leave open comes back unchecked, for [`Machine::settle`].
+    /// [`Machine::side`], with the checker's costly stages when `search` says. A side
+    /// that waits for them comes back unchecked, for [`Machine::settle`].
     #[expect(
         clippy::too_many_arguments,
         reason = "the side's state, passed down once"
@@ -3954,7 +4586,7 @@ impl Machine {
         cond: ExprId,
         branches: &mut Branches,
         sides: &mut Sides,
-        defer: bool,
+        search: Search,
     ) -> Option<Self> {
         // As KLEE does with its seeds: the witness satisfies the first `verified`
         // constraints, so it decides the side from `cond` and the rest alone, on the
@@ -3979,10 +4611,23 @@ impl Machine {
             .as_ref()
             .or(self.hint.as_ref())
             .unwrap_or(&fallback);
-        let defer = defer && config.defer_unwitnessed && config.branch_budget.exact;
+        let defer = matches!(search, Search::Later)
+            && config.defer_unwitnessed
+            && config.branch_budget.exact;
+        let budget = match search {
+            Search::Now | Search::Later => Budget {
+                exact: config.branch_budget.exact && !defer,
+                ..config.branch_budget
+            },
+            Search::Never => Budget {
+                repairs: 0,
+                exact: false,
+                sweeps: false,
+            },
+        };
         let budget = Budget {
-            exact: config.branch_budget.exact && !defer,
-            ..config.branch_budget
+            sweeps: budget.sweeps && !self.swept,
+            ..budget
         };
         let witness = match ouroboros_branch::check_indexed(
             pool,
@@ -4030,14 +4675,30 @@ impl Machine {
         }
         self.witness = kept;
         side.unchecked = (defer && witness.is_none()).then_some(at);
+        side.swept = witness.is_none() && (self.swept || budget.sweeps);
         side.witness = witness;
         side.verified = 0;
         side.pin(pool, cond);
         Some(side)
     }
 
-    /// Runs the check [`Machine::side_with`] deferred, on the path's last constraint, with
-    /// stage 2B: false where the side is infeasible after all.
+    /// This path continued under `cond` with nothing checked yet: [`Machine::settle`] does all
+    /// of it once the path runs, so a path never reached costs only its clone.
+    fn waiting(&mut self, pool: &mut ExprPool, at: Pc, cond: ExprId) -> Self {
+        Rc::make_mut(&mut self.index).catch_up(pool, &self.constraints);
+        let mut side = self.clone();
+        side.constraints.push(cond);
+        if let Some(witness) = side.witness.take() {
+            side.hint = Some(witness);
+        }
+        side.verified = 0;
+        side.unchecked = Some(at);
+        side.unpinned = true;
+        side
+    }
+
+    /// Runs the check [`Machine::side_with`] or [`Machine::waiting`] deferred, on the path's
+    /// last constraint, with stage 2B: false where the side is infeasible after all.
     fn settle(
         &mut self,
         pool: &mut ExprPool,
@@ -4053,12 +4714,15 @@ impl Machine {
         };
         let fallback = Model::new();
         let hint = self.hint.as_ref().unwrap_or(&fallback);
-        match ouroboros_branch::check_indexed(
+        let holds = match ouroboros_branch::check_indexed(
             pool,
             &self.index,
             hint,
             cond,
-            config.branch_budget,
+            Budget {
+                sweeps: config.branch_budget.sweeps && !self.swept,
+                ..config.branch_budget
+            },
             &mut branches.stage2,
         ) {
             Feasibility::Infeasible => {
@@ -4070,9 +4734,11 @@ impl Machine {
                 branches.feasible += 1;
                 self.witness = Some(model);
                 self.hint = None;
+                self.swept = false;
                 true
             }
             Feasibility::Inconclusive => {
+                self.swept = true;
                 branches.inconclusive += 1;
                 if config.record_inconclusive {
                     sides.inconclusive.push(Inconclusive {
@@ -4083,7 +4749,11 @@ impl Machine {
                 }
                 true
             }
+        };
+        if holds && std::mem::take(&mut self.unpinned) {
+            self.pin(pool, cond);
         }
+        holds
     }
 
     /// After the path takes `cond`: a term `cond` equates with a constant is that constant
@@ -4102,6 +4772,12 @@ impl Machine {
             (None, Some(_)) => (a, b),
             (Some(_), Some(_)) | (None, None) => return,
         };
+        if !matches!(
+            pool.node(term),
+            Node::MulMod(..) | Node::Bin(BinOp::Mod, _, _)
+        ) {
+            self.pin_memory(pool, term, constant);
+        }
         let frames = std::iter::once(&self.frame).chain(self.callers.iter().map(|c| &c.frame));
         let roots: Vec<ExprId> = frames
             .flat_map(|frame| &frame.stack)
@@ -4142,6 +4818,33 @@ impl Machine {
                 for word in &mut Rc::make_mut(caller).frame.stack {
                     pinned(pool, word);
                 }
+            }
+        }
+    }
+
+    /// [`Machine::pin`] for the writes frames made at symbolic offsets: one whose offset is
+    /// now known is a plain write again.
+    fn pin_memory(&mut self, pool: &mut ExprPool, term: ExprId, constant: ExprId) {
+        let terms = FxHashMap::from_iter([(term, constant)]);
+        let pinned = |pool: &mut ExprPool, memory: &Memory| {
+            if !memory.chained() {
+                return None;
+            }
+            let image = pool.replace(&memory.chain_exprs(), &terms).ok()?;
+            image.iter().any(|(id, to)| id != to).then_some(image)
+        };
+        if let Some(image) = pinned(pool, &self.frame.memory) {
+            self.frame.memory.collapse(pool, &image);
+        }
+        for depth in 0..self.callers.len() {
+            let image = self
+                .callers
+                .get(depth)
+                .and_then(|caller| pinned(pool, &caller.frame.memory));
+            if let Some(image) = image
+                && let Some(caller) = self.callers.get_mut(depth)
+            {
+                Rc::make_mut(caller).frame.memory.collapse(pool, &image);
             }
         }
     }
@@ -4603,14 +5306,16 @@ impl Machine {
     }
 
     /// Where a call to `to` goes first if `to` may be the test contract while the program
-    /// chose it symbolically, and its input starts with a selector: a deployed protocol never
-    /// calls the test's own tests and setup hooks ([`Host::harness`]). A symbolic `to` splits
+    /// chose it symbolically, or another contract makes the call, and its input starts with a
+    /// selector: a deployed protocol never calls the test's own tests and setup hooks
+    /// ([`Host::harness`]). A symbolic `to` splits
     /// on being the test, marking the call; on the side where it is, the address is concrete
     /// as a test's own `this.f()` is, and the mark has the call cut where its selector is one
     /// of them. A side where `to` is another account carries no condition. `None` to go on.
     fn harness_reentry(
         &mut self,
         pool: &mut ExprPool,
+        config: &Config,
         host: &dyn Host,
         pays: bool,
         to: Word,
@@ -4631,17 +5336,29 @@ impl Machine {
                 };
                 at_test
             }
-            (Word::Concrete(key), Word::Concrete(test_word)) => marked && key == test_word,
+            // Another contract's frame got the address from the program too, however it is
+            // held by now: a proxy the test's address went into reads it from its slot.
+            (Word::Concrete(key), Word::Concrete(test_word)) => {
+                key == test_word && (marked || self.frame.call.account != test)
+            }
         };
         if !at_test {
             return Ok(None);
         }
         let (Some(in_offset), Some(in_size)) = (
             self.peek(2 + usize::from(pays)),
-            self.peek(3 + usize::from(pays))
-                .and_then(|size| size.concrete()),
+            self.peek(3 + usize::from(pays)),
         ) else {
             return Ok(None);
+        };
+        // The cut reads the selector, so it needs a size, and the mark again on each side.
+        if let Some(cond) = self.split_size(pool, in_size, config) {
+            self.harness_split = true;
+            return Ok(Some(Next::Split { cond }));
+        }
+        // Without one, the call might enter the test's own functions unseen.
+        let SizeValue::Is(in_size) = self.size_value(pool, in_size, config) else {
+            return Err(Exit::Stuck(StuckReason::SymbolicCallSize));
         };
         if in_size < U256::from(4u8) {
             return Ok(None);
@@ -4803,6 +5520,33 @@ impl Machine {
         })
     }
 
+    /// The condition, if the path doesn't decide it, that a `CALL` to the symbolic address
+    /// `to` reaches a contract the test itself has read, where the call's selector isn't the
+    /// caller's own constant: such a call can do anything there, and what the test asserts
+    /// changes only through the contracts it reads. Followed apart from the rest
+    /// ([`Queue`]), as a call that could go to every contract in scope seldom goes there.
+    fn aim(&self, pool: &mut ExprPool, to: Word) -> Option<ExprId> {
+        if self.watched.is_empty() || to.concrete().is_some() || self.frame.call.is_static {
+            return None;
+        }
+        let selector = (self.peek(3))
+            .and_then(|at| at.concrete())
+            .and_then(|at| usize::try_from(at).ok())
+            .and_then(|at| self.frame.memory.plain_word(pool, at));
+        if let Some(word) = selector {
+            let selector = word::bin(pool, BinOp::Shr, word, Word::Concrete(U256::from(224u8)));
+            if selector.concrete().is_some() {
+                return None;
+            }
+        }
+        let key = account::account_key(pool, to).expr(pool);
+        self.watched.iter().find_map(|&read| {
+            let read = self.world.account_word(read).expr(pool);
+            let same = well_sorted(pool.eq(key, read));
+            self.decided(pool, same).is_none().then_some(same)
+        })
+    }
+
     /// `CALL`, `CALLCODE`, `DELEGATECALL` or `STATICCALL`. Calls that run code enter a
     /// frame; the rest finish here, cheats among them.
     fn call(
@@ -4836,13 +5580,25 @@ impl Machine {
             }
         }
         let to = self.peek(1).ok_or(Exit::Halt(Halt::StackUnderflow))?;
-        if let Some(next) = self.harness_reentry(pool, host, pays, to)? {
+        if let Some(next) = self.harness_reentry(pool, config, host, pays, to)? {
             return Ok(next);
+        }
+        if kind == CallKind::Call
+            && let Some(cond) = self.aim(pool, to)
+        {
+            return Ok(Next::Aim { cond });
         }
         let target = match self.resolve(pool, to, Lookup::Call)? {
             Ok(target) => target,
             Err(cond) => return Ok(Next::Split { cond }),
         };
+        if kind == CallKind::StaticCall
+            && self.callers.is_empty()
+            && let Resolved::Account(read) = target
+            && !account::special(read, self.hardfork)
+        {
+            self.watched.insert(read);
+        }
         if let Resolved::Fresh(key) = target {
             let test_only = account::test_only(pool, key);
             if self.decided(pool, test_only) != Some(false) {
@@ -4899,6 +5655,21 @@ impl Machine {
             Resolved::Account(to) => Some(to),
             Resolved::Fresh(_) => None,
         };
+        // Code reads calldata of any size; what isn't code reads its bytes, or matches them.
+        let needs_size = !self.expected_calls.is_empty()
+            || self.mocks.any()
+            || callee.is_some_and(|to| {
+                to == CHEATCODES
+                    || to == SVM
+                    || to == ECRECOVER
+                    || precompile::modelled(to, self.hardfork).is_some()
+            });
+        if needs_size
+            && let Some(size) = self.peek(3 + usize::from(pays))
+            && let Some(cond) = self.split_size(pool, size, config)
+        {
+            return Ok(Next::Split { cond });
+        }
         if let Some(cond) = self.validity_split(pool, config, callee, pays)? {
             return Ok(Next::Split { cond });
         }
@@ -5764,6 +6535,108 @@ impl Machine {
         Ok(Next::Continue)
     }
 
+    /// solc's loop that copies `bytes` a word at a time, before `MCOPY`, run as the one copy
+    /// it is where the length is symbolic: followed as a loop, each length is a path and
+    /// the loop bound cuts the longer ones. `None` if the `JUMPI` at `pc`, whose operands
+    /// are popped, isn't that loop's test before its first word, or the copy would read
+    /// what it wrote.
+    fn copy_loop(
+        &mut self,
+        pool: &mut ExprPool,
+        program: &Program,
+        config: &Config,
+        pc: Pc,
+        exit: U256,
+    ) -> Option<Result<Next, Exit>> {
+        // `JUMPDEST DUP4 DUP2 LT ISZERO PUSH2 exit`, then after the `JUMPI`
+        // `DUP2 DUP2 ADD MLOAD DUP4 DUP3 ADD MSTORE PUSH1 32 ADD PUSH2 head JUMP`.
+        const TEST: [u8; 6] = [0x5b, 0x83, 0x81, 0x10, 0x15, 0x61];
+        const BODY: [u8; 13] = [
+            0x57, 0x81, 0x81, 0x01, 0x51, 0x83, 0x82, 0x01, 0x52, 0x60, 0x20, 0x01, 0x61,
+        ];
+        let at = pc.get();
+        let head = at.checked_sub(TEST.len() + 2)?;
+        let code = program.code();
+        let after = at + BODY.len();
+        let back = code.get(after..after + 2)?;
+        if code.get(head..head + TEST.len())? != TEST.as_slice()
+            || code.get(at..after)? != BODY.as_slice()
+            || usize::from(u16::from_be_bytes([*back.first()?, *back.get(1)?])) != head
+            || *code.get(after + 2)? != 0x56
+        {
+            return None;
+        }
+        let (index, src, dst, len) = (self.peek(0)?, self.peek(1)?, self.peek(2)?, self.peek(3)?);
+        if index != Word::Concrete(U256::ZERO) {
+            return None;
+        }
+        // A length read from bytes that aren't one, such as text, is past any limit, and
+        // the loop would touch every word below the limit before it halts.
+        if let Some(len) = len.concrete() {
+            return (len > U256::from(config.memory_limit.get()))
+                .then_some(Err(Exit::Halt(Halt::MemoryLimit)));
+        }
+        let exit = program.jump_dest(exit)?;
+        let len = len.expr(pool);
+        let size = memory::round_up(pool, len);
+        // Past the limit the loop always reaches a word that halts it. The length first, so
+        // that rounding it can't wrap.
+        let zero = Word::Concrete(U256::ZERO);
+        let size = Word::from_expr(pool, size);
+        let (src_expr, dst_expr, size_expr) = (src.expr(pool), dst.expr(pool), size.expr(pool));
+        let end = well_sorted(pool.bin(BinOp::Add, src_expr, size_expr));
+        let dst_first = well_sorted(pool.ult(src_expr, dst_expr));
+        let dst_first = well_sorted(pool.not(dst_first));
+        let inside = well_sorted(pool.ult(dst_expr, end));
+        let past = well_sorted(pool.not(inside));
+        let ordered = well_sorted(pool.or(dst_first, past));
+        let len_word = Word::from_expr(pool, len);
+        // The length alone first: rounding one that isn't bounded yet could wrap.
+        for accesses in [&[(zero, len_word)][..], &[(src, size), (dst, size)][..]] {
+            let exact = all_in_bounds(pool, accesses, config.memory_limit)?;
+            match self.truth(pool, exact) {
+                Some(true) => {}
+                Some(false) => return Some(Err(Exit::Halt(Halt::MemoryLimit))),
+                None => {
+                    return Some(Ok(
+                        match self.unknown_bounds(pool, accesses, exact, config) {
+                            Bounds::Likely(cond) => Next::Likely { cond },
+                            Bounds::Within
+                            | Bounds::Over
+                            | Bounds::Unknown(_)
+                            | Bounds::Size { .. } => Next::Split { cond: exact },
+                        },
+                    ));
+                }
+            }
+        }
+        match self.truth(pool, ordered) {
+            Some(true) => {}
+            Some(false) => return None,
+            None => {
+                return Some(Ok(Next::Land(Landing {
+                    missed: Some(ordered),
+                    hits: Vec::new(),
+                })));
+            }
+        }
+        self.frame.memory.expand_symbolic(pool, src, size);
+        self.frame.memory.expand_symbolic(pool, dst, size);
+        self.frame
+            .memory
+            .copy_chained(pool, dst, size, src, Source::Memory);
+        *self.frame.stack.last_mut()? = size;
+        Some(Ok(Next::Jump(exit)))
+    }
+
+    /// What the path or its bounds make of `cond`, if they decide it.
+    fn truth(&self, pool: &ExprPool, cond: ExprId) -> Option<bool> {
+        self.decided(pool, cond).or_else(|| {
+            self.bounds
+                .ask(pool, &self.constraints, |bounds| bounds.truth(pool, cond))
+        })
+    }
+
     fn step(
         &mut self,
         pool: &mut ExprPool,
@@ -5772,6 +6645,7 @@ impl Machine {
         host: &dyn Host,
         instr: &Instr,
     ) -> Result<Next, Exit> {
+        let landed = std::mem::take(&mut self.landed);
         // Every instruction is in the newest forks, so most runs skip the lookup.
         if config.hardfork < Opcode::NEWEST_ADDED
             && let Some((added, byte)) = instr.op.added()
@@ -5787,6 +6661,16 @@ impl Machine {
         ) && let Some(next) = self.settle_nonces(pool)?
         {
             return Ok(next);
+        }
+        let modular = matches!(instr.op, Opcode::AddMod | Opcode::MulMod);
+        if (modular
+            || matches!(
+                instr.op,
+                Opcode::Mul | Opcode::Div | Opcode::SDiv | Opcode::Mod | Opcode::SMod | Opcode::Exp
+            ))
+            && let Some(cond) = self.guess_operand(pool, 2 + usize::from(modular))
+        {
+            return Ok(Next::Likely { cond });
         }
         match &instr.op {
             Opcode::Stop => Err(Exit::Halt(Halt::Stop)),
@@ -5851,6 +6735,22 @@ impl Machine {
                 Ok(Next::Continue)
             }
             Opcode::MLoad => {
+                if let Some(cond) = self.tail_split(pool, Head::Memory) {
+                    return Ok(Next::Likely { cond });
+                }
+                if !landed
+                    && self.frame.memory.chained()
+                    && let Some(at) = self
+                        .peek(0)
+                        .and_then(|offset| offset.concrete())
+                        .and_then(|offset| usize::try_from(offset).ok())
+                        .filter(|&at| at < config.memory_limit.get())
+                {
+                    let facts = &mut alias::PathFacts::shared(&self.constraints, &self.bounds);
+                    if let Some(landing) = self.frame.memory.landing(pool, at, facts) {
+                        return Ok(Next::Land(landing));
+                    }
+                }
                 let offset = self.pop()?;
                 let region = self.region(pool, offset, WORD_SIZE, config)?;
                 let concrete = match region {
@@ -5933,7 +6833,19 @@ impl Machine {
                     self.branched(instr.pc, !word::limbs_eq(cond, U256::ZERO));
                 }
                 match cond {
-                    Word::Concrete(cond) if word::limbs_eq(cond, U256::ZERO) => Ok(Next::Continue),
+                    Word::Concrete(cond) if word::limbs_eq(cond, U256::ZERO) => {
+                        if self
+                            .peek(3)
+                            .and_then(|len| len.concrete())
+                            .is_some_and(|len| len > U256::from(config.memory_limit.get()))
+                            && let Word::Concrete(exit) = target
+                            && let Some(next) =
+                                self.copy_loop(pool, program, config, instr.pc, exit)
+                        {
+                            return next;
+                        }
+                        Ok(Next::Continue)
+                    }
                     Word::Concrete(_) => {
                         let next = self.jump_to(pool, program, target)?;
                         if let Next::Split { cond: _ } = next {
@@ -5949,7 +6861,21 @@ impl Machine {
                         }
                         let is_zero = well_sorted(pool.eq_tested(sym_cond, zero));
                         let taken = well_sorted(pool.not(is_zero));
-                        if target.concrete().is_some() {
+                        if let Word::Concrete(exit) = target {
+                            if let Some(next) =
+                                self.copy_loop(pool, program, config, instr.pc, exit)
+                            {
+                                if let Ok(
+                                    Next::Split { cond: _ }
+                                    | Next::Likely { cond: _ }
+                                    | Next::Land(_),
+                                ) = next
+                                {
+                                    self.push(cond)?;
+                                    self.push(target)?;
+                                }
+                                return next;
+                            }
                             return Ok(Next::Fork { taken, target });
                         }
                         // The taken side resolves the target, so the condition is split
@@ -6047,6 +6973,9 @@ impl Machine {
                 Ok(Next::Continue)
             }
             Opcode::CallDataLoad => {
+                if let Some(cond) = self.tail_split(pool, Head::CallData) {
+                    return Ok(Next::Likely { cond });
+                }
                 let offset = self.pop()?;
                 let facts = &mut alias::PathFacts::shared(&self.constraints, &self.bounds);
                 let word = self.frame.call.calldata.load(pool, offset, facts);
@@ -6069,6 +6998,12 @@ impl Machine {
                 self.copy(pool, config, from, operands)
             }
             Opcode::SLoad | Opcode::TLoad => {
+                if instr.op == Opcode::SLoad
+                    && let Some(key) = self.peek(0)
+                    && let Some(cond) = self.fetch_flags(pool, key)
+                {
+                    return Ok(Next::Likely { cond });
+                }
                 let key = self.pop()?;
                 if let Some(key) = key.concrete() {
                     pool.storage_key(key);
@@ -6335,8 +7270,8 @@ fn blob_hash(pool: &mut ExprPool, hashes: &[Word], index: Word) -> Word {
 }
 
 const _: () = assert!(
-    size_of::<Machine>() == 2880,
-    "a machine is 2880 bytes, copied at every fork"
+    size_of::<Machine>() == 2912,
+    "a machine is 2912 bytes, copied at every fork"
 );
 
 const _: () = assert!(
@@ -6358,6 +7293,21 @@ const _: () = assert!(
     size_of::<World>() == 544,
     "a world is 544 bytes, copied with every machine"
 );
+
+/// Whether `id` has more than `limit` distinct nodes, looking at no more than that.
+fn larger_than(pool: &ExprPool, id: ExprId, limit: usize) -> bool {
+    let mut seen = FxHashSet::default();
+    let mut stack = vec![id];
+    while let Some(id) = stack.pop() {
+        if seen.insert(id) {
+            if seen.len() > limit {
+                return true;
+            }
+            pool.for_each_child(id, |child| stack.push(child));
+        }
+    }
+    false
+}
 
 /// The handler argument `id` is, itself or widened to a word, if it is one.
 fn argument_of(pool: &ExprPool, id: ExprId) -> Option<ExprId> {

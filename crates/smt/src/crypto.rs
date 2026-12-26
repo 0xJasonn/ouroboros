@@ -8,6 +8,11 @@
 //!   RFC 6979's nonces.
 //! - No signature recovers to the zero address, which `ecrecover` returns for an invalid
 //!   one.
+//! - No signature recovers to a constant address of the query unless the run has one of
+//!   that signer's, whatever it signed, or a symbolic key signed: any other is a forgery. A
+//!   symbolic address stays free, since its owner may have signed. A signature published
+//!   outside the run, such as a permit on a forked chain, is taken as none, so a verdict
+//!   that rests on this says so ([`ouroboros_expr::Signers::assume`]).
 //!
 //! The rest is exact: the ranges of `vm.sign`'s values, which signatures the precompile
 //! rejects, and that a signature and its high-`s` twin recover to the signer.
@@ -43,6 +48,8 @@ struct Signature {
 ///   zero or not below `n`.
 /// - `ecrecover` of a signature in the query, or of its twin `(55 - v, r, n - s)`, with
 ///   the digest it signed, is the address of its key.
+/// - `ecrecover` is no nonzero constant address in the query but one the run has a
+///   signature of ([`ouroboros_expr::Signers::may_be`]).
 pub fn crypto_axioms(pool: &mut ExprPool, query: ExprId) -> Result<ExprId, SortError> {
     let mut addresses = Vec::new();
     let mut signed = Vec::new();
@@ -132,6 +139,18 @@ pub fn crypto_axioms(pool: &mut ExprPool, query: ExprId) -> Result<ExprId, SortE
     }
     let zero = pool.bv_const(U256::ZERO, Width::ADDRESS)?;
     let fifty_five = pool.word(U256::from(55u8));
+    // The addresses no signature of the run is known to give.
+    let unsigned: Vec<U256> = if recovered.is_empty() {
+        Vec::new()
+    } else {
+        crate::keccak::address_constants(pool, query)
+            .into_iter()
+            .filter(|&constant| !constant.is_zero() && !pool.signers().may_be(constant))
+            .collect()
+    };
+    if !unsigned.is_empty() {
+        pool.signers_mut().assume();
+    }
     for (term, args) in recovered {
         let [Some(&digest), Some(&v), Some(&r), Some(&s)] =
             [args.first(), args.get(1), args.get(2), args.get(3)]
@@ -165,6 +184,12 @@ pub fn crypto_axioms(pool: &mut ExprPool, query: ExprId) -> Result<ExprId, SortE
                 let axiom = pool.or(differs, gives)?;
                 assume(pool, axiom)?;
             }
+        }
+        for &constant in &unsigned {
+            let constant = pool.word(constant);
+            let same = pool.eq(recovered_word, constant)?;
+            let axiom = pool.not(same)?;
+            assume(pool, axiom)?;
         }
     }
     Ok(axioms)

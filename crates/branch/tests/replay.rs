@@ -689,6 +689,7 @@ fn replay() {
                 };
                 let budget = ouroboros_branch::Budget {
                     exact: false,
+                    sweeps: true,
                     ..ouroboros_branch::Budget::default()
                 };
                 let answer = match ouroboros_branch::check(

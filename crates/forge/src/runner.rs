@@ -406,6 +406,9 @@ pub fn show(verdict: &Verdict) -> (&'static str, String) {
     }
 }
 
+/// What [`Limit::Forgery`] says.
+const NO_FORGERY: &str = "assumed no signature of an address that signed nothing in the run";
+
 /// The limits, each kind once, in the order the verdict lists them.
 fn limits_text(limits: &[Limit]) -> String {
     let mut loops = Vec::new();
@@ -430,6 +433,7 @@ fn limits_text(limits: &[Limit]) -> String {
             Limit::ForkStorage => parts.push(String::from(
                 "only states inputs reach on the fork's real storage",
             )),
+            Limit::Forgery => parts.push(String::from(NO_FORGERY)),
             Limit::Depth(depth) => parts.push(format!("only sequences of up to {depth} calls")),
         }
     }
@@ -648,7 +652,11 @@ pub enum Limit {
     /// constant no input the run knew hashes to: an input that does wasn't searched for
     /// (`--allow-chosen-preimages` lets the solver choose one).
     Preimage(Pc),
-    /// The call here went to a symbolic address that may be the test contract, and its
+    /// A query took any signature of an address nobody in the run signed for as a forgery:
+    /// one published elsewhere, such as a permit on a forked chain, wasn't searched for.
+    Forgery,
+    /// The call here, to a symbolic address that may be the test contract or from another
+    /// contract to the test itself, was cut where it calls one of the test's own functions: its
     /// calldata was taken as calling none of the test's tests and setup hooks: a deployed
     /// protocol never calls them, and re-entering the test itself wasn't explored.
     HarnessReentry(Pc),
@@ -673,6 +681,7 @@ pub(crate) fn ordered(limits: impl IntoIterator<Item = Limit>) -> Vec<Limit> {
     );
     let mut harness = BTreeSet::new();
     let mut fork_storage = false;
+    let mut forgery = false;
     for limit in limits {
         match limit {
             Limit::Loop(pc) => {
@@ -695,6 +704,7 @@ pub(crate) fn ordered(limits: impl IntoIterator<Item = Limit>) -> Vec<Limit> {
             Limit::Depth(at) => depth = Some(at),
             Limit::Reentry(at) => reentry = Some(at),
             Limit::ForkStorage => fork_storage = true,
+            Limit::Forgery => forgery = true,
         }
     }
     loops
@@ -703,6 +713,7 @@ pub(crate) fn ordered(limits: impl IntoIterator<Item = Limit>) -> Vec<Limit> {
         .chain(gas.into_iter().map(Limit::CallGas))
         .chain(preimages.into_iter().map(Limit::Preimage))
         .chain(harness.into_iter().map(Limit::HarnessReentry))
+        .chain(forgery.then_some(Limit::Forgery))
         .chain(
             lengths
                 .into_iter()
@@ -1352,7 +1363,8 @@ pub fn run_target_reporting(
 ) -> Result<(), SolverError> {
     seed_preimages(pool, index, artifact);
     let starts = Ok((TEST_CONTRACT, vec![state], Vec::new()));
-    for result in invariant::run_invariants(pool, index, artifact, options, &starts)? {
+    for mut result in invariant::run_invariants(pool, index, artifact, options, &starts)? {
+        result.verdict = with_forgery(pool, result.verdict);
         report(result, None);
     }
     Ok(())
@@ -1596,7 +1608,10 @@ pub fn run_contract_reporting(
             .into_keys()
             .find(|name| !paths.contains(name))
     });
+    // What setUp signed holds for every test, what one test signs for it alone.
+    let signers = pool.signers().clone();
     for function in tests(artifact, options) {
+        pool.signers_mut().clone_from(&signers);
         let started = Instant::now();
         let result = {
             let signature = function.signature();
@@ -1643,6 +1658,7 @@ pub fn run_contract_reporting(
             // A test that returned at a failure leaves the queries after it unasked.
             options.solver.discard_prefetched();
             let first_to_finish = (race_fastest || !options.deterministic) && may_differ(&verdict);
+            let verdict = with_forgery(pool, verdict);
             TestResult {
                 signature,
                 verdict,
@@ -1659,10 +1675,47 @@ pub fn run_contract_reporting(
         };
         report(result, Some(started.elapsed()));
     }
-    for result in invariant::run_invariants(pool, index, artifact, options, &starts)? {
+    pool.signers_mut().clone_from(&signers);
+    for mut result in invariant::run_invariants(pool, index, artifact, options, &starts)? {
+        result.verdict = with_forgery(pool, result.verdict);
         report(result, None);
     }
     Ok(())
+}
+
+/// `verdict`, bounded by [`Limit::Forgery`] if it found no failure and a query assumed it.
+fn with_forgery(pool: &ExprPool, verdict: Verdict) -> Verdict {
+    if !pool.signers().assumed() {
+        return verdict;
+    }
+    match verdict {
+        Verdict::Pass { paths } => Verdict::Bounded {
+            paths,
+            limits: vec![Limit::Forgery],
+        },
+        Verdict::Bounded { paths, limits } => Verdict::Bounded {
+            paths,
+            limits: ordered(limits.into_iter().chain([Limit::Forgery])),
+        },
+        Verdict::Fail { .. }
+        | Verdict::ReplayMismatch { .. }
+        | Verdict::Unknown { .. }
+        | Verdict::Stuck(_)
+        | Verdict::RevertAll
+        | Verdict::Vacuous
+        | Verdict::Error(_)
+        | Verdict::NoFailure { .. }
+        | Verdict::Rounding { .. } => verdict,
+        Verdict::Max {
+            value,
+            inputs,
+            open,
+        } => Verdict::Max {
+            value,
+            inputs,
+            open: open.or_else(|| Some(String::from(NO_FORGERY))),
+        },
+    }
 }
 
 /// Whether `verdict` can change with which solver answers first without
@@ -2451,6 +2504,7 @@ fn wrapped(
             let cheap = std::env::var_os("TMP_EXACT").map_or(CHEAP, |_| Budget {
                 repairs: 0,
                 exact: true,
+                sweeps: true,
             });
             let checked = ouroboros_branch::check(pool, constraints, &witness, wrap.cond, cheap);
             matches!(checked, Feasibility::Infeasible)
@@ -2690,6 +2744,7 @@ const GUARD_WAIT: Duration = Duration::from_secs(10);
 const CHEAP: Budget = Budget {
     repairs: 0,
     exact: false,
+    sweeps: false,
 };
 
 /// How often a guard's question is looked at while waiting for its answer.

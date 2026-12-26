@@ -31,22 +31,32 @@
 //! those reads keep.
 
 use std::collections::{BTreeSet, VecDeque};
+use std::rc::Rc;
 
 use alloy_primitives::U256;
 use fixedbitset::FixedBitSet;
 use ouroboros_expr::{
-    BinOp, Evaluator, ExprId, ExprPool, FunId, Model, Node, Sort, Value, Values, VarId, Width,
+    BinOp, Evaluator, ExprId, ExprPool, FunId, Interpretation, Model, Node, Sort, SortError, Value,
+    Values, VarId, Width,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::knowledge::width_of;
 
-/// A model that satisfies every conjunct, found within `budget` candidate evaluations.
+/// How many nodes [`repair`] may evaluate again in all. A path that reads calldata at unknown
+/// offsets has conjuncts of 50,000 nodes, most of them under every candidate's change, and
+/// repair fails on 98 in 100 of its sides (UniswapV4Router04): 64 candidates took 0.1 s each
+/// time.
+const REPAIR_NODES: usize = 1 << 19;
+
+/// A model that satisfies every conjunct, found within `budget` candidate evaluations and
+/// [`REPAIR_NODES`].
 ///
-/// One set of values serves every candidate: trying one changes a single variable, so only
-/// the nodes that read it are evaluated again, and a rejected candidate puts the variable
-/// back and forgets them once more. A fresh evaluation per candidate was 9% of Test116's
-/// instructions.
+/// Every candidate is tried in place on one [`Trial`]: only the nodes that read what it
+/// changes are evaluated again, and a rejected one is undone. A fresh evaluation per
+/// candidate was 9% of Test116's instructions, and on a fork, where an unfetched slot is an
+/// unknown function's application, a fresh model and evaluator per candidate and
+/// application was 91% of a run of UniswapV4Router04.
 pub(crate) fn repair(
     pool: &ExprPool,
     conjuncts: &[ExprId],
@@ -54,127 +64,321 @@ pub(crate) fn repair(
     budget: u32,
 ) -> Option<Model> {
     let conjuncts = flatten(pool, conjuncts);
-    let unknown = unknown_applications(pool, &conjuncts);
-    let mut model = witness.clone();
-    let mut values = Values::new();
+    let mut trial = Trial::new(pool, &conjuncts, witness)?;
     let mut holds = FixedBitSet::with_capacity(conjuncts.len());
-    for (i, &conjunct) in conjuncts.iter().enumerate() {
-        holds.set(i, values.eval(pool, &model, conjunct) == Value::Bool(true));
-    }
+    trial.evaluate(|evaluator| {
+        for (i, &conjunct) in conjuncts.iter().enumerate() {
+            holds.set(i, is_true(evaluator, conjunct));
+        }
+    });
     let mut failing = falsified(&conjuncts, &holds);
-    let mut tried = BTreeSet::new();
-    let mut readers = Readers::new(pool, &conjuncts);
+    let mut tried = FxHashSet::default();
     let mut left = budget;
     while !failing.is_empty() {
-        let mut improved = false;
+        let mut improved = None;
         let mut unhelpful = Vec::new();
-        let mut evaluator = Evaluator::with_values(pool, &model, values);
-        let candidates = candidates(pool, &mut evaluator, &failing);
-        values = evaluator.into_values();
-        for change in candidates {
-            if !tried.insert(change.clone()) {
-                continue;
-            }
+        let wanted = usize::try_from(left).map_or(usize::MAX, |left| left.saturating_add(1));
+        let changes =
+            trial.evaluate(|evaluator| candidates(pool, evaluator, &failing, &tried, wanted));
+        for change in changes {
+            tried.insert(change.clone());
             left = left.checked_sub(1)?;
-            // A variable's change, where no unknown function's entries must move with it, is
-            // tried in place on the kept values; a table entry's, or one whose applications
-            // carry their values along, on a copy of the model.
-            let (var, value) = match change {
-                Change::Var(var, value) if unknown.is_empty() => (var, value),
-                change @ (Change::Var(_, _) | Change::Pair(_, _) | Change::Entry { .. }) => {
-                    let mut next = model.clone();
-                    if change.clone().apply(pool, &mut next).is_err()
-                        || carry(pool, &unknown, &model, &mut next).is_err()
-                    {
-                        continue;
-                    }
-                    if let Some(now) =
-                        improves(&mut Evaluator::new(pool, &next), &conjuncts, &holds)
-                    {
-                        model = next;
-                        values = Values::new();
-                        holds = now;
-                        failing = falsified(&conjuncts, &holds);
-                        improved = true;
-                        break;
-                    }
-                    unhelpful.push(change);
-                    continue;
-                }
-            };
-            let before = model.var(var).cloned();
-            #[cfg(debug_assertions)]
-            let unchanged = model.clone();
-            if model.assign(pool, var, value.clone()).is_err() {
+            if trial.apply(change.clone()).is_err() {
+                trial.undo_to(0);
                 continue;
             }
-            let changed = readers.of(var);
-            values.forget(changed);
-            let mut evaluator = Evaluator::with_values(pool, &model, values);
-            let now = improves(&mut evaluator, &conjuncts, &holds);
-            values = evaluator.into_values();
-            #[cfg(debug_assertions)]
-            {
-                let fresh = improves(&mut Evaluator::new(pool, &model), &conjuncts, &holds);
-                assert_eq!(now, fresh, "repair's kept values went stale");
+            if trial.work > REPAIR_NODES {
+                return None;
             }
-            if let Some(now) = now {
-                holds = now;
-                failing = falsified(&conjuncts, &holds);
-                improved = true;
+            improved = trial.improves(&conjuncts, &holds);
+            if improved.is_some() {
                 break;
             }
-            match before {
-                Some(value) => {
-                    #[expect(
-                        clippy::expect_used,
-                        reason = "the variable held this value of its own sort a moment ago"
-                    )]
-                    model
-                        .assign(pool, var, value)
-                        .expect("a variable's old value fits its sort");
-                }
-                None => model.unassign(var),
-            }
-            #[cfg(debug_assertions)]
-            debug_assert_eq!(
-                model, unchanged,
-                "a rejected candidate left the model changed"
-            );
-            values.forget(changed);
-            unhelpful.push(Change::Var(var, value));
+            trial.undo_to(0);
+            unhelpful.push(change);
         }
         // No change helps alone: each again, with what it breaks solved for.
-        if !improved {
+        if improved.is_none() {
             for change in unhelpful {
-                let Some(next) = followed(pool, &conjuncts, &unknown, &model, change) else {
+                let made = followed(&mut trial, &conjuncts, change);
+                if trial.work > REPAIR_NODES {
+                    return None;
+                }
+                if !made {
+                    trial.undo_to(0);
                     continue;
-                };
+                }
                 left = left.checked_sub(1)?;
-                if let Some(now) = improves(&mut Evaluator::new(pool, &next), &conjuncts, &holds) {
-                    model = next;
-                    values = Values::new();
-                    holds = now;
-                    failing = falsified(&conjuncts, &holds);
-                    improved = true;
+                improved = trial.improves(&conjuncts, &holds);
+                if improved.is_some() {
                     break;
                 }
+                trial.undo_to(0);
             }
         }
-        if !improved {
-            return None;
-        }
+        holds = improved?;
+        failing = falsified(&conjuncts, &holds);
+        trial.undo.clear();
     }
-    Some(model)
+    Some(trial.model)
 }
 
-/// For each variable a candidate changes, the nodes under the conjuncts that read it, found
-/// on its first change.
+/// The model repair is changing, with its nodes' values and how to undo the changes that
+/// aren't accepted yet.
+///
+/// The model's tables have an entry for every application of an unknown function at its
+/// arguments' values, so an entry added where a change moves one never gives another
+/// application a new value.
+struct Trial<'a> {
+    pool: &'a ExprPool,
+    readers: Readers<'a>,
+    model: Model,
+    values: Values,
+    undo: Vec<Undo>,
+    /// Nodes forgotten so far, each evaluated again if it is read.
+    work: usize,
+}
+
+/// One step back to the model before a change.
+struct Undo {
+    before: Before,
+    /// The nodes whose values the step changes; none for an entry carried along, whose
+    /// application is among those of the change that moved it.
+    reads: Option<Rc<Reads>>,
+}
+
+enum Before {
+    Var(VarId, Option<Value>),
+    Entry {
+        fun: FunId,
+        args: Vec<Value>,
+        value: Option<Value>,
+    },
+}
+
+impl<'a> Trial<'a> {
+    /// `None` if a table of `witness` doesn't fit its function's sorts.
+    fn new(pool: &'a ExprPool, conjuncts: &[ExprId], witness: &Model) -> Option<Self> {
+        let readers = Readers::new(pool, conjuncts);
+        let mut trial = Self {
+            pool,
+            readers,
+            model: witness.clone(),
+            values: Values::new(),
+            undo: Vec::new(),
+            work: 0,
+        };
+        let applications = unknown_applications(pool, conjuncts);
+        let values = trial.evaluate(|evaluator| {
+            applications
+                .iter()
+                .map(|&id| evaluator.eval(id))
+                .collect::<Vec<Value>>()
+        });
+        trial.carry(&applications, values).ok()?;
+        trial.undo.clear();
+        Some(trial)
+    }
+
+    fn evaluate<T>(&mut self, with: impl FnOnce(&mut Evaluator<'_>) -> T) -> T {
+        let values = std::mem::take(&mut self.values);
+        let mut evaluator = Evaluator::with_values(self.pool, &self.model, values);
+        let out = with(&mut evaluator);
+        self.values = evaluator.into_values();
+        out
+    }
+
+    fn improves(&mut self, conjuncts: &[ExprId], holds: &FixedBitSet) -> Option<FixedBitSet> {
+        let now = self.evaluate(|evaluator| improves(evaluator, conjuncts, holds));
+        #[cfg(debug_assertions)]
+        assert_eq!(
+            now,
+            improves(
+                &mut Evaluator::new(self.pool, &self.model),
+                conjuncts,
+                holds
+            ),
+            "repair's kept values went stale"
+        );
+        now
+    }
+
+    /// Makes `change`, carrying along the values of the applications whose arguments it
+    /// moves. On an error, some of it may be made: undo it.
+    fn apply(&mut self, change: Change) -> Result<(), SortError> {
+        match change {
+            Change::Var(var, value) => self.assign(var, value),
+            Change::Pair((a, x), (b, y)) => {
+                self.assign(a, x)?;
+                self.assign(b, y)
+            }
+            Change::Entry { fun, args, value } => {
+                let reads = self.readers.of(Input::Fun(fun));
+                let moved = self.moved(&reads);
+                self.define(fun, args, value, Some(Rc::clone(&reads)))?;
+                self.carry(&reads.moved, moved)
+            }
+        }
+    }
+
+    fn assign(&mut self, var: VarId, value: Value) -> Result<(), SortError> {
+        let reads = self.readers.of(Input::Var(var));
+        let moved = self.moved(&reads);
+        let before = self.model.var(var).cloned();
+        self.model.assign(self.pool, var, value)?;
+        self.forget(&reads);
+        self.undo.push(Undo {
+            before: Before::Var(var, before),
+            reads: Some(Rc::clone(&reads)),
+        });
+        self.carry(&reads.moved, moved)
+    }
+
+    fn define(
+        &mut self,
+        fun: FunId,
+        args: Vec<Value>,
+        value: Value,
+        reads: Option<Rc<Reads>>,
+    ) -> Result<(), SortError> {
+        let before = self.model.entry(fun, &args).cloned();
+        self.model.define(self.pool, fun, args.clone(), value)?;
+        if let Some(reads) = &reads {
+            self.forget(reads);
+        }
+        self.undo.push(Undo {
+            before: Before::Entry {
+                fun,
+                args,
+                value: before,
+            },
+            reads,
+        });
+        Ok(())
+    }
+
+    fn forget(&mut self, reads: &Reads) {
+        self.values.forget(&reads.nodes);
+        self.work = self.work.saturating_add(reads.cost());
+    }
+
+    /// The values the applications `reads` moves have before it does.
+    fn moved(&mut self, reads: &Reads) -> Vec<Value> {
+        self.evaluate(|evaluator| reads.moved.iter().map(|&id| evaluator.eval(id)).collect())
+    }
+
+    /// Gives each of `applications`, children first, its value in `values` where its table
+    /// has no entry at its arguments' values now.
+    fn carry(&mut self, applications: &[ExprId], values: Vec<Value>) -> Result<(), SortError> {
+        for (&id, value) in applications.iter().zip(values) {
+            let &Node::Apply { fun, args } = self.pool.node(id) else {
+                continue;
+            };
+            let args: Vec<Value> = {
+                let args = self.pool.args(args);
+                self.evaluate(|evaluator| args.iter().map(|&arg| evaluator.eval(arg)).collect())
+            };
+            if self.model.entry(fun, &args).is_none() {
+                self.define(fun, args, value, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Undoes the changes made after the first `len` steps.
+    fn undo_to(&mut self, len: usize) {
+        for Undo { before, reads } in self.undo.drain(len..).rev() {
+            #[expect(
+                clippy::expect_used,
+                reason = "the model held this value of its own sort a moment ago"
+            )]
+            match before {
+                Before::Var(var, Some(value)) => self
+                    .model
+                    .assign(self.pool, var, value)
+                    .expect("a variable's old value fits its sort"),
+                Before::Var(var, None) => self.model.unassign(var),
+                Before::Entry {
+                    fun,
+                    args,
+                    value: Some(value),
+                } => self
+                    .model
+                    .define(self.pool, fun, args, value)
+                    .expect("an entry's old value fits its sort"),
+                Before::Entry {
+                    fun,
+                    args,
+                    value: None,
+                } => self.model.undefine(fun, &args),
+            }
+            if let Some(reads) = reads {
+                self.values.forget(&reads.nodes);
+            }
+        }
+    }
+}
+
+/// What a change sets.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Input {
+    Var(VarId),
+    /// An entry of an unknown function's table.
+    Fun(FunId),
+}
+
+/// The nodes that read an input, children before parents.
+struct Reads {
+    nodes: Vec<ExprId>,
+    /// Those of them that are applications of unknown functions whose arguments read it.
+    moved: Vec<ExprId>,
+    /// How many of them are an operation on secp256k1.
+    signatures: usize,
+}
+
+impl Reads {
+    /// What evaluating them costs, in nodes of ordinary arithmetic.
+    fn cost(&self) -> usize {
+        self.nodes
+            .len()
+            .saturating_add(self.signatures.saturating_mul(SIGNATURE_COST))
+    }
+}
+
+/// What one operation on secp256k1 costs, in nodes: over 100 µs. Counted as one node each,
+/// the recoveries of OpenZeppelin's `delegateBySig` kept one branch busy for minutes.
+const SIGNATURE_COST: usize = 1 << 14;
+
+fn is_signature(pool: &ExprPool, id: ExprId) -> bool {
+    let &Node::Apply { fun, args: _ } = pool.node(id) else {
+        return false;
+    };
+    match pool.fun(fun).interpretation {
+        Some(
+            Interpretation::VmAddr
+            | Interpretation::SignV
+            | Interpretation::SignR
+            | Interpretation::SignS
+            | Interpretation::EcRecover,
+        ) => true,
+        Some(
+            Interpretation::Keccak
+            | Interpretation::Precompile {
+                address: _,
+                part: _,
+            },
+        )
+        | None => false,
+    }
+}
+
+/// For each input a candidate changes, the nodes under the conjuncts that read it, found on
+/// its first change.
 struct Readers<'a> {
     pool: &'a ExprPool,
     /// The conjuncts' nodes in ID order, so children come before the nodes that read them.
     nodes: Vec<ExprId>,
-    of: FxHashMap<VarId, Vec<ExprId>>,
+    of: FxHashMap<Input, Rc<Reads>>,
 }
 
 impl<'a> Readers<'a> {
@@ -188,28 +392,45 @@ impl<'a> Readers<'a> {
         }
     }
 
-    fn of(&mut self, var: VarId) -> &[ExprId] {
+    fn of(&mut self, input: Input) -> Rc<Reads> {
         let (pool, nodes) = (self.pool, &self.nodes);
-        self.of.entry(var).or_insert_with(|| {
-            let mut reads = FixedBitSet::with_capacity(nodes.len());
-            let mut out = Vec::new();
+        let reads = self.of.entry(input).or_insert_with(|| {
+            let mut read = FixedBitSet::with_capacity(nodes.len());
+            let mut out = Reads {
+                nodes: Vec::new(),
+                moved: Vec::new(),
+                signatures: 0,
+            };
             for (i, &id) in nodes.iter().enumerate() {
-                let mut hit = matches!(pool.node(id), Node::Var(v) if *v == var);
-                if !hit {
-                    pool.for_each_child(id, |child| {
-                        hit |= nodes
-                            .binary_search(&child)
-                            .is_ok_and(|position| reads.contains(position));
-                    });
+                let is_input = match (input, pool.node(id)) {
+                    (Input::Var(var), Node::Var(v)) => *v == var,
+                    (Input::Fun(fun), Node::Apply { fun: f, args: _ }) => *f == fun,
+                    (Input::Var(_) | Input::Fun(_), _) => false,
+                };
+                let mut below = false;
+                pool.for_each_child(id, |child| {
+                    below |= nodes
+                        .binary_search(&child)
+                        .is_ok_and(|position| read.contains(position));
+                });
+                if is_input || below {
+                    read.insert(i);
+                    out.nodes.push(id);
+                    out.signatures += usize::from(is_signature(pool, id));
                 }
-                if hit {
-                    reads.insert(i);
-                    out.push(id);
+                if below && is_unknown_application(pool, id) {
+                    out.moved.push(id);
                 }
             }
-            out
-        })
+            Rc::new(out)
+        });
+        Rc::clone(reads)
     }
+}
+
+fn is_unknown_application(pool: &ExprPool, id: ExprId) -> bool {
+    matches!(pool.node(id), &Node::Apply { fun, args: _ }
+        if pool.fun(fun).interpretation.is_none())
 }
 
 /// The applications of unknown functions in `conjuncts`, children before parents.
@@ -217,42 +438,11 @@ fn unknown_applications(pool: &ExprPool, conjuncts: &[ExprId]) -> Vec<ExprId> {
     let mut found: Vec<ExprId> = pool
         .reachable_all(conjuncts)
         .into_iter()
-        .filter(|&id| {
-            matches!(pool.node(id), &Node::Apply { fun, args: _ }
-                if pool.fun(fun).interpretation.is_none())
-        })
+        .filter(|&id| is_unknown_application(pool, id))
         .collect();
     // Hash-consing gives children smaller IDs than their parents.
     found.sort_unstable();
     found
-}
-
-/// Gives each of `applications` under `next` its value under `before` where `next`'s table
-/// has no entry at its arguments' values there.
-fn carry(
-    pool: &ExprPool,
-    applications: &[ExprId],
-    before: &Model,
-    next: &mut Model,
-) -> Result<(), ouroboros_expr::SortError> {
-    if applications.is_empty() {
-        return Ok(());
-    }
-    let mut old = Evaluator::new(pool, before);
-    for &id in applications {
-        let &Node::Apply { fun, args } = pool.node(id) else {
-            continue;
-        };
-        let args: Vec<Value> = {
-            let mut new = Evaluator::new(pool, next);
-            pool.args(args).iter().map(|&arg| new.eval(arg)).collect()
-        };
-        if next.entry(fun, &args).is_some() {
-            continue;
-        }
-        next.define(pool, fun, args, old.eval(id))?;
-    }
-    Ok(())
 }
 
 /// Which conjuncts hold under the evaluator's model, if fewer fail than in `holds`. Stops
@@ -284,42 +474,36 @@ fn improves(
     (broken < fixed).then_some(now)
 }
 
-/// `model` with `first` applied, then each equality that fails under it solved for a
-/// variable not changed before, in conjunct order: one level of follow-up changes. `None`
+/// Makes `first`, then for each equality that fails after it, a change of a variable not
+/// changed before that solves it, in conjunct order: one level of follow-up changes. False
 /// if none of them can be solved that way.
-fn followed(
-    pool: &ExprPool,
-    conjuncts: &[ExprId],
-    unknown: &[ExprId],
-    model: &Model,
-    first: Change,
-) -> Option<Model> {
+fn followed(trial: &mut Trial<'_>, conjuncts: &[ExprId], first: Change) -> bool {
+    let pool = trial.pool;
     let mut changed = Vec::new();
     match &first {
         Change::Var(var, _) => changed.push(*var),
         Change::Pair((a, _), (b, _)) => changed.extend([*a, *b]),
         Change::Entry { .. } => {}
     }
-    let mut model = {
-        let mut next = model.clone();
-        first.apply(pool, &mut next).ok()?;
-        carry(pool, unknown, model, &mut next).ok()?;
-        next
-    };
+    if trial.apply(first).is_err() {
+        return false;
+    }
     let mut followed = false;
     for &conjunct in conjuncts {
         let &Node::Eq(a, b) = pool.node(conjunct) else {
             continue;
         };
-        let mut evaluator = Evaluator::new(pool, &model);
-        if is_true(&mut evaluator, conjunct) {
-            continue;
-        }
-        // Solving for a variable already changed would undo that change.
-        let solved = [(a, b), (b, a)].into_iter().find_map(|(term, other)| {
-            let target = bv_value(&mut evaluator, other)?;
-            invert(pool, &mut evaluator, term, target)
-                .filter(|change| !matches!(change, Change::Var(var, _) if changed.contains(var)))
+        let solved = trial.evaluate(|evaluator| {
+            if is_true(evaluator, conjunct) {
+                return None;
+            }
+            // Solving for a variable already changed would undo that change.
+            [(a, b), (b, a)].into_iter().find_map(|(term, other)| {
+                let target = bv_value(evaluator, other)?;
+                invert(pool, evaluator, term, target).filter(
+                    |change| !matches!(change, Change::Var(var, _) if changed.contains(var)),
+                )
+            })
         });
         let Some(change) = solved else {
             continue;
@@ -328,17 +512,15 @@ fn followed(
             Change::Var(var, _) => Some(*var),
             Change::Pair(_, _) | Change::Entry { .. } => None,
         };
-        let mut next = model.clone();
-        if change.apply(pool, &mut next).is_err()
-            || carry(pool, unknown, &model, &mut next).is_err()
-        {
+        let made = trial.undo.len();
+        if trial.apply(change).is_err() {
+            trial.undo_to(made);
             continue;
         }
-        model = next;
         changed.extend(var);
         followed = true;
     }
-    followed.then_some(model)
+    followed
 }
 
 fn is_true(evaluator: &mut Evaluator<'_>, id: ExprId) -> bool {
@@ -376,7 +558,7 @@ fn bv_value(evaluator: &mut Evaluator<'_>, id: ExprId) -> Option<U256> {
 }
 
 /// One change to a model that repair tries.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Change {
     /// A variable's value.
     Var(VarId, Value),
@@ -388,19 +570,6 @@ enum Change {
         args: Vec<Value>,
         value: Value,
     },
-}
-
-impl Change {
-    fn apply(self, pool: &ExprPool, model: &mut Model) -> Result<(), ouroboros_expr::SortError> {
-        match self {
-            Self::Var(var, value) => model.assign(pool, var, value),
-            Self::Pair((a, x), (b, y)) => {
-                model.assign(pool, a, x)?;
-                model.assign(pool, b, y)
-            }
-            Self::Entry { fun, args, value } => model.define(pool, fun, args, value),
-        }
-    }
 }
 
 /// How many comparisons are tried before the rest. A power such as `10 ** decimals` is an
@@ -430,15 +599,39 @@ fn nearest(pool: &ExprPool, failing: &[ExprId], compares: impl Fn(&ExprId) -> bo
     found
 }
 
+/// The changes [`candidates`] collects: in the order they are found, each once, without those
+/// tried before, and no more than are wanted.
+struct Candidates<'a> {
+    changes: Vec<Change>,
+    seen: FxHashSet<Change>,
+    tried: &'a FxHashSet<Change>,
+    wanted: usize,
+}
+
+impl Candidates<'_> {
+    fn push(&mut self, change: Change) {
+        if !self.full() && !self.tried.contains(&change) && self.seen.insert(change.clone()) {
+            self.changes.push(change);
+        }
+    }
+
+    fn full(&self) -> bool {
+        self.changes.len() >= self.wanted
+    }
+}
+
 /// Makes each side of a comparison hit the other side's value, or just miss it.
 fn hit_targets(
     pool: &ExprPool,
     evaluator: &mut Evaluator<'_>,
     comparisons: &[ExprId],
-    out: &mut Vec<Change>,
+    out: &mut Candidates<'_>,
 ) {
     let one = U256::from(1u8);
     for &id in comparisons {
+        if out.full() {
+            return;
+        }
         let (a, b) = match pool.node(id) {
             Node::Eq(a, b) | Node::Ult(a, b) | Node::Slt(a, b) => (*a, *b),
             Node::Bool(_)
@@ -501,10 +694,13 @@ fn reach_ranges(
     pool: &ExprPool,
     evaluator: &mut Evaluator<'_>,
     comparisons: &[ExprId],
-    out: &mut Vec<Change>,
+    out: &mut Candidates<'_>,
 ) {
     let one = U256::from(1u8);
     for &id in comparisons {
+        if out.full() {
+            return;
+        }
         let (a, b, equal) = match pool.node(id) {
             Node::Ult(a, b) => (*a, *b, false),
             Node::Eq(a, b) => (*a, *b, true),
@@ -578,9 +774,22 @@ fn reach_ranges(
     }
 }
 
-/// Candidate changes, in a fixed order, from the conjuncts the model falsifies.
-fn candidates(pool: &ExprPool, evaluator: &mut Evaluator<'_>, failing: &[ExprId]) -> Vec<Change> {
-    let mut out = Vec::new();
+/// Up to `wanted` candidate changes that aren't among those `tried`, in a fixed order, from
+/// the conjuncts the model falsifies. A deep term, such as a word read from calldata at an
+/// unknown offset, has far more of them than a budget tries.
+fn candidates(
+    pool: &ExprPool,
+    evaluator: &mut Evaluator<'_>,
+    failing: &[ExprId],
+    tried: &FxHashSet<Change>,
+    wanted: usize,
+) -> Vec<Change> {
+    let mut out = Candidates {
+        changes: Vec::new(),
+        seen: FxHashSet::default(),
+        tried,
+        wanted,
+    };
     let nodes = pool.reachable_all(failing);
     let one = U256::from(1u8);
     let compares = |&id: &ExprId| {
@@ -598,6 +807,9 @@ fn candidates(pool: &ExprPool, evaluator: &mut Evaluator<'_>, failing: &[ExprId]
     for group in [near, far] {
         hit_targets(pool, evaluator, &group, &mut out);
         reach_ranges(pool, evaluator, &group, &mut out);
+    }
+    if out.full() {
+        return out.changes;
     }
     // Every constant of the failing conjuncts, and its neighbours, for every variable.
     let mut constants = BTreeSet::new();
@@ -646,6 +858,9 @@ fn candidates(pool: &ExprPool, evaluator: &mut Evaluator<'_>, failing: &[ExprId]
         };
         let mask = width.mask();
         for &c in &constants {
+            if out.full() {
+                return out.changes;
+            }
             for value in [c, c.wrapping_add(one), c.wrapping_sub(one)] {
                 if value <= mask {
                     out.push(Change::Var(var, Value::Bv { value, width }));
@@ -678,7 +893,7 @@ fn candidates(pool: &ExprPool, evaluator: &mut Evaluator<'_>, failing: &[ExprId]
             out.push(Change::Var(var, Value::Bool(!b)));
         }
     }
-    out
+    out.changes
 }
 
 /// A value for one variable that makes `term` evaluate to `target`, keeping the model's
@@ -886,7 +1101,7 @@ fn invert_range(
     term: ExprId,
     lo: U256,
     hi: U256,
-    out: &mut Vec<Change>,
+    out: &mut Candidates<'_>,
 ) {
     let one = U256::from(1u8);
     let mut goals = vec![Goal {
@@ -904,7 +1119,7 @@ fn invert_range(
     }) = goals.pop()
     {
         worked += 1;
-        if worked > RANGE_GOALS {
+        if worked > RANGE_GOALS || out.full() {
             return;
         }
         let (Some(width), Some(now)) = (width_of(pool, term), bv_value(evaluator, term)) else {
@@ -940,9 +1155,7 @@ fn invert_range(
                         Some((factor, _)) if factor == var => continue,
                         Some(factor) => Change::Pair(factor.clone(), (*var, value)),
                     };
-                    if !out.contains(&change) {
-                        out.push(change);
-                    }
+                    out.push(change);
                 }
             }
             Node::ZeroExtend { by: _, arg } => {
@@ -1026,9 +1239,7 @@ fn invert_range(
                             hi,
                             lifted: Some(factor),
                         });
-                    } else if let Some(change) = invert(pool, evaluator, term, nearest)
-                        && !out.contains(&change)
-                    {
+                    } else if let Some(change) = invert(pool, evaluator, term, nearest) {
                         out.push(change);
                     }
                 }
@@ -1060,9 +1271,7 @@ fn invert_range(
                 value: _,
             }
             | Node::Apply { fun: _, args: _ } => {
-                if let Some(change) = invert(pool, evaluator, term, nearest)
-                    && !out.contains(&change)
-                {
+                if let Some(change) = invert(pool, evaluator, term, nearest) {
                     out.push(change);
                 }
             }
@@ -1225,7 +1434,7 @@ const SWEEP_NODES: usize = 1 << 22;
 /// bisection has what the constants left of theirs.
 ///
 /// `None` where the conjuncts apply an unknown function, whose table a change would have
-/// to carry ([`carry`]), or once [`SWEEP_NODES`] are spent. It never proves anything
+/// to carry ([`Trial::carry`]), or once [`SWEEP_NODES`] are spent. It never proves anything
 /// unsatisfiable.
 pub(crate) fn sweep(pool: &ExprPool, conjuncts: &[ExprId], witness: &Model) -> Option<Model> {
     let conjuncts = flatten(pool, conjuncts);
@@ -1287,6 +1496,11 @@ pub(crate) fn sweep(pool: &ExprPool, conjuncts: &[ExprId], witness: &Model) -> O
         let Sort::BitVec(width) = pool.var_sort(var) else {
             continue;
         };
+        // A signature's signer changes without order in its inputs, so no point is likelier
+        // than another. Repair still tries their constants.
+        if probe.readers.of(Input::Var(var)).signatures > 0 {
+            continue;
+        }
         let mask = width.mask();
         let before = probe.model.var(var).cloned();
         let mut points: Vec<U256> = constants
@@ -1313,7 +1527,13 @@ pub(crate) fn sweep(pool: &ExprPool, conjuncts: &[ExprId], witness: &Model) -> O
         // A budget of their own, as for the bands: a quarter of one already misses Curve's.
         let flips_left = probe.left;
         probe.left = SWEEP_NODES;
-        let reads: FxHashSet<ExprId> = probe.readers.of(var).iter().copied().collect();
+        let reads: FxHashSet<ExprId> = probe
+            .readers
+            .of(Input::Var(var))
+            .nodes
+            .iter()
+            .copied()
+            .collect();
         let terms: Vec<Singular> = (singular.iter())
             .filter(|term| reads.contains(&term.node()))
             .copied()
@@ -1404,8 +1624,8 @@ pub(crate) fn sweep(pool: &ExprPool, conjuncts: &[ExprId], witness: &Model) -> O
             Some(value) => probe.model.assign(pool, var, value).ok()?,
             None => probe.model.unassign(var),
         }
-        let changed = probe.readers.of(var);
-        probe.values.forget(changed);
+        let changed = probe.readers.of(Input::Var(var));
+        probe.values.forget(&changed.nodes);
     }
     None
 }
@@ -1496,12 +1716,12 @@ struct Probe<'a> {
 impl Probe<'_> {
     /// Sets `var` to `value`, forgetting what read it; `None` once the budget is spent.
     fn set(&mut self, var: VarId, width: Width, value: U256) -> Option<()> {
-        let changed = self.readers.of(var);
-        self.left = self.left.checked_sub(changed.len().max(1))?;
+        let changed = self.readers.of(Input::Var(var));
+        self.left = self.left.checked_sub(changed.cost().max(1))?;
         self.model
             .assign(self.pool, var, Value::Bv { value, width })
             .ok()?;
-        self.values.forget(changed);
+        self.values.forget(&changed.nodes);
         Some(())
     }
 
@@ -1720,6 +1940,34 @@ mod tests {
             let divisor = matches!(found, Some(Singular::Divisor(d)) if d == y);
             assert_eq!(divisor, singular, "{op:?}: {found:?}");
         }
+    }
+
+    /// The variable that decides is found past a signature whose sweep alone would spend the
+    /// whole budget.
+    #[test]
+    fn a_sweep_passes_over_a_signatures_inputs() {
+        let mut pool = ExprPool::new();
+        let word = Sort::BitVec(Width::WORD);
+        let [digest, r, s, x] = ["digest", "r", "s", "x"].map(|name| pool.var(name, word).unwrap());
+        let v = pool.word(U256::from(27u8));
+        let signer = pool.ecrecover(digest, v, r, s).unwrap();
+        let mut conjuncts = Vec::new();
+        for value in 0..2 * SWEEP_NODES / SIGNATURE_COST {
+            let value = pool.word(U256::from(value + 1000));
+            let equal = pool.eq(digest, value).unwrap();
+            conjuncts.push(pool.not(equal).unwrap());
+        }
+        let Sort::BitVec(width) = pool.sort(signer) else {
+            panic!("a signer is a bit vector");
+        };
+        let one = pool.bv_const(U256::from(1u8), width).unwrap();
+        let equal = pool.eq(signer, one).unwrap();
+        conjuncts.push(pool.not(equal).unwrap());
+        let five = pool.word(U256::from(5u8));
+        conjuncts.push(pool.eq(x, five).unwrap());
+        let model = sweep(&pool, &conjuncts, &Model::new()).unwrap();
+        let mut evaluator = Evaluator::new(&pool, &model);
+        assert!(crate::holds(&mut evaluator, &conjuncts));
     }
 
     #[test]

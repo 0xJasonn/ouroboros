@@ -20,6 +20,8 @@ const DEPTH: usize = 3;
 const DERIVED_OFFSETS: u64 = 16;
 /// Literals tried as keys at small slots, as an address keying a mapping.
 const LARGE_KEYS: usize = 1024;
+/// Literals tried as `bytes4` keys at small slots besides, as a selector keying a mapping.
+pub(crate) const SELECTOR_KEYS: usize = 512;
 
 #[derive(Clone, Copy, Debug)]
 enum Preimage {
@@ -120,6 +122,12 @@ fn shared() -> &'static Table {
     })
 }
 
+/// `value` as the `bytes4` key a selector is, which a mapping hashes at the top of its word;
+/// `None` for a number no selector is likely to be.
+pub fn selector_key(value: U256) -> Option<U256> {
+    (value.bit_len() > 24 && value.bit_len() <= 32).then(|| value << 224usize)
+}
+
 /// The inputs of the constants among `literals` that are storage slots of a small key at a
 /// small slot, fields of one, or nested below one, with any of the literals as a key too,
 /// for [`ExprPool::keccak_bytes`]. Constants below [`HASH_FLOOR`] are never hashes, and
@@ -141,6 +149,13 @@ pub fn slot_inputs(literals: impl IntoIterator<Item = U256>) -> Vec<Vec<u8>> {
         .copied()
         .filter(|&value| value >= U256::from(SMALL))
         .take(LARGE_KEYS)
+        .chain(
+            literals
+                .iter()
+                .copied()
+                .filter_map(selector_key)
+                .take(SELECTOR_KEYS),
+        )
         .collect();
     let mut tables = vec![Table::new(mappings(&large, &small()))];
     let mut keys = small();

@@ -55,7 +55,7 @@ use alloy_primitives::{Address, B256, U256, U512};
 use ouroboros_branch::Budget;
 use ouroboros_evm::{
     Access, Branches, Calldata, Clock, Fork, Halt, Host, Input, Outcome, Path, Pc, State, Stuck,
-    StuckReason, To, TxInput, Word, explore_tx,
+    StuckReason, To, TxInput, Word, explore_tx, explore_tx_until,
 };
 use ouroboros_expr::{ExprId, ExprPool, Model, Node, Sort, Value, VarId, Width, eval};
 use ouroboros_smt::{Solver, SolverError, SolverKind, Ticket, print_terms};
@@ -448,6 +448,12 @@ struct Ledger {
     /// Their values on the first start state.
     start: Vec<Option<U256>>,
 }
+
+/// How many paths of one target call end before `--early-exit` first checks the invariants on
+/// the states they leave, with the call still being explored; each later check waits for
+/// twice as many. A call that can reach everything may never be explored whole, while a
+/// smaller one has all its states merged and checked at once, as without the flag.
+const FIRST_BATCH: usize = 512;
 
 /// `balanceOf(address)`.
 const BALANCE_OF: [u8; 4] = [0x70, 0xa0, 0x82, 0x31];
@@ -1315,6 +1321,10 @@ fn stuck_finding(
     if stuck.reason == StuckReason::LoopBound {
         return Ok(Some(Finding::Bounded(stuck.pc)));
     }
+    // A limit of the search rather than a path to look at: see where it is noted.
+    if stuck.reason == StuckReason::HarnessReentry {
+        return Ok(None);
+    }
     let reached = pool.bool_const(true);
     Ok(match decide(pool, path, reached, None, solver)? {
         super::Decision::Holds => None,
@@ -1624,155 +1634,65 @@ fn extend(
                     },
                 };
                 let explored_at = Instant::now();
-                let exploration = explore_tx(pool, from, &tx, &options.config, context.host);
+                let at = At {
+                    depth,
+                    parent: Some(parent),
+                    target: Some(target.function.selector().0),
+                };
+                let mut tally = CallTally::default();
+                search.shapes.clear();
+                search.literal_shapes.clear();
+                // How many of the call's paths `absorb` has taken in, and at how many it
+                // next does.
+                let (mut taken, mut due) = (0, FIRST_BATCH);
+                let mut stopped = Ok(false);
+                let exploration = explore_tx_until(
+                    pool,
+                    from,
+                    &tx,
+                    &options.config,
+                    context.host,
+                    &mut |pool, paths| {
+                        if !options.early_exit || paths.len() < due {
+                            return false;
+                        }
+                        let ended = paths.iter().skip(taken).cloned().collect();
+                        (taken, due) = (paths.len(), due.saturating_mul(2));
+                        let on = (at, &start, &step);
+                        stopped = absorb(pool, context, search, ended, on, defer, &mut tally)
+                            .and_then(|()| Ok(!batch(pool, search)?));
+                        !matches!(stopped, Ok(false))
+                    },
+                );
                 super::coverage::record(pool, &exploration.paths, options.asker())?;
                 super::flamegraph::record(
                     context.index,
                     &format!("{};depth {depth}", context.artifact.name),
                     &exploration.paths,
                 );
-                let at = At {
-                    depth,
-                    parent: Some(parent),
-                    target: Some(target.function.selector().0),
-                };
-                let mut tally = CallTally {
-                    branches: exploration.branches,
-                    forks: exploration.forks.clone(),
-                    ..CallTally::default()
-                };
+                if stopped? {
+                    complete = false;
+                    break 'parents;
+                }
+                tally.branches = exploration.branches;
+                tally.forks.clone_from(&exploration.forks);
                 if diagnose::enabled() {
                     record_access(pool, &exploration.paths, depth, parent, &step);
                 }
-                let mut paths = ended(
+                let rest = exploration.paths.into_iter().skip(taken).collect();
+                absorb(
                     pool,
-                    exploration.paths,
-                    (options, options.asker()),
-                    ending,
-                    true,
-                );
-                // A passing path's state is kept only if some input reaches it, so its
-                // query is started with the others: one for each state, as the others that
-                // end in it are settled once it is kept (`Search::settled`).
-                let reached = pool.bool_const(true);
-                let mut asked: BTreeMap<u64, Vec<Rc<State>>> = BTreeMap::new();
-                // Each passing path's identity, which `Search::settled` compares again.
-                let mut identities: Vec<Option<Rc<State>>> = vec![None; paths.len()];
-                for ((path, ending, ticket), slot) in paths.iter_mut().zip(&mut identities) {
-                    if !matches!(ending, Ending::Passes) {
-                        continue;
-                    }
-                    let on_fork = fork_reach(pool, options, &mut path.state);
-                    let identity = Rc::new(sliced_identity(pool, &path.state, &search.clock));
-                    *slot = Some(Rc::clone(&identity));
-                    if search.settled(&identity, at).is_some() {
-                        continue;
-                    }
-                    let bucket = asked.entry(identity.fingerprint()).or_default();
-                    if bucket.iter().any(|other| other.same_as(&identity)) {
-                        continue;
-                    }
-                    bucket.push(identity);
-                    if on_fork == ForkReach::NoReads {
-                        *ticket = prefetch(pool, path, reached, options.asker());
-                    }
-                }
+                    context,
+                    search,
+                    rest,
+                    (at, &start, &step),
+                    defer,
+                    &mut tally,
+                )?;
                 let explore_ms = explored_at.elapsed().as_millis();
                 if diagnose::enabled() {
                     let target = step.name();
                     record_inconclusive(pool, &exploration.inconclusive, &depth, &parent, &target);
-                }
-                search.shapes.clear();
-                search.literal_shapes.clear();
-                search.siblings = options.merge_siblings.then(Vec::new);
-                search.held.clear();
-                for (path, identity) in paths.into_iter().zip(identities) {
-                    let mut flow = options.dataflow.and(path.0.access.as_ref()).map(|access| {
-                        let remaining = options.invariant_depth.saturating_sub(depth);
-                        search.flow(pool, access, &step, remaining)
-                    });
-                    let cut = (depth, Limit::Reentry(options.config.reentry_depth));
-                    if reentry_bounded(&path.0, start.created().len())
-                        && !search.limits.contains(&cut)
-                    {
-                        search.limits.push(cut);
-                    }
-                    for assumption in assumed(&path.0, start.created().len()) {
-                        let cut = (depth, assumption);
-                        if !search.limits.contains(&cut) {
-                            search.limits.push(cut);
-                        }
-                    }
-                    tally.ending(&path.1);
-                    if options.verbosity >= 4 {
-                        progress::event(&format!(
-                            "    path of {}: {}",
-                            step.name(),
-                            ending_name(&path.1)
-                        ));
-                    }
-                    if super::dump::paths_enabled() {
-                        let name = ending_name(&path.1);
-                        let header = [format!(
-                            "a path of {} at depth {depth}, from state {parent}: {name}",
-                            step.name()
-                        )];
-                        super::dump::path(pool, path.0.state.constraints(), &name, &header);
-                    }
-                    let (path, ending, ticket) = path;
-                    let held = search.siblings.as_ref().map_or(0, Vec::len);
-                    let kept = explored(
-                        pool,
-                        context,
-                        search,
-                        (path, ending, ticket, identity.as_ref()),
-                        (at, &start),
-                        &step,
-                        defer,
-                    )?;
-                    if let Some(sibling) =
-                        (search.siblings.as_mut()).and_then(|siblings| siblings.get_mut(held))
-                    {
-                        sibling.flow = flow.take();
-                    }
-                    if matches!(kept, Some(Keep::New)) {
-                        let node = search.nodes.len() - 1;
-                        search.weigh(pool, node, &options.config, context.host);
-                    }
-                    if let (Some(Keep::New), Some(flow)) = (kept, flow) {
-                        search.score_last(flow);
-                    }
-                    tally.kept(kept);
-                }
-                // A reverted call's states replay as reverting, so they merge only with each
-                // other, and each merged node is scored for all the paths it stands for.
-                let (reverted, passed): (Vec<_>, Vec<_>) = (search.siblings.take())
-                    .unwrap_or_default()
-                    .into_iter()
-                    .partition(|sibling| sibling.step.reverts);
-                for siblings in [passed, reverted] {
-                    let Some(step) = siblings.first().map(|sibling| Rc::clone(&sibling.step))
-                    else {
-                        continue;
-                    };
-                    let siblings = (siblings.into_iter())
-                        .map(|sibling| (sibling.state, sibling.flow))
-                        .collect();
-                    for (state, flows) in merge_siblings(pool, siblings, search.branch_budget) {
-                        let kept = search.keep(pool, state, at, Some(Rc::clone(&step)));
-                        if diagnose::enabled() {
-                            let outcome = keep_name(Some(kept));
-                            diagnose::event("kept", &[&depth, &outcome, &flows.len()]);
-                        }
-                        if matches!(kept, Keep::New) {
-                            let node = search.nodes.len() - 1;
-                            search.weigh(pool, node, &options.config, context.host);
-                            if let Some(flow) = flows.into_iter().flatten().reduce(Flow::union) {
-                                search.score_last(flow);
-                            }
-                        }
-                        tally.kept(Some(kept));
-                    }
                 }
                 tally.shapes = distinct(&search.shapes);
                 tally.literal_shapes = distinct(&search.literal_shapes);
@@ -1805,6 +1725,147 @@ fn extend(
         .limits
         .extend(since.into_iter().map(|limit| (depth, limit)));
     Ok(Ok(complete))
+}
+
+/// Takes in how `paths` of one target call ended: keeps the states they leave and notes what
+/// they found and which limits cut them.
+fn absorb(
+    pool: &mut ExprPool,
+    context: &Context<'_>,
+    search: &mut Search,
+    paths: Vec<Path>,
+    (at, start, step): (At, &State, &Rc<Step>),
+    defer: bool,
+    tally: &mut CallTally,
+) -> Result<(), SolverError> {
+    let options = context.options;
+    let (depth, parent) = (at.depth, at.parent.unwrap_or_default());
+    let mut paths = ended(pool, paths, (options, options.asker()), ending, true);
+    // A passing path's state is kept only if some input reaches it, so its
+    // query is started with the others: one for each state, as the others that
+    // end in it are settled once it is kept (`Search::settled`).
+    let reached = pool.bool_const(true);
+    let mut asked: BTreeMap<u64, Vec<Rc<State>>> = BTreeMap::new();
+    // Each passing path's identity, which `Search::settled` compares again.
+    let mut identities: Vec<Option<Rc<State>>> = vec![None; paths.len()];
+    for ((path, ending, ticket), slot) in paths.iter_mut().zip(&mut identities) {
+        if !matches!(ending, Ending::Passes) {
+            continue;
+        }
+        let on_fork = fork_reach(pool, options, &mut path.state);
+        let identity = Rc::new(sliced_identity(pool, &path.state, &search.clock));
+        *slot = Some(Rc::clone(&identity));
+        if search.settled(&identity, at).is_some() {
+            continue;
+        }
+        let bucket = asked.entry(identity.fingerprint()).or_default();
+        if bucket.iter().any(|other| other.same_as(&identity)) {
+            continue;
+        }
+        bucket.push(identity);
+        if on_fork == ForkReach::NoReads {
+            *ticket = prefetch(pool, path, reached, options.asker());
+        }
+    }
+    search.siblings = options.merge_siblings.then(Vec::new);
+    search.held.clear();
+    for (path, identity) in paths.into_iter().zip(identities) {
+        let mut flow = options.dataflow.and(path.0.access.as_ref()).map(|access| {
+            let remaining = options.invariant_depth.saturating_sub(depth);
+            search.flow(pool, access, step, remaining)
+        });
+        let cut = (depth, Limit::Reentry(options.config.reentry_depth));
+        if reentry_bounded(&path.0, start.created().len()) && !search.limits.contains(&cut) {
+            search.limits.push(cut);
+        }
+        let reentered = match &path.1 {
+            Ending::Stuck(Stuck {
+                pc,
+                reason: StuckReason::HarnessReentry,
+            }) => Some(Limit::HarnessReentry(*pc)),
+            Ending::Stuck(_)
+            | Ending::Passes
+            | Ending::Reverts
+            | Ending::AssumedAway
+            | Ending::Fails(_, _) => None,
+        };
+        for limit in assumed(&path.0, start.created().len()).chain(reentered) {
+            let cut = (depth, limit);
+            if !search.limits.contains(&cut) {
+                search.limits.push(cut);
+            }
+        }
+        tally.ending(&path.1);
+        if options.verbosity >= 4 {
+            progress::event(&format!(
+                "    path of {}: {}",
+                step.name(),
+                ending_name(&path.1)
+            ));
+        }
+        if super::dump::paths_enabled() {
+            let name = ending_name(&path.1);
+            let header = [format!(
+                "a path of {} at depth {depth}, from state {parent}: {name}",
+                step.name()
+            )];
+            super::dump::path(pool, path.0.state.constraints(), &name, &header);
+        }
+        let (path, ending, ticket) = path;
+        let held = search.siblings.as_ref().map_or(0, Vec::len);
+        let kept = explored(
+            pool,
+            context,
+            search,
+            (path, ending, ticket, identity.as_ref()),
+            (at, start),
+            step,
+            defer,
+        )?;
+        if let Some(sibling) =
+            (search.siblings.as_mut()).and_then(|siblings| siblings.get_mut(held))
+        {
+            sibling.flow = flow.take();
+        }
+        if matches!(kept, Some(Keep::New)) {
+            let node = search.nodes.len() - 1;
+            search.weigh(pool, node, &options.config, context.host);
+        }
+        if let (Some(Keep::New), Some(flow)) = (kept, flow) {
+            search.score_last(flow);
+        }
+        tally.kept(kept);
+    }
+    // A reverted call's states replay as reverting, so they merge only with each
+    // other, and each merged node is scored for all the paths it stands for.
+    let (reverted, passed): (Vec<_>, Vec<_>) = (search.siblings.take())
+        .unwrap_or_default()
+        .into_iter()
+        .partition(|sibling| sibling.step.reverts);
+    for siblings in [passed, reverted] {
+        let Some(step) = siblings.first().map(|sibling| Rc::clone(&sibling.step)) else {
+            continue;
+        };
+        let siblings = (siblings.into_iter())
+            .map(|sibling| (sibling.state, sibling.flow))
+            .collect();
+        for (state, flows) in merge_siblings(pool, siblings, search.branch_budget) {
+            let kept = search.keep(pool, state, at, Some(Rc::clone(&step)));
+            if diagnose::enabled() {
+                let outcome = keep_name(Some(kept));
+                diagnose::event("kept", &[&depth, &outcome, &flows.len()]);
+            }
+            if matches!(kept, Keep::New) {
+                let node = search.nodes.len() - 1;
+                search.weigh(pool, node, &options.config, context.host);
+                if let Some(flow) = flows.into_iter().flatten().reduce(Flow::union) {
+                    search.score_last(flow);
+                }
+            }
+            tally.kept(Some(kept));
+        }
+    }
+    Ok(())
 }
 
 /// How a path ended, for `-vvvv` and `--dump-path-conditions`.
@@ -2751,7 +2812,8 @@ pub(super) fn run_invariants(
     let recovered = harness::recovered(index, states.iter().flat_map(State::accounts), &filters);
     let index = recovered.as_ref().unwrap_or(index);
     let host = &Artifacts::new(index, &contract.solver, &contract.lengths, &contract.env)
-        .with_fork(contract.fork.as_ref());
+        .with_fork(contract.fork.as_ref())
+        .with_harness(TEST_CONTRACT, artifact);
     let context = Context {
         artifact,
         index,

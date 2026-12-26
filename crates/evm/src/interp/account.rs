@@ -28,7 +28,7 @@ pub fn precompiles() -> impl Iterator<Item = Address> {
 
 /// Whether a call to `address` doesn't run an account's code: a precompile of
 /// `hardfork`, or a cheat or console address.
-fn special(address: Address, hardfork: Hardfork) -> bool {
+pub(super) fn special(address: Address, hardfork: Hardfork) -> bool {
     address == CHEATCODES
         || address == SVM
         || address == CONSOLE
@@ -131,6 +131,23 @@ impl Machine {
             }
             return Ok(Ok(Resolved::Account(account)));
         };
+        // The precompiles before the accounts, since the side of a split that isn't the
+        // address tried runs first: the last tried are the first called. A contract is what
+        // a call to an unknown address is worth following into, where a precompile takes a
+        // path for each size of its input: nine of them took 38 s ahead of the first
+        // contract when a payload's length was free.
+        if lookup == Lookup::Call {
+            let hardfork = self.hardfork;
+            for precompile in precompiles().filter(|&address| hardfork.has_precompile(address)) {
+                let precompile_word = address_word(precompile).expr(pool);
+                let same = well_sorted(pool.eq(sym_key, precompile_word));
+                match self.decided(pool, same) {
+                    Some(true) => return Ok(Ok(Resolved::Account(precompile))),
+                    Some(false) => {}
+                    None => return Ok(Err(same)),
+                }
+            }
+        }
         let accounts: Vec<Address> = self
             .world
             .code
@@ -145,18 +162,6 @@ impl Machine {
                 Some(true) => return Ok(Ok(Resolved::Account(account))),
                 Some(false) => {}
                 None => return Ok(Err(same)),
-            }
-        }
-        if lookup == Lookup::Call {
-            let hardfork = self.hardfork;
-            for precompile in precompiles().filter(|&address| hardfork.has_precompile(address)) {
-                let precompile_word = address_word(precompile).expr(pool);
-                let same = well_sorted(pool.eq(sym_key, precompile_word));
-                match self.decided(pool, same) {
-                    Some(true) => return Ok(Ok(Resolved::Account(precompile))),
-                    Some(false) => {}
-                    None => return Ok(Err(same)),
-                }
             }
         }
         Ok(Ok(Resolved::Fresh(key)))

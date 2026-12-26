@@ -2134,6 +2134,19 @@ fn signatures_follow_forge_and_the_precompile() {
             verdict(&results, test)
         );
     }
+    let forged = "check_no_signature_is_forged(bytes32,uint8,bytes32,bytes32)";
+    let Verdict::Bounded { limits, .. } = verdict(&results, forged) else {
+        panic!("{results:?}");
+    };
+    assert_eq!(limits, &[Limit::Forgery]);
+    let unchecked = "check_a_signature_nobody_checked_can_be_used(uint8,bytes32,bytes32)";
+    assert!(
+        !matches!(
+            verdict(&results, unchecked),
+            Verdict::Pass { .. } | Verdict::Bounded { .. }
+        ),
+        "{results:?}"
+    );
     let fails = |test: &str| {
         let Verdict::Fail { counterexample } = verdict(&results, test) else {
             panic!("{test} fails, confirmed by evm2: {results:?}");
@@ -2155,6 +2168,12 @@ fn signatures_follow_forge_and_the_precompile() {
     assert!(key >= ouroboros_expr::crypto::SECP256K1_ORDER, "{key}");
     fails("check_flipping_v_by_xor_fails(uint256,bytes32)");
     fails("check_some_signature_is_invalid(bytes32,uint256,bytes32,bytes32)");
+    fails("check_a_signature_can_be_used_again(bytes32,bytes32,uint8,bytes32,bytes32)");
+    let again = verdict(
+        &results,
+        "check_a_concrete_signature_can_be_used_again(uint8,bytes32,bytes32)",
+    );
+    assert!(!matches!(again, Verdict::Pass { .. }), "{again:?}");
 }
 
 #[test]
@@ -4364,7 +4383,8 @@ fn solving_ahead_changes_no_result() {
         // A refinement's query pins values from the model before it, so nothing could
         // have prefetched it: compared on a solver of its own, outside the lookups below.
         // UserProxyIdTest's CREATE2 address is refined the same way, OdosTest's
-        // precompile outputs, and PreimageTest's truncated hash. HashSizeTest's sizes ask
+        // precompile outputs, PreimageTest's truncated hash, and SignaturesTest's signatures
+        // used again. HashSizeTest's sizes ask
         // for a model of the path when they split, which nothing prefetches either.
         // SymbolicCreatorTest's sender may be forge's library deployer, an account with a
         // balance, and the address it creates at is refined too. StorageAliasTest's
@@ -4377,17 +4397,19 @@ fn solving_ahead_changes_no_result() {
             || artifact.name == "SymbolicCreatorTest"
             || artifact.name == "OdosTest"
             || artifact.name == "PreimageTest"
+            || artifact.name == "SignaturesTest"
             || artifact.name == "HashSizeTest"
         {
             assert_eq!(run(&with_threads(3)), run(&serial), "{}", artifact.name);
             continue;
         }
         assert_eq!(run(&ahead), run(&serial), "{}", artifact.name);
+        // Every query the judging asked about was one prefetched by the same builder: a miss
+        // would mean the two built different text, which loses the speedup but no result.
+        let lookups = ahead.solver.lookups();
+        assert_eq!(lookups.missed, 0, "{}: {lookups:?}", artifact.name);
     }
-    // Every query the judging asked about was one prefetched by the same builder: a miss
-    // would mean the two built different text, which loses the speedup but no result.
     let lookups = ahead.solver.lookups();
-    assert_eq!(lookups.missed, 0, "{lookups:?}");
     assert!(lookups.answered > 0, "{lookups:?}");
 }
 
@@ -6658,6 +6680,95 @@ fn a_symbolic_call_never_reenters_the_tests() {
 }
 
 #[test]
+fn an_invariant_target_cannot_reenter_the_tests() {
+    let results = run_fixture("basic", "HarnessReentryInvariantTest");
+    let Verdict::Bounded { limits, .. } = verdict(&results, "invariant_holds()") else {
+        panic!("{results:?}");
+    };
+    assert!(
+        limits
+            .iter()
+            .any(|limit| matches!(limit, Limit::HarnessReentry(_))),
+        "{limits:?}"
+    );
+}
+
+#[test]
+fn a_guess_left_for_last_takes_turns_with_a_search_that_goes_on() {
+    let mut options = Options::default();
+    options.config.path_limit = 4096;
+    options.config.loop_bound = None;
+    let results = run_fixture_with("basic", "LateGuessTest", "LateGuessTest", &options);
+    for test in [
+        "check_smuggled_bytes_are_reached()",
+        "check_another_value_of_a_large_operand(uint256,uint256)",
+    ] {
+        assert!(
+            matches!(verdict(&results, test), Verdict::Fail { .. }),
+            "{test}: {:?}",
+            verdict(&results, test)
+        );
+    }
+}
+
+#[test]
+fn a_cheats_selector_may_be_one_of_a_few() {
+    let results = run_fixture("basic", "SymbolicSelectorTest");
+    let test = "check_a_cheat_with_a_symbolic_selector_byte()";
+    assert!(
+        matches!(verdict(&results, test), Verdict::Pass { .. }),
+        "{results:?}"
+    );
+}
+
+#[test]
+fn early_exit_judges_a_call_before_all_its_paths_end() {
+    let mut options = Options {
+        early_exit: true,
+        ..Options::default()
+    };
+    options.config.loop_bound = None;
+    let contract = "EarlyBatchInvariantTest";
+    let results = run_fixture_with("basic", contract, contract, &options);
+    let [result] = results.as_slice() else {
+        panic!("{results:?}");
+    };
+    assert!(matches!(result.verdict, Verdict::Fail { .. }), "{result:?}");
+    // Its only target call stopped partway.
+    assert_eq!(result.partial_depth, Some(1), "{result:?}");
+}
+
+/// Before `MCOPY`, solc copies `bytes` with a loop, which the engine runs as one copy.
+#[test]
+fn solcs_copy_loop_copies_any_length_at_once() {
+    let index = build("shanghai", "copy_loop");
+    let artifact = index
+        .artifacts()
+        .iter()
+        .find(|artifact| artifact.name == "CopyLoopTest")
+        .unwrap();
+    let results =
+        run_contract(&mut ExprPool::new(), &index, artifact, &Options::default()).unwrap();
+    for test in [
+        "check_the_copy_has_every_byte(uint256,uint256)",
+        "check_nothing_past_the_copy_is_written(uint256)",
+    ] {
+        assert!(
+            matches!(verdict(&results, test), Verdict::Pass { .. }),
+            "{test}: {:?}",
+            verdict(&results, test)
+        );
+    }
+    assert!(
+        matches!(
+            verdict(&results, "check_a_byte_of_one_length(uint256)"),
+            Verdict::Fail { .. }
+        ),
+        "{results:?}"
+    );
+}
+
+#[test]
 fn a_hash_equals_a_constant_only_through_a_known_input() {
     let results = run_fixture("basic", "PreimageTest");
     assert!(
@@ -7912,12 +8023,31 @@ fn named_call_gas_runs_precompiles_out_and_bounds_code() {
 
 #[test]
 fn deploy_code_reads_artifact_files() {
+    // Creation code of a contract that answers 42, in the shapes solc, Truffle and solc's
+    // combined JSON give it.
+    let code = "600a600c600039600a6000f3602a60005260206000f3";
+    let files = tmp_dir().join("DeployJsonTest/artifacts-files");
+    std::fs::create_dir_all(&files).unwrap();
+    for (name, json) in [
+        (
+            "Solc.json",
+            format!(r#"{{"abi":[],"evm":{{"bytecode":{{"object":"{code}"}}}}}}"#),
+        ),
+        (
+            "Truffle.json",
+            format!(r#"{{"abi":[],"bytecode":"0x{code}"}}"#),
+        ),
+        ("Combined.json", format!(r#"{{"bin":"{code}"}}"#)),
+    ] {
+        std::fs::write(files.join(name), json).unwrap();
+    }
     let results = run_fixture("basic", "DeployJsonTest");
     expect_verdicts(
         &results,
         &[
             ("check_a_relative_path(uint256)", true),
             ("check_a_plain_path()", true),
+            ("check_other_compilers_files()", true),
             ("check_the_wrong_code(uint256)", false),
         ],
     );

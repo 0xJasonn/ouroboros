@@ -372,6 +372,7 @@ fn a_quotient_bound_bounds_the_dividend() {
         past,
         Budget {
             exact: false,
+            sweeps: true,
             repairs: 0,
         },
     );

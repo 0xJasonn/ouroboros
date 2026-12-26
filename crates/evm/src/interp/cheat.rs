@@ -349,10 +349,14 @@ impl Machine {
     }
 
     /// The next of the few values `word` can take for the path to split on, `None` if it can
-    /// take more or a split would change nothing.
+    /// take more or a split would change nothing. `word` may be a single byte, as a
+    /// selector's are.
     fn next_value(&self, pool: &mut ExprPool, word: ExprId) -> Option<ExprId> {
+        let Sort::BitVec(width) = pool.sort(word) else {
+            return None;
+        };
         for value in self.few_values(pool, word)? {
-            let value = pool.word(value);
+            let value = well_sorted(pool.bv_const(value, width));
             let cond = well_sorted(pool.eq(word, value));
             let excluded = well_sorted(pool.not(cond));
             if pool.bool_value(cond) == Some(false) || self.constraints.contains(&excluded) {

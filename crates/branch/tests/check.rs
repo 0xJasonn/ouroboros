@@ -243,6 +243,7 @@ fn word_bytes(pool: &mut ExprPool, word: ExprId) -> Vec<ExprId> {
 const REPAIR_ONLY: Budget = Budget {
     repairs: 64,
     exact: false,
+    sweeps: true,
 };
 
 /// An unknown function, such as a fork's unfetched slots, at a value the witness doesn't
@@ -1581,6 +1582,7 @@ fn stage_2b_decides_at_least_what_stage_1_does() {
 const STAGE_1: Budget = Budget {
     repairs: 64,
     exact: false,
+    sweeps: true,
 };
 
 /// Runs the checker with `budget` on 1000 cases from a fixed seed.
@@ -3116,4 +3118,166 @@ fn a_branch_on_a_library_high_word_is_checked_as_the_product_it_computes() {
     // One bit more and the product can pass the word.
     let (answer, _) = a_library_high_word_is_nonzero(129);
     assert!(!matches!(answer, Feasibility::Infeasible), "{answer:?}");
+}
+
+/// One comparison of the key a mapping hashes, or of the hash, with an entry's.
+#[derive(Clone, Copy, Debug)]
+struct KeyFact {
+    of: KeyTerm,
+    entry: usize,
+    holds: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum KeyTerm {
+    Key,
+    /// The key cleaned to an address, as Solidity compares it.
+    Masked,
+    Hash,
+}
+
+const ENTRIES: [u64; 3] = [0x1111, 0x2222, 0x3333];
+
+/// A mapping's slot under the key `x`, or its low 160 bits, and those of its entries.
+struct Mapping {
+    x: ExprId,
+    masked: ExprId,
+    hash: ExprId,
+    hashes: [ExprId; 3],
+}
+
+fn mapping(pool: &mut ExprPool, masked_key: bool) -> Mapping {
+    let x = pool.var("x", WORD).unwrap();
+    let mask = pool.word((U256::from(1u8) << 160usize) - U256::from(1u8));
+    let masked = pool.bin(BinOp::And, x, mask).unwrap();
+    let slot = pool.word(U256::from(5u8));
+    let mut bytes = Vec::new();
+    for word in [if masked_key { masked } else { x }, slot] {
+        for byte in (0..32u16).rev() {
+            bytes.push(pool.extract(byte * 8 + 7, byte * 8, word).unwrap());
+        }
+    }
+    let hash = pool.keccak(&bytes).unwrap();
+    let hashes = ENTRIES.map(|entry| {
+        let mut input = U256::from(entry).to_be_bytes::<32>().to_vec();
+        input.extend(U256::from(5u8).to_be_bytes::<32>());
+        let value = pool.keccak_bytes(&input);
+        pool.word(value)
+    });
+    Mapping {
+        x,
+        masked,
+        hash,
+        hashes,
+    }
+}
+
+/// The path found one of two entries, and the key is neither's.
+#[test]
+fn ruling_out_every_entry_a_flag_was_read_from_ends_the_path() {
+    for masked_key in [false, true] {
+        let mut pool = ExprPool::new();
+        let Mapping {
+            x,
+            masked,
+            hash,
+            hashes: [first, second, _],
+        } = mapping(&mut pool, masked_key);
+        let key = if masked_key { masked } else { x };
+        let [is_first, is_second] = [first, second].map(|entry| pool.eq(hash, entry).unwrap());
+        let found = pool.or(is_first, is_second).unwrap();
+        let [not_first, not_second] = [ENTRIES[0], ENTRIES[1]].map(|entry| {
+            let entry = pool.word(U256::from(entry));
+            let equal = pool.eq(key, entry).unwrap();
+            pool.not(equal).unwrap()
+        });
+        let mut index = PathIndex::default();
+        index.catch_up(&mut pool, &[found, not_first]);
+        let answer = check_indexed(
+            &mut pool,
+            &index,
+            &Model::new(),
+            not_second,
+            Budget::default(),
+            &mut Stage2::default(),
+        );
+        assert!(matches!(answer, Feasibility::Infeasible), "{answer:?}");
+    }
+}
+
+fn key_fact() -> impl Strategy<Value = KeyFact> {
+    let of = prop_oneof![
+        Just(KeyTerm::Key),
+        Just(KeyTerm::Masked),
+        Just(KeyTerm::Hash)
+    ];
+    (of, 0usize..3, any::<bool>()).prop_map(|(of, entry, holds)| KeyFact { of, entry, holds })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(1024))]
+
+    /// Ruling a mapping's entries in and out never rules out a key that is there: the
+    /// entries' keys, another key, and each with bits above an address are all tried.
+    #[test]
+    fn eliminating_a_mappings_keys_keeps_every_real_one(
+        found in prop::collection::vec(0usize..3, 0..3),
+        facts in prop::collection::vec(key_fact(), 0..5),
+        cond in key_fact(),
+        masked_key in any::<bool>(),
+        witness in 0usize..8,
+    ) {
+        let mut pool = ExprPool::new();
+        let Mapping { x, masked, hash, hashes } = mapping(&mut pool, masked_key);
+        let build = |pool: &mut ExprPool, fact: KeyFact| {
+            let entry = pool.word(U256::from(ENTRIES[fact.entry]));
+            let equal = match fact.of {
+                KeyTerm::Key => pool.eq(x, entry),
+                KeyTerm::Masked => pool.eq(masked, entry),
+                KeyTerm::Hash => pool.eq(hash, hashes[fact.entry]),
+            }
+            .unwrap();
+            if fact.holds { equal } else { pool.not(equal).unwrap() }
+        };
+        let mut path = Vec::new();
+        // The entry a flag was read from: one of these.
+        let mut any = None;
+        for entry in found {
+            let one = pool.eq(hash, hashes[entry]).unwrap();
+            any = Some(any.map_or(one, |others| pool.or(others, one).unwrap()));
+        }
+        path.extend(any);
+        path.extend(facts.into_iter().map(|fact| build(&mut pool, fact)));
+        let cond = build(&mut pool, cond);
+        path.retain(|&conjunct| pool.bool_value(conjunct) != Some(true));
+        let high = U256::from(1u8) << 200usize;
+        let keys: Vec<U256> = ENTRIES
+            .iter()
+            .chain([&0x4444u64])
+            .flat_map(|&entry| [U256::from(entry), U256::from(entry) | high])
+            .collect();
+        let models: Vec<Model> = keys.iter().map(|&key| model_of_word(&pool, x, key)).collect();
+        let mut index = PathIndex::default();
+        index.catch_up(&mut pool, &path);
+        let answer = check_indexed(
+            &mut pool,
+            &index,
+            &models[witness],
+            cond,
+            Budget::default(),
+            &mut Stage2::default(),
+        );
+        if matches!(answer, Feasibility::Infeasible) {
+            for (key, model) in keys.iter().zip(&models) {
+                prop_assert!(!satisfies(&pool, model, &path, cond), "{key:#x} is there");
+            }
+        }
+    }
+}
+
+fn model_of_word(pool: &ExprPool, id: ExprId, value: U256) -> Model {
+    let mut model = Model::new();
+    let var = pool.free_vars(id).into_iter().next().unwrap();
+    model.assign(pool, var, Value::word(value)).unwrap();
+    model
 }

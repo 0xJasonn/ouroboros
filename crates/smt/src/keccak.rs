@@ -169,7 +169,7 @@ fn created_addresses(pool: &ExprPool, query: ExprId) -> Vec<ExprId> {
 
 /// The constants in `query` that could be addresses: words below `2^160` and 160-bit
 /// values, in ascending order.
-fn address_constants(pool: &ExprPool, query: ExprId) -> Vec<U256> {
+pub(crate) fn address_constants(pool: &ExprPool, query: ExprId) -> Vec<U256> {
     let limit = U256::from(1u8) << 160usize;
     let constants: BTreeSet<U256> = pool
         .reachable(query)

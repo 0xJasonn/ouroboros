@@ -15,6 +15,7 @@
 //! query and its normal form have the same models.
 
 use alloy_primitives::U256;
+use rustc_hash::FxHashMap;
 
 use crate::substitute::Applications;
 use crate::{BinOp, ExprId, ExprPool, Node, Sort, SortError, Width};
@@ -207,11 +208,12 @@ impl Poly {
 }
 
 /// The normal form under construction: each node's normal form, and the polynomial of each
-/// normal word, by node index.
+/// normal word. Maps, not vectors by node index: a query reaches few of the nodes a long run
+/// has made, and there is a table for each query.
 pub(crate) struct Normal<'p> {
     pub(crate) pool: &'p mut ExprPool,
-    forms: Vec<Option<ExprId>>,
-    polys: Vec<Option<Poly>>,
+    forms: FxHashMap<ExprId, ExprId>,
+    polys: FxHashMap<ExprId, Poly>,
     /// How many new nodes deep [`Normal::visit`] is normalizing.
     depth: usize,
 }
@@ -220,8 +222,8 @@ impl<'p> Normal<'p> {
     pub(crate) fn new(pool: &'p mut ExprPool) -> Self {
         Self {
             pool,
-            forms: Vec::new(),
-            polys: Vec::new(),
+            forms: FxHashMap::default(),
+            polys: FxHashMap::default(),
             depth: 0,
         }
     }
@@ -244,8 +246,7 @@ impl<'p> Normal<'p> {
             return Poly::constant(value);
         }
         self.polys
-            .get(id.index())
-            .and_then(Option::as_ref)
+            .get(&id)
             .cloned()
             .unwrap_or_else(|| Poly::atom(id))
     }
@@ -447,7 +448,7 @@ impl<'p> Normal<'p> {
             let forms = &self.forms;
             self.pool.with_children(
                 id,
-                |child| forms.get(child.index()).copied().flatten().unwrap_or(child),
+                |child| forms.get(&child).copied().unwrap_or(child),
                 Applications::Kept,
             )?
         };
@@ -575,25 +576,15 @@ impl<'p> Normal<'p> {
     }
 
     fn normal_of(&self, id: ExprId) -> Option<ExprId> {
-        self.forms.get(id.index()).copied().flatten()
+        self.forms.get(&id).copied()
     }
 
     pub(crate) fn set_normal(&mut self, id: ExprId, normal: ExprId) {
-        if self.forms.len() <= id.index() {
-            self.forms.resize(self.pool.len().max(id.index() + 1), None);
-        }
-        if let Some(slot) = self.forms.get_mut(id.index()) {
-            *slot = Some(normal);
-        }
+        self.forms.insert(id, normal);
     }
 
     fn set_poly(&mut self, id: ExprId, poly: Poly) {
-        if self.polys.len() <= id.index() {
-            self.polys.resize(self.pool.len().max(id.index() + 1), None);
-        }
-        if let Some(slot) = self.polys.get_mut(id.index()) {
-            *slot = Some(poly);
-        }
+        self.polys.insert(id, poly);
     }
 }
 

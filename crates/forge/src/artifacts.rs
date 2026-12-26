@@ -879,7 +879,15 @@ impl Index {
         let numbers = named
             .iter()
             .flat_map(|artifact| artifact.numbers.iter().copied());
-        let all: BTreeSet<alloy_primitives::U256> = pushed.chain(numbers).collect();
+        // Selectors from the whole project: a contract the test creates keeps a selector it
+        // folded into a slot only in its own source, and a project has few numbers that size.
+        let selectors = self
+            .artifacts
+            .iter()
+            .flat_map(|artifact| artifact.numbers.iter().copied())
+            .filter(|&number| ouroboros_expr::selector_key(number).is_some());
+        let all: BTreeSet<alloy_primitives::U256> =
+            pushed.chain(numbers).chain(selectors).collect();
         all.into_iter().collect()
     }
 
@@ -965,15 +973,31 @@ impl Index {
     }
 }
 
-/// The `bytecode` of the artifact file at `path`.
+/// The creation code of the artifact file at `path`, wherever forge finds it
+/// (`alloy_json_abi::ContractObject`): forge's own `bytecode`, solc's `evm.bytecode`, or a
+/// plain hex string, as Truffle and solc's combined JSON write it.
 fn read_creation_code(path: &Path) -> Option<Vec<u8>> {
     #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Bytecode {
+        Object { object: String },
+        Hex(String),
+    }
+    #[derive(Deserialize)]
+    struct Evm {
+        bytecode: Option<Bytecode>,
+    }
+    #[derive(Deserialize)]
     struct File {
-        bytecode: Code,
+        #[serde(alias = "bin")]
+        bytecode: Option<Bytecode>,
+        evm: Option<Evm>,
     }
     let json = std::fs::read(path).ok()?;
     let file: File = from_artifact(&json).ok()?;
-    hex::decode(&file.bytecode.object).ok()
+    let (Bytecode::Object { object } | Bytecode::Hex(object)) =
+        file.bytecode.or_else(|| file.evm?.bytecode)?;
+    hex::decode(object).ok()
 }
 
 /// `T` from an artifact's JSON, read from [`without_ast`]'s text when there is one: a cut in

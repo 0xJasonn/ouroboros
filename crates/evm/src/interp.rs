@@ -1693,13 +1693,14 @@ pub fn explore_tx_until(
         if let Some(mut jumped) = jumped {
             jumped.branched(pc, true);
             if followed >= config.path_limit && fell_through.is_some() {
-                if !jumped.settle(pool, config, &mut branches, &mut recorded) {
-                    continue;
+                // One that is infeasible after all is dropped alone: the side that falls
+                // through goes on.
+                if jumped.settle(pool, config, &mut branches, &mut recorded) {
+                    paths.push(jumped.finish(Outcome::Stuck(Stuck {
+                        pc,
+                        reason: StuckReason::PathLimit,
+                    })));
                 }
-                paths.push(jumped.finish(Outcome::Stuck(Stuck {
-                    pc,
-                    reason: StuckReason::PathLimit,
-                })));
             } else {
                 if fell_through.is_some() {
                     followed += 1;

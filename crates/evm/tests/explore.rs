@@ -353,6 +353,19 @@ fn the_path_limit_reports_the_sides_it_cuts() {
     );
 }
 
+/// Stage 2B, which runs as the limit cuts the side that jumps, refutes it: the side that falls
+/// through is still followed.
+#[test]
+fn the_path_limit_keeps_the_side_beside_an_infeasible_one() {
+    let config = Config {
+        path_limit: 1,
+        ..Config::default()
+    };
+    let exploration = explore_with(&mut ExprPool::new(), &NO_SQUARE_IS_TWO, &config);
+    assert_eq!(outcomes(&exploration), [Outcome::Halted(Halt::Stop)]);
+    assert_eq!(exploration.branches.infeasible, 1);
+}
+
 #[test]
 fn the_path_limit_bounds_paths_in_total_not_just_live_ones() {
     // Depth-first search never has more than 5 paths pending over 4 forks, but there are

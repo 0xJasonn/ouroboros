@@ -1359,6 +1359,7 @@ impl Machine {
             callvalue: Word::Concrete(U256::ZERO),
             calldata: CallInput::from_bytes(bytes),
             is_static: current.is_static,
+            most_gas: current.most_gas,
         };
         let world = self.world.clone();
         self.reentries += 1;

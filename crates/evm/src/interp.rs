@@ -2297,6 +2297,9 @@ struct Call {
     calldata: CallInput,
     /// Inside a `STATICCALL`, where nothing may change state.
     is_static: bool,
+    /// What `GAS` reads no more than, if the call or one around it named so little gas that it
+    /// matters.
+    most_gas: Option<ExprId>,
 }
 
 /// The transaction's inputs, its own frame's, and the code that frame runs: the target's,
@@ -2416,6 +2419,7 @@ fn inputs(
         callvalue,
         calldata,
         is_static: false,
+        most_gas: None,
     };
     (tx, call, program)
 }
@@ -6187,6 +6191,13 @@ impl Machine {
             return self.ended_at_once(pool, &ended(Word::Concrete(U256::from(1u8)), false));
         };
         let calldata = sized.unwrap_or_else(|| CallInput::from_bytes(input));
+        let most_gas = match (self.named_gas(pool, gas, value), current.most_gas) {
+            (Some(named), Some(around)) => {
+                let less = well_sorted(pool.ult(named, around));
+                Some(well_sorted(pool.ite(less, named, around)))
+            }
+            (named, around) => named.or(around),
+        };
         let call = match kind {
             CallKind::Call | CallKind::StaticCall => Call {
                 account: to,
@@ -6197,6 +6208,7 @@ impl Machine {
                 callvalue: value,
                 calldata,
                 is_static: current.is_static || kind == CallKind::StaticCall,
+                most_gas,
             },
             CallKind::CallCode => Call {
                 account: current.account,
@@ -6207,6 +6219,7 @@ impl Machine {
                 callvalue: value,
                 calldata,
                 is_static: current.is_static,
+                most_gas,
             },
             CallKind::DelegateCall => match delegator {
                 Some(account) => Call {
@@ -6218,6 +6231,7 @@ impl Machine {
                     callvalue: current.callvalue,
                     calldata,
                     is_static: current.is_static,
+                    most_gas,
                 },
                 None => Call {
                     account: current.account,
@@ -6228,6 +6242,7 @@ impl Machine {
                     callvalue: current.callvalue,
                     calldata,
                     is_static: current.is_static,
+                    most_gas,
                 },
             },
         };
@@ -6500,6 +6515,7 @@ impl Machine {
             callvalue: value,
             calldata: CallInput::Concrete(Vec::new()),
             is_static: false,
+            most_gas: self.frame.call.most_gas,
         };
         Ok(Some((
             address,
@@ -6598,6 +6614,47 @@ impl Machine {
         let short_paid = well_sorted(pool.and(paid, short_paid));
         let cond = well_sorted(pool.or(short, short_paid));
         self.decided(pool, cond).ok_or(cond)
+    }
+
+    /// The most gas a callee has whose call names `gas` and moves `value`, unless it names all
+    /// the gas left or so much that code can't run out of it. `transfer` and `send` leave 2300,
+    /// under which a receiver that looks at `gasleft()` does less.
+    fn named_gas(&self, pool: &mut ExprPool, gas: Word, value: Word) -> Option<ExprId> {
+        if is_gas_left(pool, gas) {
+            return None;
+        }
+        let gas = gas.expr(pool);
+        let upper = (self.bounds).ask(pool, &self.constraints, |bounds| bounds.upper(pool, gas));
+        if upper.is_none_or(|upper| upper > U256::from(u64::MAX)) {
+            return None;
+        }
+        let zero = pool.word(U256::ZERO);
+        let value = value.expr(pool);
+        let free = well_sorted(pool.eq(value, zero));
+        let stipend = pool.word(U256::from(STIPEND));
+        let stipend = well_sorted(pool.ite(free, zero, stipend));
+        Some(well_sorted(pool.bin(BinOp::Add, gas, stipend)))
+    }
+
+    /// Bounds `var`, which the path has just made and nothing else reads, by `cond`, which holds
+    /// for it at 0.
+    fn bound_fresh(&mut self, pool: &ExprPool, var: ExprId, cond: ExprId) {
+        let before = self.constraints.len();
+        self.constraints.push(cond);
+        self.bounds = alias::PathBounds::default();
+        let &Node::Var(var) = pool.node(var) else {
+            unreachable!("a fresh variable is a variable")
+        };
+        let zero = Value::Bv {
+            value: U256::ZERO,
+            width: Width::WORD,
+        };
+        if let Some(witness) = &mut self.witness
+            && witness.assign(pool, var, zero).is_ok()
+            && self.verified == before
+        {
+            self.verified = self.constraints.len();
+        }
     }
 
     /// Records an assumption the path's verdict rests on, once.
@@ -7169,6 +7226,12 @@ impl Machine {
             Opcode::Gas => {
                 let gas = word::fresh(pool, &format!("{GAS_PREFIX}{}", self.gas_reads));
                 self.gas_reads += 1;
+                if let Some(most) = self.frame.call.most_gas {
+                    let gas = gas.expr(pool);
+                    let over = well_sorted(pool.ult(most, gas));
+                    let within = well_sorted(pool.not(over));
+                    self.bound_fresh(pool, gas, within);
+                }
                 self.push(gas)?;
                 Ok(Next::Continue)
             }

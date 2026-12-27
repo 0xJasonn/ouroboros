@@ -181,6 +181,92 @@ contract HuntCutShortTest {
     }
 }
 
+/// Does more when it is left more than `transfer` and `send` leave.
+contract GasWatcher {
+    uint256 public seen;
+
+    receive() external payable {
+        if (gasleft() > 2300) seen = 1;
+    }
+}
+
+/// Answers with the gas it has.
+contract GasTeller {
+    fallback(bytes calldata) external payable returns (bytes memory) {
+        return abi.encode(gasleft());
+    }
+}
+
+contract GasKeeper {
+    uint256 public immutable left = gasleft();
+}
+
+contract NamedGasTest is Cheats {
+    GasWatcher watcher = new GasWatcher();
+    address teller = address(new GasTeller());
+
+    /// BOUNDED: a transfer leaves 2300 gas, whatever it moves.
+    function check_a_direct_transfer_leaves_little(uint64 value) public {
+        payable(address(watcher)).transfer(value);
+        assert(watcher.seen() == 0);
+    }
+
+    /// BOUNDED: so does one inside a call that names no gas.
+    function check_a_transfer_leaves_little(uint64 value) public {
+        (bool ok,) = address(this).call(abi.encodeCall(this.pay, (value)));
+        ok;
+        assert(watcher.seen() == 0);
+    }
+
+    /// FAIL.
+    function check_a_call_leaves_more(uint64 value) public {
+        (bool ok,) = address(watcher).call{value: value}("");
+        ok;
+        assert(watcher.seen() == 0);
+    }
+
+    /// FAIL: 60000 is more than `receive` asks for.
+    function check_named_gas_is_not_all(uint64 value) public {
+        (bool ok,) = address(watcher).call{value: value, gas: 60000}("");
+        ok;
+        assert(watcher.seen() == 0);
+    }
+
+    /// FAIL: moving value adds 2300 to the gas named.
+    function check_the_stipend_is_left(uint64 value) public {
+        vm.assume(value != 0);
+        assert(this.told(value, 0) < 1000);
+    }
+
+    /// BOUNDED: without value nothing is added.
+    function check_a_symbolic_amount_bounds(uint32 named) public {
+        assert(this.told(0, named) <= named);
+    }
+
+    /// BOUNDED: a call can't leave more than the one around it did.
+    function check_the_least_gas_named_bounds() public {
+        assert(this.told{gas: 50000}(0, 60000) <= 50000);
+    }
+
+    /// BOUNDED: nor can a creation.
+    function check_a_constructor_has_no_more() public {
+        assert(this.kept{gas: 1000000}() <= 1000000);
+    }
+
+    function pay(uint64 value) external {
+        payable(address(watcher)).transfer(value);
+    }
+
+    function told(uint256 value, uint256 named) external returns (uint256) {
+        (bool ok, bytes memory answer) = teller.call{value: value, gas: named}("");
+        return ok ? abi.decode(answer, (uint256)) : 0;
+    }
+
+    function kept() external returns (uint256) {
+        return new GasKeeper().left();
+    }
+}
+
 contract HuntCheckTest {
     /// Holds: PASS in a proof, NOT_FOUND in a hunt.
     function check_holds(uint8 x) public pure {

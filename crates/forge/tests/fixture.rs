@@ -6732,6 +6732,29 @@ fn a_function_whose_paths_go_on_leaves_the_others_their_turns() {
 }
 
 #[test]
+fn a_callee_has_no_more_gas_than_its_call_names() {
+    let results = run_fixture("basic", "NamedGasTest");
+    for (test, passes) in [
+        ("check_a_direct_transfer_leaves_little(uint64)", true),
+        ("check_a_transfer_leaves_little(uint64)", true),
+        ("check_a_symbolic_amount_bounds(uint32)", true),
+        ("check_the_least_gas_named_bounds()", true),
+        ("check_a_constructor_has_no_more()", true),
+        ("check_the_stipend_is_left(uint64)", false),
+        ("check_a_call_leaves_more(uint64)", false),
+        ("check_named_gas_is_not_all(uint64)", false),
+    ] {
+        let verdict = verdict(&results, test);
+        let expected = if passes {
+            matches!(verdict, Verdict::Pass { .. } | Verdict::Bounded { .. })
+        } else {
+            matches!(verdict, Verdict::Fail { .. })
+        };
+        assert!(expected, "{test}: {results:?}");
+    }
+}
+
+#[test]
 fn a_later_calls_functions_have_their_turns_too() {
     let mut options = Options {
         early_exit: true,

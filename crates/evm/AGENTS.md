@@ -17,8 +17,9 @@ reason in its commit.
   returns `Unknown` gives the test its own verdict (`UNKNOWN`, with the saved query and the
   reason), never PASS. A `Sat` on any other path still makes the test FAIL.
 - **Gas is not modelled** here (the concrete interpreter counts it): no gas accounting, no
-  out-of-gas halt, and `GAS` pushes a fresh symbolic value each time it runs. Memory growth is
-  bounded by a fixed cap instead, and exceeding it is `Halt::MemoryLimit`.
+  out-of-gas halt, and `GAS` pushes a fresh symbolic value each time it runs, at most the least gas
+  that the calls around it named, stipend included (`Call::most_gas`). Memory growth is bounded by a
+  fixed cap instead, and exceeding it is `Halt::MemoryLimit`.
 - **Stack before memory.** An opcode with too few items underflows before any operand sizes
   memory, as in evm2, whose instructions take all their stack inputs before the body resizes
   memory (`memory_operands` gives each opcode's input count).

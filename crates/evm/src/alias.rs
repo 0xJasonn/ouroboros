@@ -73,9 +73,9 @@ enum Held<'a> {
 /// One path's [`ouroboros_branch::Bounds`], built on the first question and shared by the
 /// questions after it. Building them walks every constraint, and a path asks at each
 /// memory read with a symbolic offset, mostly with no constraint added in between. A clone
-/// starts empty, since a fork's clone takes another constraint; nothing else changes a
-/// path's constraints within a transaction. Boxed: every fork copies the machine that holds
-/// this, and most forks never build bounds.
+/// starts empty, since a fork's clone takes another constraint; within a transaction, only
+/// the bound on what `GAS` reads is added in place, and that empties it. Boxed: every fork
+/// copies the machine that holds this, and most forks never build bounds.
 #[derive(Default)]
 pub struct PathBounds(RefCell<Option<Box<ouroboros_branch::Bounds>>>);
 

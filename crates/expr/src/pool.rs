@@ -229,7 +229,7 @@ pub struct ExprPool {
     guessed_hashes: FxHashSet<U256>,
     /// Each address [`ExprPool::created_address`] made, with its hash, in the order made.
     created: Vec<(ExprId, ExprId)>,
-    created_set: FxHashSet<ExprId>,
+    created_hash: FxHashMap<ExprId, ExprId>,
     /// What [`ExprPool::precompile`] computed from concrete bytes, by precompile, part and
     /// input, so final queries can give an application at an equal input the same value.
     precompiled: BTreeMap<(u16, precompile::Part, Vec<u8>), U256>,
@@ -305,7 +305,7 @@ impl Default for ExprPool {
             signers: Signers::default(),
             guessed_hashes: FxHashSet::default(),
             created: Vec::new(),
-            created_set: FxHashSet::default(),
+            created_hash: FxHashMap::default(),
             precompiled: BTreeMap::new(),
             chosen_preimages: false,
             slot_literals: Vec::new(),
@@ -1377,10 +1377,22 @@ impl ExprPool {
     pub fn created_address(&mut self, hash: ExprId) -> Result<ExprId, SortError> {
         let mask = self.word((U256::from(1u8) << 160usize) - U256::from(1u8));
         let address = self.bin(BinOp::And, hash, mask)?;
-        if self.const_value(address).is_none() && self.created_set.insert(address) {
+        if self.const_value(address).is_none() && self.created_hash.insert(address, hash).is_none()
+        {
             self.created.push((address, hash));
         }
         Ok(address)
+    }
+
+    /// The hash the created address `address` was made from, if it is one.
+    pub(crate) fn created_from(&self, address: ExprId) -> Option<ExprId> {
+        self.created_hash.get(&address).copied()
+    }
+
+    /// Whether `id` is a hash the pool couldn't compute.
+    pub(crate) fn is_symbolic_hash(&self, id: ExprId) -> bool {
+        matches!(*self.node(id), Node::Apply { fun, args: _ }
+            if self.fun(fun).interpretation == Some(Interpretation::Keccak))
     }
 
     /// Each address [`ExprPool::created_address`] made, with its hash.
@@ -1741,8 +1753,9 @@ impl ExprPool {
         if let Some(same) = self.hashes_eq(a, b)? {
             return Ok(same);
         }
-        let created_constant =
-            |x: ExprId, y: ExprId| self.created_set.contains(&x) && self.const_value(y).is_some();
+        let created_constant = |x: ExprId, y: ExprId| {
+            self.created_hash.contains_key(&x) && self.const_value(y).is_some()
+        };
         if created_constant(a, b) || created_constant(b, a) {
             return Ok(self.bool_const(false));
         }
@@ -3588,7 +3601,7 @@ impl ExprPool {
                     // A created address is no constant, as for `eq`.
                     let apart = match (target, self.const_value(*stored)) {
                         (Some(target), Some(stored)) => target != stored,
-                        (None, Some(_)) => self.created_set.contains(&index),
+                        (None, Some(_)) => self.created_hash.contains_key(&index),
                         (Some(_) | None, None) => false,
                     };
                     if apart {

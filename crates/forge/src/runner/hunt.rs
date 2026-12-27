@@ -517,11 +517,11 @@ pub(super) fn functions(created: &[Created]) -> Vec<(&str, usize)> {
     for created in created {
         match created {
             Created::Calldata { signature, bytes } => {
-                picked.push((signature.as_str(), bytes.len()));
+                picked.push((&**signature, bytes.len()));
             }
             Created::Reentry { call, .. } => {
                 let call = call.as_ref();
-                reentered.extend(call.map(|(signature, bytes)| (signature.as_str(), bytes.len())));
+                reentered.extend(call.map(|(signature, bytes)| (&**signature, bytes.len())));
             }
             Created::Var(_)
             | Created::Bytes { .. }

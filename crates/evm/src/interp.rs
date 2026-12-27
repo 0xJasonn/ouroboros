@@ -419,8 +419,12 @@ pub enum Created {
     /// The fresh array `createBytes` read the `size` bytes it returned from.
     Bytes { array: ExprId, size: usize },
     /// The calldata `createCalldata` picked for this path: one function's selector and
-    /// encoded arguments.
-    Calldata { signature: String, bytes: Vec<Byte> },
+    /// encoded arguments. The paths that fork after the pick share them, as every path that
+    /// ends keeps what it was given: with a copy each, 41,000 of Climber's held 8 GB.
+    Calldata {
+        signature: Rc<str>,
+        bytes: Rc<[Byte]>,
+    },
     /// The array `enableSymbolicStorage` made an account's storage start as, and the keys
     /// the path had written there, which keep their values.
     Storage { array: ExprId, kept: Vec<Word> },
@@ -429,7 +433,7 @@ pub enum Created {
     /// when `bounded` by [`Config::reentry_depth`], as the path's own choice, or at the call
     /// depth limit, where the call would fail.
     Reentry {
-        call: Option<(String, Vec<Byte>)>,
+        call: Option<(Rc<str>, Rc<[Byte]>)>,
         bounded: bool,
     },
     /// What `snapshotStorage` returned, which the replay takes from the model.

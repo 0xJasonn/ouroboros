@@ -1238,8 +1238,10 @@ impl Machine {
         bytes: Vec<Byte>,
     ) -> Result<(), Exit> {
         let returned = encode_bytes(&bytes);
-        self.created
-            .push_back(Created::Calldata { signature, bytes });
+        self.created.push_back(Created::Calldata {
+            signature: signature.into(),
+            bytes: bytes.into(),
+        });
         self.cheat_return(pool, ret, returned, true)?;
         self.frame.index += 1;
         Ok(())
@@ -1340,7 +1342,7 @@ impl Machine {
         let call = call.filter(|_| self.callers.len() < CALL_DEPTH_LIMIT);
         let bytes = call.as_ref().map(|(_, bytes)| bytes.clone());
         self.created.push_back(Created::Reentry {
-            call,
+            call: call.map(|(signature, bytes)| (signature.into(), bytes.into())),
             bounded: false,
         });
         let program = self.world.code.get(&self.frame.call.account).map(Rc::clone);

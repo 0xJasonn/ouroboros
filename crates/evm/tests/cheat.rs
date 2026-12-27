@@ -1230,7 +1230,7 @@ fn picked(path: &Path) -> Vec<&str> {
         .created()
         .iter()
         .map(|created| match created {
-            Created::Calldata { signature, .. } => signature.as_str(),
+            Created::Calldata { signature, .. } => &**signature,
             Created::Var(_)
             | Created::Bytes { .. }
             | Created::Storage { .. }
@@ -1593,7 +1593,7 @@ fn execute_from_here_returns_at_once_at_the_call_depth_limit() {
             else {
                 panic!("one unbounded reentry, got {:?}", path.state.created());
             };
-            call.as_ref().map(|(signature, _)| signature.as_str())
+            call.as_ref().map(|(signature, _)| &**signature)
         })
         .collect();
     // The path that chose hit() records no call, since none could start.

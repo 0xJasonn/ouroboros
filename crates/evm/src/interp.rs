@@ -1574,13 +1574,13 @@ pub fn explore_tx_until(
                     condition: None,
                 });
                 let count = choices.len();
-                // Only a path's first call, `setUp`'s included: a sequence of calls would leave
+                // Only a path's first call in the transaction: a sequence of calls would leave
                 // as many paths waiting as it has orders. A path from an aimed or late group
                 // stays there, or its turns would be the plain ones'.
                 let split = !execute
                     && lane.function.is_empty()
                     && matches!(lane.group.kind, Kind::Plain)
-                    && !(machine.created.iter())
+                    && !(machine.created.iter().skip(machine.tx.made))
                         .any(|created| matches!(created, Created::Calldata { .. }));
                 for (index, choice) in choices.into_iter().chain(stays).enumerate() {
                     let side = match choice.condition {
@@ -1922,6 +1922,8 @@ struct Block {
 /// The state calls change, and a failed call restores.
 #[derive(Clone, PartialEq, Eq)]
 struct World {
+    /// How many values the transactions before made: [`Machine::created`] goes on from theirs.
+    made: usize,
     /// Every account that exists, with its code, which may be empty.
     code: OrdMap<Address, Rc<Program>>,
     storage: OrdMap<Address, Storage>,
@@ -2393,6 +2395,7 @@ fn starting_witness(pool: &ExprPool, tx: &TxInput, call: &Call, witness: &mut Mo
             calldata: Calldata::Symbolic { max_size },
         },
         CallInput::Symbolic { bytes: _, size },
+        made: state.created.len(),
     ) = (&tx.to, &call.calldata)
         && let Node::Var(var) = pool.node(*size)
     {

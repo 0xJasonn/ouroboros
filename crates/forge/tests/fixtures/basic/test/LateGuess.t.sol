@@ -60,14 +60,14 @@ contract CrowdedFirst {
     uint256 public total;
     bool public broken;
 
-    function crowd(uint256 bits) external {
+    function crowd(uint256 bits) external virtual {
         for (uint256 i = 0; i < 64; i++) {
             if (bits >> i & 1 == 1) total += i;
         }
     }
 
     /// Needs both sides of a branch, so a search that has run out of paths misses it.
-    function spot(uint256 bits) external {
+    function spot(uint256 bits) external virtual {
         uint256 seen = 1;
         for (uint256 i = 0; i < 4; i++) {
             if (bits >> i & 1 == 1) {
@@ -117,5 +117,67 @@ contract EarlyBatchInvariantTest {
 
     function invariant_holds() public view {
         assert(!paths.broken());
+    }
+}
+
+/// As `CrowdedFirst`, but `spot` needs a call before it.
+contract CrowdedSecond is CrowdedFirst {
+    bool public opened;
+
+    function open() external {
+        opened = true;
+    }
+
+    /// Leaves no states for the next call to start from.
+    function crowd(uint256 bits) external override {
+        for (uint256 i = 0; i < 64; i++) {
+            if (bits >> i & 1 == 1) total += i;
+        }
+        revert();
+    }
+
+    /// Named to come after `crowd`, and to need both sides of a branch.
+    function spotOpened(uint256 bits) external {
+        require(opened);
+        uint256 seen = 1;
+        for (uint256 i = 0; i < 4; i++) {
+            if (bits >> i & 1 == 1) {
+                total++;
+                seen = seen * 2 + 1;
+            } else {
+                seen = seen * 2;
+            }
+        }
+        if (seen == 21) broken = true;
+    }
+
+    function spot(uint256) external pure override {}
+}
+
+contract CrowdCaller is Cheats {
+    CrowdedSecond immutable target;
+
+    constructor(CrowdedSecond called) {
+        target = called;
+    }
+
+    function transact() external {
+        (bool ok,) = address(target).call(svm.createCalldata("CrowdedSecond"));
+        require(ok);
+    }
+}
+
+contract FairSecondCallTest {
+    CrowdedSecond target = new CrowdedSecond();
+    CrowdCaller caller = new CrowdCaller(target);
+
+    function targetContracts() public view returns (address[] memory targets) {
+        targets = new address[](1);
+        targets[0] = address(caller);
+    }
+
+    /// FAIL: `open`, then `spotOpened`, which gets its turns while `crowd` goes on.
+    function invariant_not_broken() public view {
+        assert(!target.broken());
     }
 }

@@ -6731,6 +6731,21 @@ fn a_function_whose_paths_go_on_leaves_the_others_their_turns() {
 
 #[test]
 fn a_cheats_selector_may_be_one_of_a_few() {
+#[test]
+fn a_later_calls_functions_have_their_turns_too() {
+    let mut options = Options {
+        early_exit: true,
+        invariant_depth: 2,
+        ..Options::default()
+    };
+    options.config.path_limit = 8192;
+    options.config.loop_bound = None;
+    let contract = "FairSecondCallTest";
+    let results = run_fixture_with("basic", contract, contract, &options);
+    let found = verdict(&results, "invariant_not_broken()");
+    assert!(matches!(found, Verdict::Fail { .. }), "{results:?}");
+}
+
     let results = run_fixture("basic", "SymbolicSelectorTest");
     let test = "check_a_cheat_with_a_symbolic_selector_byte()";
     assert!(

@@ -1,23 +1,27 @@
 //! `--hunt`: the search for a failure instead of a proof. An invariant is searched in rounds
 //! that start over, each going to its full depth but giving every call only so much work and
 //! extending only so many states a depth, so one call whose paths don't run out can't keep the
-//! search from the sequences past it. Three series of rounds share the time, as a bug may lie
+//! search from the sequences past it. Four series of rounds share the time, as a bug may lie
 //! behind many paths of few calls or few paths of many:
 //!
-//! - the heavy ones, a quarter of it, stay at `--invariant-depth` and give each call four times
+//! - the heavy ones, a fifth of it, stay at `--invariant-depth` and give each call four times
 //!   the work of the one before;
-//! - the growing ones, half of it, follow one long sequence each, going on with a step it hasn't
+//! - the growing ones, two fifths, follow one long sequence each, going on with a step it hasn't
 //!   taken yet, by turns the one the hunt saw least and the one it followed least ([`Offered`]),
 //!   and try every function after each call. A call too many seldom hurts, as its arguments are
 //!   free, so three calls that must come before the one that fails need only come in their order,
 //!   one chance in six, however many functions there are. Only the step gone on from is asked
 //!   about, as most paths of a long call are ones no input reaches;
-//! - the deep ones, a quarter, try every short sequence they have room for, one call deeper each
+//! - the long ones, a fifth, search the first call for as long as an attack inside one
+//!   transaction may take, then every state it left briefly: Climber's takes the vault in one
+//!   call, after 107,000 steps, and what the vault holds in a second, after a few hundred. One
+//!   runs at a time, beside at least two workers on the other series;
+//! - the deep ones, a fifth, try every short sequence they have room for, one call deeper each
 //!   and with twice the work, so nobody has to know how many calls a bug takes.
 //!
-//! Each round also has its own time, or a single one whose queries are all hard would take the
-//! others' share before it can be weighed against them. It doubles with the series' rounds, but
-//! for the growing ones, which are samples: many orders of short calls find more than a few of
+//! Each round but the long ones also has its own time, or a single one whose queries are all hard
+//! would take the others' share before it can be weighed against them. It doubles with the series'
+//! rounds, but for the growing ones, which are samples: many orders of short calls find more than a few of
 //! long ones.
 //!
 //! Workers, each on a thread with expressions and solvers of its own, take rounds from one
@@ -41,6 +45,26 @@ use super::{Limit, Options, TestResult, Verdict, limits_text};
 
 /// How often a call's paths are taken up in a series' first round.
 const FIRST_WORK: u64 = 256;
+
+/// How often the first call's are in a long round, twice as often each round after.
+const LONG_WORK: u64 = 1 << 17;
+
+/// How often a later call's are in a long round.
+const LONG_LATER: u64 = 1024;
+
+/// How many states a depth extends in a long round.
+const LONG_STATES: usize = 64;
+
+/// The first long round's query limit, in milliseconds.
+const LONG_QUERY_MS: u64 = 4_000;
+
+/// How many parts of the memory a worker gets for a long round, whose one call leaves more paths
+/// waiting than any other's.
+const LONG_MEMORY: u64 = 2;
+
+/// How many workers a hunt needs for long rounds: with fewer, one would keep the other series
+/// from half their time or all of it.
+const LONG_WORKERS: usize = 3;
 
 /// How many states a depth extends in a series' first round. Each round after extends twice
 /// as many, and starts choosing from others than the last.
@@ -68,7 +92,7 @@ const FIRST_GROWING_WORK: u64 = 8192;
 /// mostly takes, as one cut short wasted its time. The next round is another series' anyway.
 const GROWING_TIME: Duration = Duration::from_secs(300);
 
-/// How much of the time the growing series gets for each part the others get: as much as both.
+/// How much of the time the growing series gets for each part each of the others gets.
 const GROWING_SHARE: u32 = 2;
 
 /// The first growing round's query limit. Its few long sequences reach states worth a longer
@@ -123,6 +147,8 @@ pub struct Round {
     memory: u64,
     /// How often a call's paths are taken up.
     work: u64,
+    /// The same for the calls after the first.
+    later: u64,
     /// How many states a depth extends.
     pub(super) states: usize,
     /// How many rounds of its series came before: where among a depth's states it starts
@@ -132,6 +158,10 @@ pub struct Round {
     query: u64,
     /// How many calls deeper than the options say.
     deeper: usize,
+    /// Whether the paths without a witness take turns ([`Config::hunt_unwitnessed`]). Only
+    /// where one call has the time: they cost the checker its exact stage, and in the other
+    /// rounds they kept Damn Vulnerable DeFi's Puppet from being found.
+    unwitnessed: bool,
     /// Whether each sequence goes on with a function it hasn't called yet.
     pub(super) grows: bool,
 }
@@ -145,6 +175,7 @@ impl Round {
             ends: (Instant::now().checked_add(time)).map_or(deadline, |ends| ends.min(deadline)),
             deadline,
             work: FIRST_WORK.saturating_mul(twice).saturating_mul(twice),
+            later: u64::MAX,
             states: FIRST_STATES.saturating_mul(usize::try_from(twice).unwrap_or(usize::MAX)),
             before,
             stop: Arc::default(),
@@ -152,6 +183,7 @@ impl Round {
             query: FIRST_QUERY_MS.saturating_mul(twice),
             deeper: 0,
             grows: false,
+            unwitnessed: false,
         }
     }
 
@@ -167,6 +199,7 @@ impl Round {
             } else {
                 GROWING_WORK.saturating_mul(u64::from(twice))
             },
+            later: u64::MAX,
             states: SEQUENCES,
             before,
             stop: Arc::default(),
@@ -174,7 +207,39 @@ impl Round {
             query: GROWING_QUERY_MS.saturating_mul(u64::from(twice)),
             deeper: LONGER,
             grows: true,
+            unwitnessed: false,
         }
+    }
+
+    /// The long series' round after `before` others of it. It may last until it is done, as one
+    /// cut short looked no further than a heavy one, but leaves a tenth of the hunt's last time
+    /// for the queries of the failing paths it found.
+    fn long(deadline: Instant, before: u32) -> Self {
+        let twice = 1_u64.checked_shl(before).unwrap_or(u64::MAX);
+        let left = deadline.saturating_duration_since(Instant::now());
+        Self {
+            ends: deadline.checked_sub(left / 10).unwrap_or(deadline),
+            work: LONG_WORK.saturating_mul(twice),
+            later: LONG_LATER,
+            states: LONG_STATES,
+            query: LONG_QUERY_MS.saturating_mul(twice),
+            unwitnessed: true,
+            ..Self::heavy(deadline, before)
+        }
+    }
+
+    /// How often the paths of the call at `depth` are taken up.
+    pub(super) fn work(&self, depth: usize) -> u64 {
+        if depth > 1 {
+            self.check_work()
+        } else {
+            self.work
+        }
+    }
+
+    /// How often those of a check on a state are, an invariant's own call.
+    pub(super) fn check_work(&self) -> u64 {
+        self.later.min(self.work)
     }
 
     /// The deep series' round after `before` others of it.
@@ -220,6 +285,7 @@ impl Round {
         Options {
             config: Config {
                 hunt: Some(self.work),
+                hunt_unwitnessed: self.unwitnessed,
                 ..options.config
             },
             invariant_depth: options.invariant_depth.saturating_add(self.deeper),
@@ -233,6 +299,8 @@ impl Round {
 /// One series of rounds, and what it had so far.
 struct Series {
     round: fn(Instant, u32) -> Round,
+    /// Whether they are the long ones, of which one runs at a time.
+    long: bool,
     /// How much of the time it gets for each part the others get.
     share: u32,
     spent: Duration,
@@ -262,6 +330,7 @@ pub(super) fn check(options: &Options) -> Options {
         ends,
         deadline: ends,
         work: u64::MAX,
+        later: u64::MAX,
         states: usize::MAX,
         before: 0,
         stop: Arc::default(),
@@ -269,6 +338,7 @@ pub(super) fn check(options: &Options) -> Options {
         query: u64::try_from(time.as_millis()).unwrap_or(u64::MAX),
         deeper: 0,
         grows: false,
+        unwitnessed: true,
     };
     round.applied(Options {
         round: Some(round.clone()),
@@ -280,14 +350,14 @@ pub(super) fn check(options: &Options) -> Options {
 pub(super) struct Hunt {
     deadline: Instant,
     stop: Arc<AtomicBool>,
-    /// What each worker's thread may hold, in bytes.
+    /// What a worker's thread may hold, in bytes, and [`LONG_MEMORY`] times that in a long round.
     memory: u64,
     offered: Offered,
     schedule: Mutex<Schedule>,
 }
 
 struct Schedule {
-    series: [Series; 3],
+    series: Vec<Series>,
     rounds: u32,
     /// A round's results, the one's that ended the hunt if one did.
     results: Vec<TestResult>,
@@ -297,23 +367,34 @@ struct Schedule {
 }
 
 impl Hunt {
-    pub(super) fn new(time: Duration, memory: u64) -> Self {
+    /// A hunt of `time` by `workers`, which may hold `memory` bytes together.
+    pub(super) fn new(time: Duration, memory: u64, workers: usize) -> Self {
+        let long = workers >= LONG_WORKERS;
         let series = [
-            (Round::heavy as fn(Instant, u32) -> Round, 1),
-            (Round::growing, GROWING_SHARE),
-            (Round::deep, 1),
+            (Round::heavy as fn(Instant, u32) -> Round, 1, false),
+            (Round::growing, GROWING_SHARE, false),
+            (Round::long, 1, true),
+            (Round::deep, 1, false),
         ]
-        .map(|(round, share)| Series {
+        .into_iter()
+        .filter(|&(_, _, is_long)| long || !is_long)
+        .map(|(round, share, long)| Series {
             round,
+            long,
             share,
             spent: Duration::ZERO,
             rounds: 0,
             running: Vec::new(),
-        });
+        })
+        .collect();
+        let more = if long { LONG_MEMORY - 1 } else { 0 };
+        let parts = u64::try_from(workers)
+            .unwrap_or(u64::MAX)
+            .saturating_add(more);
         Self {
             deadline: Instant::now() + time,
             stop: Arc::default(),
-            memory,
+            memory: memory / parts.max(1),
             offered: Offered::default(),
             schedule: Mutex::new(Schedule {
                 series,
@@ -342,16 +423,18 @@ impl Hunt {
                 let mut schedule = self.schedule();
                 schedule.rounds += 1;
                 let number = schedule.rounds;
-                let next = schedule.series.iter_mut().enumerate();
-                let Some((index, next)) = next.min_by_key(|(_, series)| series.had()) else {
-                    unreachable!("there are three series")
+                let Some((index, next)) = schedule.next() else {
+                    unreachable!("all the series but the long one always have a round")
                 };
+                let round = (next.round)(self.deadline, next.rounds);
+                let parts = if next.long { LONG_MEMORY } else { 1 };
                 let round = Round {
                     stop: Arc::clone(&self.stop),
                     // On top of what the thread held before the round, which another round
                     // would find there as well.
-                    memory: self.memory.saturating_add(crate::memory::held()),
-                    ..(next.round)(self.deadline, next.rounds)
+                    memory: (self.memory.saturating_mul(parts))
+                        .saturating_add(crate::memory::held()),
+                    ..round
                 };
                 next.rounds += 1;
                 next.running.push(started);
@@ -361,8 +444,13 @@ impl Hunt {
             super::progress::name_thread(&format!("round {number}: "));
             if options.verbosity >= 1 {
                 super::progress::event(&format!(
-                    "up to {} steps a call, {} states a depth, {} ms a query, {} calls deeper",
-                    round.work, round.states, round.query, round.deeper
+                    "up to {} steps a call ({} past the first), {} states a depth, {} ms a query, \
+                     {} calls deeper",
+                    round.work,
+                    round.work(2),
+                    round.states,
+                    round.query,
+                    round.deeper
                 ));
             }
             // A round shares nothing with the last but the states it starts from, so what it
@@ -417,6 +505,13 @@ impl Hunt {
 }
 
 impl Schedule {
+    /// The series that had least of its share, with its index.
+    fn next(&mut self) -> Option<(usize, &mut Series)> {
+        (self.series.iter_mut().enumerate())
+            .filter(|(_, series)| !series.long || series.running.is_empty())
+            .min_by_key(|(_, series)| series.had())
+    }
+
     fn take(&mut self, results: Vec<TestResult>, ends: bool) {
         for (index, result) in results.iter().enumerate() {
             match self.worst.get_mut(index) {
@@ -543,18 +638,69 @@ mod tests {
 
     #[test]
     fn workers_that_start_together_take_different_series() {
-        let hunt = Hunt::new(Duration::from_secs(60), u64::MAX);
-        let mut schedule = hunt.schedule();
-        let mut taken = Vec::new();
-        for _ in 0..4 {
-            let (index, next) = (schedule.series.iter_mut().enumerate())
-                .min_by_key(|(_, series)| series.had())
-                .unwrap();
-            next.running.push(Instant::now());
-            taken.push(index);
-        }
-        // The growing series, which has half the time, twice.
-        assert_eq!(taken, [0, 1, 2, 1]);
+        let taken = |workers, rounds| -> Vec<usize> {
+            let hunt = Hunt::new(Duration::from_secs(60), u64::MAX, workers);
+            let mut schedule = hunt.schedule();
+            (0..rounds)
+                .map(|_| {
+                    let (index, next) = schedule.next().unwrap();
+                    next.running.push(Instant::now());
+                    index
+                })
+                .collect()
+        };
+        // Each series, and then the growing one, which has twice a share, again.
+        assert_eq!(taken(4, 5), [0, 1, 2, 3, 1]);
+        // A second long round waits for the first.
+        assert_eq!(taken(4, 20).iter().filter(|&&index| index == 2).count(), 1);
+        // Two workers do without: heavy, growing and deep.
+        assert_eq!(taken(2, 4), [0, 1, 2, 1]);
+    }
+
+    #[test]
+    fn a_long_round_leaves_time_for_its_queries() {
+        let deadline = Instant::now() + Duration::from_secs(100);
+        let round = Round::long(deadline, 0);
+        let left = deadline - round.ends;
+        assert!(left > Duration::from_secs(9) && left <= Duration::from_secs(10));
+        // One that starts when the time is up.
+        let late = Round::long(Instant::now(), 0);
+        assert_eq!(late.ends, late.deadline);
+    }
+
+    #[test]
+    fn only_a_long_round_spends_on_its_first_call_and_gives_unwitnessed_paths_turns() {
+        // Three workers' parts, and one more for the long round.
+        let hunt = Hunt::new(Duration::from_secs(60), 4 << 40, 3);
+        let mut seen = Vec::new();
+        let ended = hunt.work(&ExprPool::new(), &Options::default(), |_, options| {
+            let round = options.round.as_ref().unwrap();
+            seen.push((
+                round.work(1),
+                round.work(2),
+                round.applied(options.clone()).config.hunt_unwitnessed,
+                // Each has what the thread held already on top.
+                round.memory >> 40,
+            ));
+            if seen.len() == 4 {
+                hunt.stop.store(true, Ordering::Relaxed);
+            }
+            Ok(result(Verdict::Bounded {
+                paths: 1,
+                limits: vec![Limit::Hunt],
+            }))
+        });
+        assert!(ended.is_ok());
+        seen.sort_unstable();
+        assert_eq!(
+            seen,
+            [
+                (FIRST_WORK, FIRST_WORK, false, 1),
+                (FIRST_WORK, FIRST_WORK, false, 1),
+                (FIRST_GROWING_WORK, FIRST_GROWING_WORK, false, 1),
+                (LONG_WORK, LONG_LATER, true, LONG_MEMORY),
+            ]
+        );
     }
 
     fn result(verdict: Verdict) -> Vec<TestResult> {
@@ -577,7 +723,7 @@ mod tests {
     /// out.
     fn hunted(rounds: Vec<Verdict>) -> (usize, Verdict) {
         let mut rounds = rounds.into_iter();
-        let hunt = Hunt::new(Duration::from_millis(50), u64::MAX);
+        let hunt = Hunt::new(Duration::from_millis(50), u64::MAX, 1);
         let mut ran = 0;
         let ended = hunt.work(&ExprPool::new(), &Options::default(), |_, _| {
             ran += 1;
@@ -626,7 +772,7 @@ mod tests {
 
     #[test]
     fn a_failure_found_after_another_worker_ended_the_hunt_is_its_result() {
-        let hunt = Hunt::new(Duration::from_secs(60), u64::MAX);
+        let hunt = Hunt::new(Duration::from_secs(60), u64::MAX, 2);
         let ended = hunt.work(&ExprPool::new(), &Options::default(), |_, _| {
             // The other worker's round, over while this one's still ran.
             hunt.schedule()

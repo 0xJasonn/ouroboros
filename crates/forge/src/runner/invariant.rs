@@ -1327,6 +1327,11 @@ fn check_calls(
         // `run_invariants` reports a function whose calldata can't be built.
         return Ok(());
     };
+    let config = ouroboros_evm::Config {
+        hunt: (options.round.as_ref())
+            .map_or(options.config.hunt, |round| Some(round.check_work())),
+        ..options.config
+    };
     // Every node's call first, so the solver works on their queries while the rest run.
     let mut called = Vec::new();
     for call in built.calls {
@@ -1339,7 +1344,7 @@ fn check_calls(
             let Some(node) = search.nodes.get(index) else {
                 continue;
             };
-            let exploration = explore_tx(pool, &node.state, &tx, &options.config, host);
+            let exploration = explore_tx(pool, &node.state, &tx, &config, host);
             super::coverage::record(pool, &exploration.paths, options.asker())?;
             super::flamegraph::record(
                 context.index,
@@ -1648,6 +1653,10 @@ fn extend(
     let mut complete = true;
     let parents = level.len();
     let sender_pool = sender_pool(filters);
+    let config = ouroboros_evm::Config {
+        hunt: (options.round.as_ref()).map_or(options.config.hunt, |round| Some(round.work(depth))),
+        ..options.config
+    };
     'parents: for (built, (parent, mut start)) in level.into_iter().enumerate() {
         start.assume(pool, allowed, std::slice::from_ref(&guess));
         let addresses = AddressPool::of(&start, &sender_pool);
@@ -1812,7 +1821,7 @@ fn extend(
                     pool,
                     from,
                     &tx,
-                    &options.config,
+                    &config,
                     context.host,
                     &mut |pool, paths| {
                         if let Some(round) = &options.round

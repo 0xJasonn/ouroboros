@@ -99,7 +99,7 @@ pub struct Options {
     pub round: Option<hunt::Round>,
     /// How many searches a hunt runs at once.
     pub hunt_workers: usize,
-    /// How many bytes each of them may hold before its round ends.
+    /// How many bytes they may hold together, each its part before its round ends.
     pub hunt_memory: u64,
     /// What the hunt's growing rounds could go on with so far.
     pub offered: hunt::Offered,
@@ -1808,8 +1808,8 @@ fn hunted_invariants(
     let Some(time) = options.hunt else {
         return run(pool, options, starts);
     };
-    let workers = options.hunt_workers;
-    let hunt = hunt::Hunt::new(time, options.hunt_memory);
+    let workers = again.map_or(1, |_| options.hunt_workers);
+    let hunt = hunt::Hunt::new(time, options.hunt_memory, workers);
     let Some(again) = again.filter(|_| workers > 1) else {
         hunt.work(pool, options, |pool, options| run(pool, options, starts))?;
         return Ok(hunt.results());

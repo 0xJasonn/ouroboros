@@ -151,10 +151,14 @@ pub struct Config {
     /// stage never runs on a side the search ends before.
     pub defer_unwitnessed: bool,
     /// Searches for a failure rather than for every path: at most this many times a path is
-    /// taken up, after which those waiting are dropped ([`Exploration::dropped`]). Each path
-    /// is followed to its end, and the next starts in turn from the newest fork, the oldest,
-    /// and the one at the code started from least.
+    /// taken up, after which those waiting are dropped ([`Exploration::dropped`]). A path is
+    /// followed until one ends, itself or a side it left, and the next starts in turn from the
+    /// newest fork, the oldest, and the one at the code started from least.
     pub hunt: Option<u64>,
+    /// Whether one start of a hunt in four takes the path that `defer_unwitnessed` has kept
+    /// waiting longest. They cost the exact stage, but in a hunt the others rarely run out, and
+    /// the path that breaks a rule is often one of these.
+    pub hunt_unwitnessed: bool,
 }
 
 impl Config {
@@ -190,6 +194,7 @@ impl Default for Config {
             defer_unwitnessed: true,
             wraps: None,
             hunt: None,
+            hunt_unwitnessed: false,
         }
     }
 }
@@ -1393,7 +1398,7 @@ pub fn explore_tx_until(
     loop {
         lane.cost += 1 + (pool.len() - built) as u64;
         built = pool.len();
-        // A hunt follows a path to its end before another function or group has its turn.
+        // A hunt follows a path until one ends before another function or group has its turn.
         let started = hunt.ended != paths.len() + hunt.lost || lane.group.is_empty();
         if config.hunt.is_none() || started {
             lanes.turn(&mut lane);
@@ -1401,7 +1406,7 @@ pub fn explore_tx_until(
         }
         let next = if config.hunt.is_some() && started {
             hunt.ended = paths.len() + hunt.lost;
-            hunt.start(&mut lane.group)
+            hunt.start(&mut lane.group, config)
         } else {
             lane.group.next()
         };
@@ -1413,7 +1418,14 @@ pub fn explore_tx_until(
             break;
         }
         hunt.taken += 1;
-        if config.defer_unwitnessed && machine.witness.is_none() && !lane.group.pending.is_empty() {
+        // The path a hunt starts runs even without a witness, and one that was parked isn't
+        // parked again at each fork further on.
+        let waited = config.hunt.is_some() && config.hunt_unwitnessed && (started || hunt.parked);
+        if !waited
+            && config.defer_unwitnessed
+            && machine.witness.is_none()
+            && !lane.group.pending.is_empty()
+        {
             lane.group.parked.push(machine);
             continue;
         }
@@ -3270,7 +3282,7 @@ struct Group {
     pending: Vec<Machine>,
     /// Paths whose last side the branch checker left without a witness wait until every
     /// path of the group with one has run: as forge --symbolic parks its hard branches, the
-    /// cheap paths first.
+    /// cheap paths first. A hunt may give them turns before that ([`Config::hunt_unwitnessed`]).
     parked: Vec<Machine>,
     /// What following it has cost, in steps weighed by the symbolic memory they ran on and
     /// counted from the start of the group it split from. Counted, not timed, so that every
@@ -3475,16 +3487,24 @@ struct Hunt {
     /// Paths found to have no input, which end without being listed.
     lost: usize,
     starts: usize,
-    /// How often a path was started at each `JUMPI`'s sides.
+    /// Whether the start last made took a parked path before its group ran out of others.
+    parked: bool,
+    /// How often a path was started at each `JUMPI`'s sides, but for those that `parked` tells.
     from: FxHashMap<(Address, usize), u32>,
 }
 
 impl Hunt {
-    /// The path to start: the newest, the oldest or the one where fewest were started.
-    fn start(&mut self, group: &mut Group) -> Option<Machine> {
+    /// The path to start: the newest, the oldest, the one where fewest were started, or the
+    /// one parked longest.
+    fn start(&mut self, group: &mut Group, config: &Config) -> Option<Machine> {
         let at = |machine: &Machine| (machine.frame.call.code, machine.frame.index);
         let newest = group.pending.len().checked_sub(1);
         self.starts += 1;
+        self.parked =
+            config.hunt_unwitnessed && self.starts.is_multiple_of(4) && !group.parked.is_empty();
+        if self.parked {
+            return Some(group.parked.remove(0));
+        }
         let chosen = match self.starts % 3 {
             0 => newest,
             1 => newest.map(|_| 0),

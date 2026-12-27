@@ -1106,9 +1106,7 @@ fn run() -> Result<bool, String> {
         hunt: args.hunt,
         hunt_workers,
         // The half the solvers don't have.
-        hunt_memory: machine_mb.map_or(u64::MAX, |mb| {
-            (mb << 20) / 2 / u64::try_from(hunt_workers).unwrap_or(u64::MAX)
-        }),
+        hunt_memory: machine_mb.map_or(u64::MAX, |mb| (mb << 20) / 2),
         solver: defaults
             .solver
             .with_memory_limit_mb(memory)

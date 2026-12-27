@@ -80,6 +80,10 @@ reason in its commit.
   a sequence of calls would leave as many paths waiting as it has orders. What `stop` builds isn't
   charged, since it depends on when the solvers answer, nor is the calldata of all the functions a
   path picks from, or those of the contract that comes last would start behind the rest.
+- **A hunt can give parked paths turns** (`Config::hunt_unwitnessed`). Paths left without a witness
+  wait for every other path of their group, which in a hunt rarely ends, and the path that breaks a
+  rule is often one of them. So one start in four takes the path parked longest, which isn't parked
+  again. Each costs the exact stage, so only `--hunt`'s long rounds and single checks do it.
 - **A picked call is built when its path runs** (`Pick`). A pick can leave thousands of paths
   waiting, so a waiting path holds which call it took, not that call's calldata or frame.
 - **Paths share the calls a host offers.** Paths of one transaction that reach `createCalldata` or

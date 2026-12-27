@@ -1818,6 +1818,11 @@ impl ExprPool {
         self.chosen_preimages = true;
     }
 
+    /// Whether [`ExprPool::allow_chosen_preimages`] was called.
+    pub fn chosen_preimages(&self) -> bool {
+        self.chosen_preimages
+    }
+
     /// `a == b` as the program tests it, with an EVM `EQ` or `ISZERO`: [`ExprPool::eq`],
     /// false where it compares a whole hash with a constant no input the pool knows hashes
     /// to, unless [`ExprPool::allow_chosen_preimages`]. Only for the program's own tests:

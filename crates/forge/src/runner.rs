@@ -4,7 +4,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use alloy_json_abi::{Function, JsonAbi, StateMutability};
@@ -52,6 +52,7 @@ pub mod coverage;
 pub mod domain;
 pub mod dump;
 pub mod flamegraph;
+mod hunt;
 mod invariant;
 mod optimize;
 pub(crate) mod raise;
@@ -91,6 +92,17 @@ pub struct Options {
     /// implies `early_exit`. Which failure, and the counts beside it, may differ between
     /// runs.
     pub early_exit_fastest: bool,
+    /// `--hunt`: how long each check test, and a contract's invariants together, are searched
+    /// for a failure, leaving paths out rather than following every one.
+    pub hunt: Option<Duration>,
+    /// What the hunt's current round may do.
+    pub round: Option<hunt::Round>,
+    /// How many searches a hunt runs at once.
+    pub hunt_workers: usize,
+    /// How many bytes each of them may hold before its round ends.
+    pub hunt_memory: u64,
+    /// What the hunt's growing rounds could go on with so far.
+    pub offered: hunt::Offered,
     /// Whether a check test judges its failing paths in search order and reports the first
     /// one that fails, the same every run. Otherwise it judges each as its query's answer
     /// comes in, and the first confirmed failure ends the test: a hard query on an early
@@ -165,6 +177,8 @@ pub(crate) struct Asker<'a> {
     pub(crate) verbosity: u8,
     /// [`Options::fork`], whose slots a witness that reads unfetched ones is checked at.
     pub(crate) fork: Option<&'a ouroboros_fork::Fork>,
+    /// Under `--hunt`, what ends it: a query asked past its time is unknown at once.
+    pub(crate) round: Option<&'a hunt::Round>,
 }
 
 /// How long a final query takes before `-v` shows it.
@@ -223,6 +237,7 @@ impl Options {
             in_house: self.config.branch_budget.exact,
             verbosity: self.verbosity,
             fork: self.fork.as_deref(),
+            round: self.round.as_ref(),
         }
     }
 
@@ -382,6 +397,10 @@ pub fn show(verdict: &Verdict) -> (&'static str, String) {
             "NO_FAILURE",
             format!("(no failure in {calls} calls, {states} states kept, seed {seed})"),
         ),
+        Verdict::NotFound { rounds, left } => (
+            "NOT_FOUND",
+            format!("no failure in {rounds} rounds, which proves nothing: {left}"),
+        ),
         Verdict::Rounding { above, below } => {
             let way = |rounded: &Option<Rounded>, word: &str| match rounded {
                 Some(rounded) => format!("up to {} {word}", rounded.error.trim_start_matches('-')),
@@ -430,6 +449,7 @@ fn limits_text(limits: &[Limit]) -> String {
             Limit::Reentry(depth) => parts.push(format!(
                 "svm.executeFromHere only {depth} deep (--reentry-depth)"
             )),
+            Limit::Hunt => parts.push(String::from("left paths or states out")),
             Limit::ForkStorage => parts.push(String::from(
                 "only states inputs reach on the fork's real storage",
             )),
@@ -537,6 +557,11 @@ impl Default for Options {
             refinements: 8,
             early_exit: false,
             early_exit_fastest: false,
+            hunt: None,
+            round: None,
+            hunt_workers: 1,
+            hunt_memory: u64::MAX,
+            offered: hunt::Offered::default(),
             deterministic: false,
             profit: false,
             profit_threshold: U256::ZERO,
@@ -597,6 +622,9 @@ pub enum Verdict {
         states: usize,
         seed: u64,
     },
+    /// `--hunt` found no failure in this many rounds, and what it knows it left out. It proves
+    /// nothing.
+    NotFound { rounds: u32, left: String },
     /// An `optimize…` test's largest return value found, and the inputs that return it,
     /// replayed. With `open: None` it is the largest any input returns: every path was
     /// bounded by it. Otherwise why it may not be.
@@ -665,6 +693,8 @@ pub enum Limit {
     /// constraints. A state that some other input reaches through the chain's storage
     /// wasn't searched from.
     ForkStorage,
+    /// `--hunt` left paths or states out: it looks for a failure and proves nothing.
+    Hunt,
 }
 
 /// The limits, as a verdict lists them: loops by pc, then calls given gas by pc, then
@@ -681,6 +711,7 @@ pub(crate) fn ordered(limits: impl IntoIterator<Item = Limit>) -> Vec<Limit> {
     );
     let mut harness = BTreeSet::new();
     let mut fork_storage = false;
+    let mut hunted = false;
     let mut forgery = false;
     for limit in limits {
         match limit {
@@ -704,6 +735,7 @@ pub(crate) fn ordered(limits: impl IntoIterator<Item = Limit>) -> Vec<Limit> {
             Limit::Depth(at) => depth = Some(at),
             Limit::Reentry(at) => reentry = Some(at),
             Limit::ForkStorage => fork_storage = true,
+            Limit::Hunt => hunted = true,
             Limit::Forgery => forgery = true,
         }
     }
@@ -721,6 +753,7 @@ pub(crate) fn ordered(limits: impl IntoIterator<Item = Limit>) -> Vec<Limit> {
         )
         .chain(reentry.map(Limit::Reentry))
         .chain(fork_storage.then_some(Limit::ForkStorage))
+        .chain(hunted.then_some(Limit::Hunt))
         .chain(depth.map(Limit::Depth))
         .collect()
 }
@@ -776,6 +809,8 @@ struct Artifacts<'a> {
     /// In an invariant search, its senders: `executeFromHere` then draws address
     /// arguments from the [`harness::AddressPool`], as the target calls do.
     senders: RefCell<Option<Vec<Address>>>,
+    /// In a hunt, the functions `createCalldata` also puts calls of in `bytes` arguments.
+    inner: Vec<Function>,
     /// [`ouroboros_evm::Host::fork`].
     fork: Option<&'a Arc<ouroboros_fork::Fork>>,
     /// [`ouroboros_evm::Host::harness`]: the test contract and its reserved selectors.
@@ -791,6 +826,7 @@ impl<'a> Artifacts<'a> {
             env,
             offered: RefCell::new(Vec::new()),
             senders: RefCell::new(None),
+            inner: Vec::new(),
             fork: None,
             harness: None,
         }
@@ -811,6 +847,37 @@ impl<'a> Artifacts<'a> {
             .collect();
         Self {
             harness: Some((address, reserved)),
+            ..self
+        }
+    }
+
+    /// For a hunt from `starts`: the functions that take a list or bytes of every contract there
+    /// but the test contract, view ones left out. Free bytes hold a call of any other as well.
+    fn with_inner(self, starts: &[State], test: Address, options: &Options) -> Self {
+        // A growing round needs its few steps to be ones that act: a call inside bytes that
+        // nobody runs is the same step as the call around it.
+        if options.hunt.is_none() || options.round.as_ref().is_some_and(|round| round.grows) {
+            return self;
+        }
+        let mut inner: BTreeMap<[u8; 4], Function> = BTreeMap::new();
+        for (address, code) in starts.iter().flat_map(State::accounts) {
+            if address == test || code.is_empty() {
+                continue;
+            }
+            for artifact in self.index.deployed_as(code) {
+                for function in artifact.abi.functions() {
+                    let view = matches!(
+                        function.state_mutability,
+                        StateMutability::View | StateMutability::Pure
+                    );
+                    if !view && abi::is_dynamic(function) {
+                        (inner.entry(function.selector().0)).or_insert_with(|| function.clone());
+                    }
+                }
+            }
+        }
+        Self {
+            inner: inner.into_values().collect(),
             ..self
         }
     }
@@ -921,7 +988,7 @@ impl ouroboros_evm::Host for Artifacts<'_> {
             })),
             CalldataTarget::Code(_) | CalldataTarget::Name { .. } => For::CreateCalldata,
         };
-        let (choices, limits) = calldata_choices(
+        let (mut choices, limits) = calldata_choices(
             pool,
             (abi, source),
             contract,
@@ -931,6 +998,25 @@ impl ouroboros_evm::Host for Artifacts<'_> {
             prefix,
         )?;
         self.offered.borrow_mut().extend(limits);
+        if !self.inner.is_empty() && !matches!(target, CalldataTarget::Handler { .. }) {
+            for function in abi.functions() {
+                let view = matches!(
+                    function.state_mutability,
+                    StateMutability::View | StateMutability::Pure
+                );
+                if view && !include_view {
+                    continue;
+                }
+                let prefix = format!("{prefix}nested_");
+                let calls = abi::nested(pool, function, &self.inner, self.lengths, &prefix)
+                    .map_err(|error| format!("{}: {error}", function.signature()))?;
+                choices.extend(calls.into_iter().map(|(inside, bytes)| CalldataChoice {
+                    signature: format!("{} of {inside}", function.signature()),
+                    bytes,
+                    condition: None,
+                }));
+            }
+        }
         Ok(choices)
     }
 
@@ -1363,8 +1449,8 @@ pub fn run_target_reporting(
 ) -> Result<(), SolverError> {
     seed_preimages(pool, index, artifact);
     let starts = Ok((TEST_CONTRACT, vec![state], Vec::new()));
-    for mut result in invariant::run_invariants(pool, index, artifact, options, &starts)? {
-        result.verdict = with_forgery(pool, result.verdict);
+    // A `--target` run's state came from the chain, by calls no other worker repeats.
+    for result in hunted_invariants(pool, index, artifact, options, &starts, None)? {
         report(result, None);
     }
     Ok(())
@@ -1641,13 +1727,25 @@ pub fn run_contract_reporting(
                         } else if optimize::is_optimize(function) {
                             optimize::optimize(pool, &test, states, limits, options)?
                         } else {
-                            match (options.sample > 0)
+                            let sampled = (options.sample > 0)
                                 .then(|| sample::sample(&test, options))
-                                .flatten()
-                            {
-                                Some(found) => found,
-                                None => {
-                                    run_test(pool, &test, states, limits, options, &mut model_from)?
+                                .flatten();
+                            if let Some(found) = sampled {
+                                found
+                            } else {
+                                let hunted = hunt::check(options);
+                                let verdict = run_test(
+                                    pool,
+                                    &test,
+                                    states,
+                                    limits,
+                                    &hunted,
+                                    &mut model_from,
+                                )?;
+                                if options.hunt.is_some() {
+                                    hunt::not_found(verdict, 1)
+                                } else {
+                                    verdict
                                 }
                             }
                         }
@@ -1676,12 +1774,105 @@ pub fn run_contract_reporting(
         report(result, Some(started.elapsed()));
     }
     pool.signers_mut().clone_from(&signers);
-    for mut result in invariant::run_invariants(pool, index, artifact, options, &starts)? {
-        result.verdict = with_forgery(pool, result.verdict);
+    let again = |pool: &mut ExprPool| {
+        seed_preimages(pool, index, artifact);
+        test_options(artifact, options, "setUp()")
+            .and_then(|options| set_up(pool, artifact, index, &options))
+    };
+    for result in hunted_invariants(pool, index, artifact, options, &starts, Some(&again))? {
         report(result, None);
     }
     Ok(())
 }
+
+/// The invariants' results, in rounds under `--hunt`, by as many workers as
+/// [`Options::hunt_workers`] says if `again` can build what `starts` holds in a pool of its own.
+fn hunted_invariants(
+    pool: &mut ExprPool,
+    index: &Index,
+    artifact: &Artifact,
+    options: &Options,
+    starts: &Starts,
+    again: Option<&(dyn Fn(&mut ExprPool) -> Starts + Sync)>,
+) -> Result<Vec<TestResult>, SolverError> {
+    let run = |pool: &mut ExprPool, options: &Options, starts: &Starts| {
+        let results = invariant::run_invariants(pool, index, artifact, options, starts)?;
+        Ok(results
+            .into_iter()
+            .map(|result| TestResult {
+                verdict: with_forgery(pool, result.verdict),
+                ..result
+            })
+            .collect())
+    };
+    let Some(time) = options.hunt else {
+        return run(pool, options, starts);
+    };
+    let workers = options.hunt_workers;
+    let hunt = hunt::Hunt::new(time, options.hunt_memory);
+    let Some(again) = again.filter(|_| workers > 1) else {
+        hunt.work(pool, options, |pool, options| run(pool, options, starts))?;
+        return Ok(hunt.results());
+    };
+    let warnings = Mutex::new(BTreeSet::new());
+    let chosen_preimages = pool.chosen_preimages();
+    let work = |pool: &ExprPool, starts: &Starts| {
+        // Its own solvers, as ending a round gives up the queries it asked ahead.
+        let options = Options {
+            solver: options.solver.split(workers),
+            ..options.clone()
+        };
+        let ended = hunt.work(pool, &options, |pool, options| run(pool, options, starts));
+        (warnings.lock().unwrap_or_else(PoisonError::into_inner))
+            .extend(options.solver.take_warnings());
+        ended
+    };
+    let ended = std::thread::scope(|scope| {
+        let others: Vec<_> = (1..workers)
+            .filter_map(|_| {
+                let worker = || {
+                    let mut pool = ExprPool::new();
+                    if chosen_preimages {
+                        pool.allow_chosen_preimages();
+                    }
+                    let starts = again(&mut pool);
+                    // A fork's RPC may fail one worker's; the main thread's stands.
+                    if starts.is_err() {
+                        return Ok(());
+                    }
+                    work(&pool, &starts)
+                };
+                // The main thread's size: some expressions are walked recursively.
+                let thread = std::thread::Builder::new().stack_size(WORKER_STACK);
+                thread.spawn_scoped(scope, worker).ok()
+            })
+            .collect();
+        let mut ended = vec![work(pool, starts)];
+        for other in others {
+            ended.push(
+                other
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            );
+        }
+        ended
+    });
+    for warning in warnings
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner)
+    {
+        progress::event(&format!("warning: {warning}"));
+    }
+    ended.into_iter().collect::<Result<Vec<()>, _>>()?;
+    Ok(hunt.results())
+}
+
+/// A hunting worker's stack.
+const WORKER_STACK: usize = 8 << 20;
+
+/// What `setUp()` left: the test contract's address, its states and the limits it met, or why
+/// it failed.
+type Starts = Result<(Address, Vec<State>, Vec<Limit>), String>;
 
 /// `verdict`, bounded by [`Limit::Forgery`] if it found no failure and a query assumed it.
 fn with_forgery(pool: &ExprPool, verdict: Verdict) -> Verdict {
@@ -1705,6 +1896,7 @@ fn with_forgery(pool: &ExprPool, verdict: Verdict) -> Verdict {
         | Verdict::Vacuous
         | Verdict::Error(_)
         | Verdict::NoFailure { .. }
+        | Verdict::NotFound { .. }
         | Verdict::Rounding { .. } => verdict,
         Verdict::Max {
             value,
@@ -1801,6 +1993,9 @@ pub(crate) fn test_options(
             inline_array_lengths(function, &natspec.contract_config, &options.profile)?
     {
         overridden.lengths.positional = lengths;
+    }
+    if let Some(round) = &options.round {
+        overridden = round.applied(overridden);
     }
     Ok(overridden)
 }
@@ -2068,7 +2263,8 @@ fn run_test(
 ) -> Result<Verdict, SolverError> {
     let host = &Artifacts::new(test.index, &options.solver, &options.lengths, &options.env)
         .with_fork(options.fork.as_ref())
-        .with_harness(test.address, test.artifact);
+        .with_harness(test.address, test.artifact)
+        .with_inner(starts, test.address, options);
     let calls = match abi::calldata(pool, test.function, &options.lengths) {
         Ok(calls) => calls,
         Err(error) => return Ok(Verdict::Error(error.to_string())),
@@ -2119,6 +2315,9 @@ fn run_test(
             &options.config,
             host,
             &mut |pool, paths| {
+                if options.round.as_ref().is_some_and(|round| round.over()) {
+                    return true;
+                }
                 // Judged as paths end, not at each fork between.
                 if paths.len() == endings.len() {
                     return false;
@@ -2212,6 +2411,9 @@ fn run_test(
                 false
             },
         );
+        if options.hunt.is_some() && exploration.dropped > 0 {
+            assumptions.push(Limit::Hunt);
+        }
         coverage::record(pool, &exploration.paths, options.asker())?;
         if diagnose::enabled() {
             let target = format!("{}.{}", test.artifact.name, test.function.name);
@@ -2501,12 +2703,7 @@ fn wrapped(
         let key = with_constraints(pool, path, wrap.cond);
         let ruled_out = *asked.ruled_out.entry(key).or_insert_with(|| {
             let constraints = path.state.constraints();
-            let cheap = std::env::var_os("TMP_EXACT").map_or(CHEAP, |_| Budget {
-                repairs: 0,
-                exact: true,
-                sweeps: true,
-            });
-            let checked = ouroboros_branch::check(pool, constraints, &witness, wrap.cond, cheap);
+            let checked = ouroboros_branch::check(pool, constraints, &witness, wrap.cond, CHEAP);
             matches!(checked, Feasibility::Infeasible)
         });
         if !ruled_out {
@@ -4011,6 +4208,9 @@ fn prefetch(
     if witness_fails(pool, path, condition, asker.fork).is_some() {
         return None;
     }
+    if asker.round.is_some_and(|round| round.too_late()) {
+        return None;
+    }
     let enumerable = enumerable(pool, path, condition, None);
     if enumerate::applies(pool, &enumerable) || eliminated(pool, path, &enumerable).is_some() {
         return None;
@@ -4155,6 +4355,12 @@ fn decide(
             rival: None,
         });
     }
+    if asker.round.is_some_and(|round| round.too_late()) {
+        return Ok(Decision::Unknown {
+            reason: String::from(hunt::TIME_UP),
+            query: String::new(),
+        });
+    }
     if let Some(enumerated) = enumerated(pool, path, condition, pinned) {
         let verdict = if matches!(enumerated, Decision::Holds) {
             "unsat"
@@ -4269,7 +4475,8 @@ fn decide(
             abstracted: Some(script.text().to_owned()),
             rival,
         },
-        // Cuts and the race aren't stopped on `unknown`, so they ran to the end.
+        // Cuts and the race aren't stopped on `unknown`, so they ran to the end, or to a strict
+        // limit's.
         SolverVerdict::Unknown { reason } => {
             if diagnose::enabled() {
                 let hash = query_hash(script.text());
@@ -4387,7 +4594,9 @@ fn checked_with_cuts(
     // unstarted, as it did on Uniswap's mulDivRoundingUp: there the race runs on, for at most
     // `RACE_AFTER_UNKNOWN`. Elsewhere it had the solver's whole run, and running on past it
     // tripled an invariant search's time for no new proof. The cuts keep running past an
-    // unknown.
+    // unknown, except under a strict limit: a hunt wants no proofs, and on PuppetBlind it
+    // spent minutes a query on them.
+    let strict = asker.solver.strict_limit();
     let race_stop = cuts::Stop::default();
     let cancel = Cancel::default();
     std::thread::scope(|scope| {
@@ -4431,10 +4640,11 @@ fn checked_with_cuts(
         if !unknown || !ahead {
             race_stop.stop();
         }
-        if !unknown {
+        if !unknown || strict.is_some() {
             stop.stop();
         }
-        if unknown && ahead && !race_stop.stopped_within(RACE_AFTER_UNKNOWN) {
+        let longest = strict.map_or(RACE_AFTER_UNKNOWN, |limit| limit.min(RACE_AFTER_UNKNOWN));
+        if unknown && ahead && !race_stop.stopped_within(longest) {
             race_stop.stop();
         }
         let cut = cutting
@@ -4585,7 +4795,10 @@ mod tests {
     /// The product query of [`the_in_house_solver_proves_a_product_that_cannot_wrap_at_least_its_factor`],
     /// checked by a Bitwuzla given 1 ms, with cuts and the race beside it, as a query solved
     /// `ahead` or not.
-    fn cut_product(ahead: bool) -> (SolverVerdict, Option<cuts::Outcome>, Option<nia::Answer>) {
+    fn cut_product(
+        solver: &Solver,
+        ahead: bool,
+    ) -> (SolverVerdict, Option<cuts::Outcome>, Option<nia::Answer>) {
         let mut pool = ExprPool::new();
         let (_, x) = word_var(&mut pool, "x");
         let (_, y) = word_var(&mut pool, "y");
@@ -4601,12 +4814,12 @@ mod tests {
             query = pool.and(query, below).unwrap();
         }
         let script = print(&pool, query).unwrap();
-        let solver = Solver::default().with_time_limit_ms(1);
         let asker = Asker {
-            solver: &solver,
+            solver,
             in_house: false,
             verbosity: 0,
             fork: None,
+            round: None,
         };
         let (checked, cut, raced) =
             checked_with_cuts(&pool, &script, &conjuncts(&pool, query), asker, ahead);
@@ -4622,7 +4835,7 @@ mod tests {
     /// longer over that than the grace.
     #[test]
     fn cuts_prove_what_the_solver_gave_up_on_without_the_race() {
-        let (verdict, cut, raced) = cut_product(false);
+        let (verdict, cut, raced) = cut_product(&Solver::default().with_time_limit_ms(1), false);
         assert!(
             matches!(verdict, SolverVerdict::Unknown { .. }),
             "{verdict:?}"
@@ -4634,12 +4847,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_strict_limit_ends_the_cuts_with_the_solver() {
+        let (verdict, cut, _) =
+            cut_product(&Solver::default().with_time_limit_at_most_ms(1), false);
+        assert!(
+            matches!(verdict, SolverVerdict::Unknown { .. }),
+            "{verdict:?}"
+        );
+        assert!(
+            matches!(cut, None | Some(cuts::Outcome::NotProved { .. })),
+            "{cut:?}"
+        );
+    }
+
     /// On a query solved ahead, whose solver's unknown comes at once, the race runs on past it
     /// and proves it; a race that ends is not waited for up to its cap.
     #[test]
     fn the_race_runs_on_past_an_unknown_solved_ahead() {
         let started = Instant::now();
-        let (verdict, _, raced) = cut_product(true);
+        let (verdict, _, raced) = cut_product(&Solver::default().with_time_limit_ms(1), true);
         assert!(
             started.elapsed() < RACE_AFTER_UNKNOWN / 2,
             "{:?}",
@@ -4704,6 +4931,7 @@ mod tests {
             in_house: false,
             verbosity: 0,
             fork: None,
+            round: None,
         };
         let (checked, _, raced) =
             checked_with_cuts(&pool, &script, &conjuncts(&pool, query), asker, false);

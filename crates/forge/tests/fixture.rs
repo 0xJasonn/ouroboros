@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use alloy_primitives::{Address, U256, address};
 use ouroboros_evm::forge_env::StartBlock;
@@ -3446,7 +3447,8 @@ fn invariants_follow_forge() {
             | Verdict::Max { .. }
             | Verdict::Rounding { .. }
             | Verdict::Error(_)
-            | Verdict::NoFailure { .. } => panic!("{contract} {signature}: {verdict:?}"),
+            | Verdict::NoFailure { .. }
+            | Verdict::NotFound { .. } => panic!("{contract} {signature}: {verdict:?}"),
         };
         (limits, states.to_vec())
     };
@@ -4333,7 +4335,7 @@ impl Watchdog {
     fn new(seconds: u64) -> Self {
         let (done, wait) = std::sync::mpsc::channel::<()>();
         std::thread::spawn(move || {
-            if wait.recv_timeout(std::time::Duration::from_secs(seconds))
+            if wait.recv_timeout(Duration::from_secs(seconds))
                 == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
             {
                 #[expect(clippy::print_stderr, reason = "abort says nothing about why")]
@@ -6730,8 +6732,6 @@ fn a_function_whose_paths_go_on_leaves_the_others_their_turns() {
 }
 
 #[test]
-fn a_cheats_selector_may_be_one_of_a_few() {
-#[test]
 fn a_later_calls_functions_have_their_turns_too() {
     let mut options = Options {
         early_exit: true,
@@ -6746,6 +6746,8 @@ fn a_later_calls_functions_have_their_turns_too() {
     assert!(matches!(found, Verdict::Fail { .. }), "{results:?}");
 }
 
+#[test]
+fn a_cheats_selector_may_be_one_of_a_few() {
     let results = run_fixture("basic", "SymbolicSelectorTest");
     let test = "check_a_cheat_with_a_symbolic_selector_byte()";
     assert!(
@@ -7558,7 +7560,8 @@ fn calls_from_the_test_run_as_transactions_of_their_own_as_in_forge() {
             | Verdict::Max { .. }
             | Verdict::Rounding { .. }
             | Verdict::Error(_)
-            | Verdict::NoFailure { .. }) => panic!("{test}: {other:?}"),
+            | Verdict::NoFailure { .. }
+            | Verdict::NotFound { .. }) => panic!("{test}: {other:?}"),
         };
         assert_eq!(got, expected, "{test}");
     }
@@ -9647,7 +9650,8 @@ fn profit_holds_where_only_privileged_actors_gain_or_no_one_does() {
             | Verdict::Max { .. }
             | Verdict::Rounding { .. }
             | Verdict::Error(_)
-            | Verdict::NoFailure { .. } => false,
+            | Verdict::NoFailure { .. }
+            | Verdict::NotFound { .. } => false,
         };
         assert!(holds, "{contract}: {results:?}");
     }
@@ -9679,7 +9683,8 @@ fn profit_is_made_without_the_chain_moving_on() {
         | Verdict::Max { .. }
         | Verdict::Rounding { .. }
         | Verdict::Error(_)
-        | Verdict::NoFailure { .. } => false,
+        | Verdict::NoFailure { .. }
+        | Verdict::NotFound { .. } => false,
     };
     assert!(holds, "{timelock:?}");
     let double = run_fixture_with(
@@ -10501,4 +10506,135 @@ fn a_rounding_test_reports_its_largest_errors_each_way() {
         verdict(&results, "rounding_reverts(uint8)"),
         &Verdict::RevertAll
     );
+}
+
+fn hunt(contract: &str, seconds: u64) -> Vec<TestResult> {
+    let mut options = Options {
+        // Starts too shallow: the bug takes two calls.
+        hunt: Some(Duration::from_secs(seconds)),
+        // As a tag or `--invariant-depth` sets it, on top of the options.
+        command_line: Overrides {
+            invariant_depth: Some(1),
+            ..Overrides::default()
+        },
+        ..Options::default()
+    };
+    options.config.loop_bound = None;
+    run_fixture_with("basic", contract, contract, &options)
+}
+
+#[test]
+fn a_hunt_gets_past_a_call_whose_paths_do_not_run_out() {
+    let results = hunt("HuntInvariantTest", 15);
+    let found = verdict(&results, "invariant_not_broken()");
+    assert!(matches!(found, Verdict::Fail { .. }), "{results:?}");
+    let held = verdict(&results, "invariant_armed_once()");
+    assert!(matches!(held, Verdict::NotFound { .. }), "{results:?}");
+}
+
+#[test]
+fn a_hunt_finds_failures_and_proves_nothing() {
+    let results = hunt("HuntCheckTest", 15);
+    for (test, fails) in [
+        ("check_holds(uint8)", false),
+        ("check_reverts(uint8)", false),
+        ("check_fails(uint256)", true),
+    ] {
+        let verdict = verdict(&results, test);
+        assert_eq!(
+            matches!(verdict, Verdict::Fail { .. }),
+            fails,
+            "{results:?}"
+        );
+        assert_eq!(
+            matches!(verdict, Verdict::NotFound { .. }),
+            !fails,
+            "{results:?}"
+        );
+    }
+}
+
+#[test]
+fn a_hunt_out_of_time_found_nothing() {
+    for contract in ["HuntInvariantTest", "HuntCheckTest"] {
+        for result in hunt(contract, 0) {
+            assert!(
+                matches!(result.verdict, Verdict::NotFound { .. }),
+                "{result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_hunt_puts_calls_inside_bytes_arguments() {
+    let test = "check_nobody_takes_it()";
+    let results = hunt("HuntNestedTest", 30);
+    let found = verdict(&results, test);
+    assert!(matches!(found, Verdict::Fail { .. }), "{results:?}");
+    let results = run_fixture("basic", "HuntNestedTest");
+    let bounded = verdict(&results, test);
+    assert!(matches!(bounded, Verdict::Bounded { .. }), "{results:?}");
+}
+
+#[test]
+fn a_hunt_follows_a_long_sequence_past_calls_that_lead_nowhere() {
+    let results = hunt("HuntSequenceTest", 60);
+    let found = verdict(&results, "invariant_nobody_leaps()");
+    assert!(matches!(found, Verdict::Fail { .. }), "{results:?}");
+}
+
+#[test]
+fn a_hunts_workers_find_what_one_does_and_no_more() {
+    let mut options = Options {
+        hunt: Some(Duration::from_secs(15)),
+        hunt_workers: 3,
+        command_line: Overrides {
+            invariant_depth: Some(1),
+            ..Overrides::default()
+        },
+        ..Options::default()
+    };
+    options.config.loop_bound = None;
+    let contract = "HuntInvariantTest";
+    let results = run_fixture_with("basic", contract, contract, &options);
+    let [_, _] = results.as_slice() else {
+        panic!("one result for each invariant: {results:?}");
+    };
+    let found = verdict(&results, "invariant_not_broken()");
+    assert!(matches!(found, Verdict::Fail { .. }), "{results:?}");
+    let held = verdict(&results, "invariant_armed_once()");
+    assert!(matches!(held, Verdict::NotFound { .. }), "{results:?}");
+}
+
+#[test]
+fn a_round_cut_short_judges_what_it_found() {
+    let mut options = Options {
+        hunt: Some(Duration::from_secs(10)),
+        hunt_memory: 1 << 20,
+        ..Options::default()
+    };
+    options.config.loop_bound = None;
+    let contract = "HuntCutShortTest";
+    let results = run_fixture_with("basic", contract, contract, &options);
+    let found = verdict(&results, "invariant_not_broken()");
+    assert!(matches!(found, Verdict::Fail { .. }), "{results:?}");
+}
+
+#[test]
+fn a_hunt_ends_with_its_time_when_no_round_may_hold_anything() {
+    let mut options = Options {
+        hunt: Some(Duration::from_secs(1)),
+        hunt_memory: 0,
+        ..Options::default()
+    };
+    options.config.loop_bound = None;
+    let contract = "HuntInvariantTest";
+    let results = run_fixture_with("basic", contract, contract, &options);
+    for result in &results {
+        assert!(
+            matches!(result.verdict, Verdict::NotFound { .. }),
+            "{results:?}"
+        );
+    }
 }

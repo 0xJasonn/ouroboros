@@ -23,7 +23,8 @@
 //! - A rival still going [`OVERRUN`] past its own time limit, counted from when its query
 //!   was written, is stopped, and answered unknown. Bitwuzla's limit has held, and its
 //!   answer must not depend on how many threads there are, so its runs are never stopped
-//!   for this, with workers or without.
+//!   for this, with workers or without, unless the limit is strict
+//!   ([`crate::Solver::with_time_limit_at_most_ms`]).
 
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -307,6 +308,11 @@ impl Workers {
         let timer = Arc::clone(&shared);
         threads.push(thread::spawn(move || time(&timer)));
         Self { shared, threads }
+    }
+
+    /// How many threads run solvers.
+    pub(crate) fn count(&self) -> usize {
+        lock(&self.shared.queue).threads
     }
 
     pub(crate) fn begin(&self, test: &str) {
@@ -894,8 +900,8 @@ fn deadline(queue: &Queue, now: Instant) -> Option<Instant> {
         .min()
 }
 
-/// When the run at `index` of `query`'s race, if a rival asked and not yet stopped, is
-/// overdue.
+/// When the run at `index` of `query`'s race, if asked and not yet stopped, is overdue: a
+/// rival's, or any under a strict limit.
 fn overdue_at(query: &Query, index: usize, run: &Run) -> Option<Instant> {
     match run {
         Run::Running {
@@ -903,7 +909,7 @@ fn overdue_at(query: &Query, index: usize, run: &Run) -> Option<Instant> {
             preempted: false,
             overdue: false,
             ..
-        } if index > 0 => Some(*asked + query.time_limit(index)? + OVERRUN),
+        } if index > 0 || query.strict() => Some(*asked + query.time_limit(index)? + OVERRUN),
         Run::Running { .. } | Run::Waiting | Run::Ended { .. } => None,
     }
 }

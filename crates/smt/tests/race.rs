@@ -1149,3 +1149,21 @@ fn rivals_start_at_once_on_a_product_of_unknowns_and_wait_out_the_delay_otherwis
     let sum = timed(BinOp::Add);
     assert!(sum >= Duration::from_millis(250), "{sum:?}");
 }
+
+#[test]
+fn a_strict_limit_stops_bitwuzla_too() {
+    let bitwuzla = fake("strict-bitwuzla", &pause(60.0));
+    let solver = Solver::new(&bitwuzla)
+        .with_time_limit_ms(60_000)
+        .with_threads(2)
+        .with_time_limit_at_most_ms(200);
+    let mut pool = ExprPool::new();
+    let script = sat(&mut pool, "a");
+    let started = Instant::now();
+    let checked = solver.check_by(&pool, &script).unwrap();
+    let Verdict::Unknown { reason } = &checked.verdict else {
+        panic!("expected unknown, got {checked:?}");
+    };
+    assert_eq!(reason, "bitwuzla answered unknown (time limit 200 ms)");
+    assert!(started.elapsed() < Duration::from_secs(20));
+}

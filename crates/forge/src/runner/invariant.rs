@@ -47,6 +47,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::hash::BuildHasher as _;
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -208,6 +209,17 @@ fn senders(pool: &mut ExprPool, sender: ExprId, filters: &Filters) -> (ExprId, A
         allowed = sorted(pool.or(allowed, equal));
     }
     (allowed, senders.first().copied().unwrap_or_default())
+}
+
+/// What a call ran and changed: calls alike in both are the same step to a hunt.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Ran<'a> {
+    target: Option<(Address, &'a str)>,
+    /// Those `createCalldata` and `executeFromHere` picked during it.
+    functions: Vec<(&'a str, usize)>,
+    /// The accounts whose storage it changed, which tell one contract's function from another's
+    /// of the same name.
+    changed: Vec<Address>,
 }
 
 /// One transaction of a sequence: who sends it, with what value, and the call.
@@ -383,6 +395,10 @@ struct At {
     parent: Option<usize>,
     target: Option<[u8; 4]>,
 }
+
+/// The steps one sequence may go on with, in the order to try them: what [`Ran`] says of each, and
+/// the nodes its paths left.
+type Order = Vec<(String, Vec<usize>)>;
 
 /// The states the search kept and what it found.
 struct Search {
@@ -736,6 +752,138 @@ impl Search {
         let parent = at.parent?;
         self.same(identity, at.depth)
             .filter(|&node| self.moves.contains(&(parent, node)))
+    }
+
+    /// The nodes at `depth` a round of a hunt extends, at most `most`, taken from each function
+    /// that led to them in turn, from a different one each time `skipped` differs; `None` for all
+    /// of them.
+    fn chosen(&self, depth: usize, most: usize, skipped: u32) -> Option<BTreeSet<usize>> {
+        let mut functions: BTreeMap<Ran<'_>, Vec<usize>> = BTreeMap::new();
+        let mut count = 0;
+        for (index, node) in self.nodes.iter().enumerate() {
+            if node.depth == depth && !node.extended {
+                functions.entry(self.ran(node)).or_default().push(index);
+                count += 1;
+            }
+        }
+        (count > most).then(|| {
+            (0..count)
+                .flat_map(|turn| {
+                    functions.values().filter_map(move |nodes| {
+                        let start =
+                            usize::try_from(skipped).unwrap_or(0).wrapping_mul(7) % nodes.len();
+                        (turn < nodes.len()).then(|| nodes.get((start + turn) % nodes.len()))?
+                    })
+                })
+                .copied()
+                .take(most)
+                .collect()
+        })
+    }
+
+    /// What the last call to `node` ran and changed.
+    fn ran<'a>(&'a self, node: &'a Kept) -> Ran<'a> {
+        let before = node.parent.and_then(|parent| self.nodes.get(parent));
+        let made = before.map_or(0, |before| before.state.created().len());
+        let made = node.state.created().get(made..).unwrap_or_default();
+        let functions = super::hunt::functions(made);
+        // A target that picks a function with `createCalldata` is only the way to it.
+        let target = (node.step.as_ref())
+            .filter(|_| functions.is_empty())
+            .map(|step| (step.address, step.function.name.as_str()));
+        Ran {
+            target,
+            functions,
+            changed: (node.state.storages())
+                .filter(|&(address, storage)| {
+                    before.and_then(|before| before.state.storage(address)) != Some(storage)
+                })
+                .map(|(address, _)| address)
+                .collect(),
+        }
+    }
+
+    /// Whether the last calls of the node at `index` changed no more storage than the first of
+    /// them do alone, in another of `siblings`, the nodes one state's calls left.
+    fn idle(&self, index: usize, siblings: &[usize]) -> bool {
+        let Some(node) = self.nodes.get(index) else {
+            return false;
+        };
+        let functions = self.ran(node).functions;
+        siblings.iter().any(|&other| {
+            self.nodes.get(other).is_some_and(|other| {
+                let fewer = self.ran(other).functions;
+                !fewer.is_empty()
+                    && fewer.len() < functions.len()
+                    && functions.starts_with(&fewer)
+                    && node.state.storages().eq(other.state.storages())
+            })
+        })
+    }
+
+    /// For each sequence of `depth` calls, the steps a growing round of a hunt may go on from, in
+    /// the order to try them, each with its nodes; `None` if there are at most `most` nodes.
+    ///
+    /// By turns the step the hunt was `offered` least comes first, as one that others make
+    /// possible is, and the one it followed least, those of fewer calls first: a callback often
+    /// does no more than the call it makes would alone. Steps the sequence took already or that
+    /// change no storage go last, and ones whose callback did nothing after them. Each round, by
+    /// `seed`, orders the rest its own way.
+    fn growing(
+        &self,
+        depth: usize,
+        most: usize,
+        seed: u32,
+        offered: &super::hunt::Offered,
+    ) -> Option<Vec<Order>> {
+        let mut sequences: BTreeMap<Option<usize>, Vec<usize>> = BTreeMap::new();
+        for (index, node) in self.nodes.iter().enumerate() {
+            if node.depth == depth && !node.extended {
+                sequences.entry(node.parent).or_default().push(index);
+            }
+        }
+        if sequences.values().map(Vec::len).sum::<usize>() <= most {
+            return None;
+        }
+        let rarest = (usize::try_from(seed).unwrap_or(0) + depth).is_multiple_of(2);
+        let hasher = rustc_hash::FxBuildHasher;
+        let mut orders = Vec::new();
+        for (parent, nodes) in sequences {
+            let earlier: BTreeSet<Ran<'_>> =
+                std::iter::successors(parent.and_then(|parent| self.nodes.get(parent)), |node| {
+                    node.parent.and_then(|parent| self.nodes.get(parent))
+                })
+                .map(|node| self.ran(node))
+                .collect();
+            let mut steps: BTreeMap<(bool, Ran<'_>), Vec<usize>> = BTreeMap::new();
+            for &index in &nodes {
+                if let Some(node) = self.nodes.get(index) {
+                    let step = (self.idle(index, &nodes), self.ran(node));
+                    steps.entry(step).or_default().push(index);
+                }
+            }
+            let mut order: Vec<_> = steps
+                .into_iter()
+                .map(|((idle, ran), mut nodes)| {
+                    nodes.sort_unstable_by_key(|index| hasher.hash_one((seed, parent, index)));
+                    let step = format!("{ran:?}");
+                    let (seen, followed) = if idle { (0, 0) } else { offered.count(&step) };
+                    let calls = u32::try_from(ran.functions.len()).unwrap_or(u32::MAX);
+                    let changed = std::cmp::Reverse(ran.changed.len());
+                    let rank = if rarest {
+                        (seen, changed, calls)
+                    } else {
+                        (followed.saturating_add(calls), changed, 0)
+                    };
+                    let last = earlier.contains(&ran) || ran.changed.is_empty();
+                    let tie = hasher.hash_one((seed, parent, &ran));
+                    ((idle, last, rank, tie), (step, nodes))
+                })
+                .collect();
+            order.sort_unstable();
+            orders.push(order.into_iter().map(|(_, step)| step).collect());
+        }
+        Some(orders)
     }
 
     /// The nodes of the states some sequence of exactly `calls` calls leaves, as forge
@@ -1421,12 +1569,26 @@ fn extend(
 ) -> Result<Result<bool, String>, SolverError> {
     let options = context.options;
     let (in_genesis, lengths) = (search.in_genesis.clone(), search.lengths.clone());
+    let chosen = (options.round.as_ref().filter(|_| only.is_none())).and_then(|round| {
+        if round.grows {
+            grown(pool, search, options, round, depth - 1).transpose()
+        } else {
+            search.chosen(depth - 1, round.states, round.before).map(Ok)
+        }
+    });
+    let chosen = chosen.transpose()?;
+    if chosen.is_some() {
+        search.limits.push((depth, Limit::Hunt));
+    }
     let level: Vec<(usize, State)> = search
         .nodes
         .iter_mut()
         .enumerate()
         .filter(|&(index, ref node)| {
-            node.depth == depth - 1 && !node.extended && only.is_none_or(|only| only == index)
+            node.depth == depth - 1
+                && !node.extended
+                && only.is_none_or(|only| only == index)
+                && chosen.as_ref().is_none_or(|chosen| chosen.contains(&index))
         })
         .map(|(index, node)| {
             node.extended = true;
@@ -1653,6 +1815,12 @@ fn extend(
                     &options.config,
                     context.host,
                     &mut |pool, paths| {
+                        if let Some(round) = &options.round
+                            && round.over()
+                        {
+                            stopped = Ok(!round.full());
+                            return true;
+                        }
                         if !options.early_exit || paths.len() < due {
                             return false;
                         }
@@ -1670,7 +1838,14 @@ fn extend(
                     &format!("{};depth {depth}", context.artifact.name),
                     &exploration.paths,
                 );
-                if stopped? {
+                if options.hunt.is_some() && exploration.dropped > 0 {
+                    search.limits.push((depth, Limit::Hunt));
+                }
+                // The paths that ended before the round did are taken in all the same, unless
+                // another worker's failure is already the hunt's result.
+                let round = options.round.as_ref();
+                let over = round.is_some_and(super::hunt::Round::over);
+                if round.is_some_and(super::hunt::Round::stopped) || (stopped? && !over) {
                     complete = false;
                     break 'parents;
                 }
@@ -1705,6 +1880,11 @@ fn extend(
                 }
                 tally.diagnose(depth, parent, &step, explore_ms);
                 diagnose::cost(depth, parent, &step.name());
+                if over {
+                    search.limits.push((depth, Limit::Hunt));
+                    complete = false;
+                    break 'parents;
+                }
                 if !batch(pool, search)? {
                     complete = built + 1 == parents
                         && target_index == last_target
@@ -1745,6 +1925,8 @@ fn absorb(
     // query is started with the others: one for each state, as the others that
     // end in it are settled once it is kept (`Search::settled`).
     let reached = pool.bool_const(true);
+    // A growing round asks only about the states it goes on from ([`grown`]).
+    let asks = !options.round.as_ref().is_some_and(|round| round.grows);
     let mut asked: BTreeMap<u64, Vec<Rc<State>>> = BTreeMap::new();
     // Each passing path's identity, which `Search::settled` compares again.
     let mut identities: Vec<Option<Rc<State>>> = vec![None; paths.len()];
@@ -1763,11 +1945,11 @@ fn absorb(
             continue;
         }
         bucket.push(identity);
-        if on_fork == ForkReach::NoReads {
+        if asks && on_fork == ForkReach::NoReads {
             *ticket = prefetch(pool, path, reached, options.asker());
         }
     }
-    search.siblings = options.merge_siblings.then(Vec::new);
+    search.siblings = (options.merge_siblings && asks).then(Vec::new);
     search.held.clear();
     for (path, identity) in paths.into_iter().zip(identities) {
         let mut flow = options.dataflow.and(path.0.access.as_ref()).map(|access| {
@@ -1922,6 +2104,9 @@ fn reached(
             }
             return Ok(Some(Keep::OffChain));
         }
+    }
+    if options.round.as_ref().is_some_and(|round| round.grows) && !step.reverts {
+        return Ok(search.leave(pool, path.state, at, step));
     }
     let reached = pool.bool_const(true);
     let started = diagnose::enabled().then(Instant::now);
@@ -2233,6 +2418,116 @@ impl CallTally {
         ];
         diagnose::event("call", &fields);
     }
+}
+
+/// How many paths of a step [`grown`] asks about at most.
+const WAYS: usize = 16;
+
+/// The nodes at `depth` a growing round of a hunt extends, `round.states` in all, or `None` for
+/// every one: from each sequence, the first of [`Search::growing`]'s steps that some input
+/// reaches, its reachable paths merged. Such a round keeps the states of all paths unasked, as
+/// it goes on from one: of 1,154 queries in 100 s, 932 were of paths no input reaches.
+fn grown(
+    pool: &mut ExprPool,
+    search: &mut Search,
+    options: &Options,
+    round: &super::hunt::Round,
+    depth: usize,
+) -> Result<Option<BTreeSet<usize>>, SolverError> {
+    let Some(orders) = search.growing(depth, round.states, round.before, &options.offered) else {
+        return Ok(None);
+    };
+    let each = round.states.div_ceil(orders.len());
+    let mut chosen = BTreeSet::new();
+    for order in orders {
+        let mut left = each;
+        for (step, mut nodes) in order {
+            if left == 0 || round.over() {
+                break;
+            }
+            nodes.truncate(WAYS);
+            let Some(node) = joined(pool, search, options, &nodes)? else {
+                continue;
+            };
+            if options.verbosity >= 2
+                && let Some(kept) = search.nodes.get(node)
+            {
+                let calls: Vec<String> = (search.ran(kept).functions.iter())
+                    .map(|(function, size)| format!("{function} ({size} bytes)"))
+                    .collect();
+                progress::event(&format!(
+                    "depth {depth}: goes on from {}",
+                    calls.join(" > ")
+                ));
+            }
+            options.offered.follow(step);
+            chosen.insert(node);
+            left -= 1;
+        }
+    }
+    Ok(Some(chosen))
+}
+
+/// The first of `nodes`, one step's, that some input reaches, with the others its state merges
+/// with merged into it; `None` if no input reaches any. A query that runs out counts as reached,
+/// as elsewhere, if no other is.
+fn joined(
+    pool: &mut ExprPool,
+    search: &mut Search,
+    options: &Options,
+    nodes: &[usize],
+) -> Result<Option<usize>, SolverError> {
+    let reached = pool.bool_const(true);
+    let mut asked = Vec::new();
+    for &index in nodes {
+        let Some(node) = search.nodes.get(index) else {
+            continue;
+        };
+        let path = Path {
+            outcome: ouroboros_evm::Outcome::Halted(Halt::Stop),
+            state: node.state.clone(),
+            logs: Vec::new(),
+            trail: None,
+            access: None,
+            wraps: Default::default(),
+        };
+        // The answer is taken by the `decide` below, so the ticket is never given up.
+        prefetch(pool, &path, reached, options.asker());
+        asked.push((index, path));
+    }
+    let (mut known, mut unknown) = (Vec::new(), None);
+    for (index, path) in asked {
+        match decide(pool, &path, reached, None, options.asker())? {
+            Decision::Holds => {}
+            Decision::Fails {
+                model,
+                abstracted: None,
+                rival: _,
+            } => {
+                let mut state = path.state;
+                state.set_witness(model);
+                known.push((state, index));
+            }
+            Decision::Fails {
+                model: _,
+                abstracted: Some(_),
+                rival: _,
+            }
+            | Decision::Unknown {
+                reason: _,
+                query: _,
+            } => unknown = unknown.or(Some(index)),
+        }
+    }
+    let merged = merge_siblings(pool, known, search.branch_budget);
+    let Some((state, from)) = merged.into_iter().next() else {
+        return Ok(unknown);
+    };
+    let first = from.first().copied();
+    if let Some(node) = first.and_then(|first| search.nodes.get_mut(first)) {
+        node.state = state;
+    }
+    Ok(first)
 }
 
 /// Whether `state`'s witness satisfies every one of its constraints with the real hash
@@ -2813,7 +3108,8 @@ pub(super) fn run_invariants(
     let index = recovered.as_ref().unwrap_or(index);
     let host = &Artifacts::new(index, &contract.solver, &contract.lengths, &contract.env)
         .with_fork(contract.fork.as_ref())
-        .with_harness(TEST_CONTRACT, artifact);
+        .with_harness(TEST_CONTRACT, artifact)
+        .with_inner(states, TEST_CONTRACT, &explored_options);
     let context = Context {
         artifact,
         index,
@@ -2955,6 +3251,28 @@ pub(super) fn run_invariants(
                 Ok(true) => {}
                 Ok(false) => {
                     partial = Some(level);
+                    // A hunt's round that ended here has failing paths of its own to judge.
+                    if explored_options.round.is_some() {
+                        judge_deferred(
+                            pool,
+                            &context,
+                            &mut search,
+                            after_invariant,
+                            level,
+                            &mut checks,
+                            &mut after,
+                        )?;
+                        check_level(
+                            pool,
+                            &context,
+                            &search,
+                            after_invariant,
+                            level,
+                            false,
+                            &mut checks,
+                            (&mut after, &mut after_done),
+                        )?;
+                    }
                     break;
                 }
                 Err(reason) => {
@@ -3057,8 +3375,9 @@ pub(super) fn run_invariants(
         // Closed only by a level the search explored and found nothing new at: then longer
         // sequences reach no state not already checked. States left at `depth` show
         // nothing about the next level, even if it would have been empty.
-        // A level early exit left partly built shows nothing either way. It only ever
-        // comes with a FAIL, which ignores the depth limit this decides.
+        // A level early exit left partly built shows nothing either way. It comes with a
+        // FAIL, which ignores the depth limit this decides, or is one a hunt's round ended
+        // in, which leaves [`Limit::Hunt`].
         let partial_depth = partial.filter(|&level| failed_at == Some(level));
         let closed = states
             .iter()

@@ -120,6 +120,192 @@ contract EarlyBatchInvariantTest {
     }
 }
 
+/// `crowd` has more paths than any search ends, and only the call after `arm` breaks it.
+contract PastTheCrowd {
+    uint256 public total;
+    uint256 public armed;
+    bool public broken;
+
+    function crowd(uint256 bits) external {
+        for (uint256 i = 0; i < 64; i++) {
+            if (bits >> i & 1 == 1) total += i;
+        }
+    }
+
+    function arm(uint256 code) external {
+        if (code == 0xc0de) armed = 1;
+    }
+
+    function fire(uint256 code) external {
+        if (armed == 1 && code == 0xf12e) broken = true;
+    }
+}
+
+contract HuntInvariantTest {
+    PastTheCrowd target = new PastTheCrowd();
+
+    /// FAIL under `--hunt`: `arm(0xc0de)`, then `fire(0xf12e)`.
+    function invariant_not_broken() public view {
+        assert(!target.broken());
+    }
+
+    /// Holds, which a hunt can't say.
+    function invariant_armed_once() public view {
+        assert(target.armed() <= 1);
+    }
+}
+
+contract OneCall {
+    bool public broken;
+    uint256 public last;
+
+    function set(uint256 code) external {
+        if (code == 0xc0de) {
+            broken = true;
+            return;
+        }
+        // More than the round may hold, with nothing to go on from in between.
+        for (uint256 i = 0; i < 3000; i++) {
+            code = uint256(keccak256(abi.encode(code)));
+        }
+        if (code != 7) last = code;
+    }
+}
+
+contract HuntCutShortTest {
+    OneCall target = new OneCall();
+
+    /// FAIL under `--hunt`, even if each round ends in the middle of the call.
+    function invariant_not_broken() public view {
+        assert(!target.broken());
+    }
+}
+
+contract HuntCheckTest {
+    /// Holds: PASS in a proof, NOT_FOUND in a hunt.
+    function check_holds(uint8 x) public pure {
+        assert(uint256(x) + 1 > x);
+    }
+
+    /// Every path reverts, which a hunt that leaves paths out can't tell.
+    function check_reverts(uint8) public pure {
+        revert();
+    }
+
+    /// FAIL.
+    function check_fails(uint256 x) public pure {
+        assert(x != 0xc0de);
+    }
+}
+
+/// `run` calls the contract itself, whose `setUpOwner` takes lists.
+contract Batcher {
+    address public owner;
+
+    function run(bytes calldata data) external {
+        // Longer than `createCalldata`'s free bytes: only a call laid out inside gets past.
+        require(data.length > 1024);
+        (bool ok,) = address(this).call(data);
+        require(ok);
+    }
+
+    function setUpOwner(address[] calldata owners, bytes calldata) external {
+        require(msg.sender == address(this) && owners.length == 1);
+        owner = owners[0];
+    }
+}
+
+contract HuntNestedTest is Cheats {
+    Batcher target = new Batcher();
+
+    /// FAIL under `--hunt`, whose calls hold calls; BOUNDED without.
+    function check_nobody_takes_it() public {
+        (bool ok,) = address(target).call(svm.createCalldata("Batcher"));
+        ok;
+        assert(target.owner() == address(0));
+    }
+}
+
+/// Only four calls in their order break it, among more that lead nowhere.
+contract LongWay {
+    uint256 public step;
+    mapping(uint256 => uint256) public notes;
+
+    function first() external {
+        require(step == 0);
+        step = 1;
+    }
+
+    function second(uint256 code) external {
+        require(step == 1 && code == 0xc0de);
+        step = 2;
+    }
+
+    function third(address who) external {
+        require(step == 2 && who == msg.sender);
+        step = 3;
+    }
+
+    function lend(bytes calldata data) external {
+        notes[0]++;
+        LongWayBorrower(msg.sender).onLoan(data);
+    }
+
+    /// Only from inside a loan, after the other three.
+    function leap() external {
+        require(step == 3 && notes[0] > notes[1]);
+        step = 100;
+    }
+
+    function note(uint256 key, uint256 value) external {
+        notes[key + 2] = value;
+    }
+
+    function erase(uint256 key) external {
+        delete notes[key + 2];
+    }
+
+    function pay() external {
+        notes[1] = notes[0];
+    }
+
+    function swap(uint256 a, uint256 b) external {
+        (notes[a + 2], notes[b + 2]) = (notes[b + 2], notes[a + 2]);
+    }
+}
+
+contract LongWayBorrower is Cheats {
+    LongWay immutable way;
+
+    constructor(LongWay target) {
+        way = target;
+    }
+
+    function transact() public {
+        (bool ok,) = address(way).call(svm.createCalldata("LongWay"));
+        require(ok);
+    }
+
+    function onLoan(bytes calldata) external {
+        svm.executeFromHere();
+    }
+}
+
+contract HuntSequenceTest {
+    LongWay target = new LongWay();
+    LongWayBorrower borrower = new LongWayBorrower(target);
+
+    function targetContracts() public view returns (address[] memory targets) {
+        targets = new address[](1);
+        targets[0] = address(borrower);
+    }
+
+    /// FAIL under `--hunt`: `first`, `second`, `third`, then `leap` inside `lend`.
+    function invariant_nobody_leaps() public view {
+        assert(target.step() != 100);
+    }
+}
+
 /// As `CrowdedFirst`, but `spot` needs a call before it.
 contract CrowdedSecond is CrowdedFirst {
     bool public opened;

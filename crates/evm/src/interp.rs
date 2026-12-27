@@ -150,6 +150,11 @@ pub struct Config {
     /// that stops at its first path of some kind finds the easy ones first, and the exact
     /// stage never runs on a side the search ends before.
     pub defer_unwitnessed: bool,
+    /// Searches for a failure rather than for every path: at most this many times a path is
+    /// taken up, after which those waiting are dropped ([`Exploration::dropped`]). Each path
+    /// is followed to its end, and the next starts in turn from the newest fork, the oldest,
+    /// and the one at the code started from least.
+    pub hunt: Option<u64>,
 }
 
 impl Config {
@@ -184,6 +189,7 @@ impl Default for Config {
             merge_diamonds: true,
             defer_unwitnessed: true,
             wraps: None,
+            hunt: None,
         }
     }
 }
@@ -1048,6 +1054,8 @@ pub struct Exploration {
     /// Paths a `vm.assume` ended because its condition can't hold. A test whose every path
     /// ends this way checked nothing.
     pub assumed_away: u64,
+    /// How many paths were left waiting when [`Config::hunt`] or `stop` ended the search.
+    pub dropped: usize,
 }
 
 /// A side of a fork the branch checker couldn't decide, and where the fork was.
@@ -1371,16 +1379,36 @@ pub fn explore_tx_until(
     let mut followed = 1;
     let mut reported = 0;
     let mut models = config.model_queries;
-    let mut lanes = Lanes::default();
+    let mut lanes = Lanes {
+        turn: if config.hunt.is_some() { 1 } else { LANE_TURN },
+        ..Lanes::default()
+    };
     let mut built = pool.len();
+    let mut hunt = Hunt::default();
+    let mut dropped = 0;
     loop {
         lane.cost += 1 + (pool.len() - built) as u64;
         built = pool.len();
-        lanes.turn(&mut lane);
-        lane.queue.turn(&mut lane.group);
-        let Some(mut machine) = lane.group.next() else {
+        // A hunt follows a path to its end before another function or group has its turn.
+        let started = hunt.ended != paths.len() + hunt.lost || lane.group.is_empty();
+        if config.hunt.is_none() || started {
+            lanes.turn(&mut lane);
+            lane.queue.turn(&mut lane.group);
+        }
+        let next = if config.hunt.is_some() && started {
+            hunt.ended = paths.len() + hunt.lost;
+            hunt.start(&mut lane.group)
+        } else {
+            lane.group.next()
+        };
+        let Some(mut machine) = next else {
             break;
         };
+        if config.hunt.is_some_and(|most| hunt.taken >= most) {
+            dropped = 1 + lanes.paths + lane.len();
+            break;
+        }
+        hunt.taken += 1;
         if config.defer_unwitnessed && machine.witness.is_none() && !lane.group.pending.is_empty() {
             lane.group.parked.push(machine);
             continue;
@@ -1390,12 +1418,14 @@ pub fn explore_tx_until(
             1 + CHAINED_WRITE_COST * machine.frame.memory.writes_chained(),
         );
         if stop(pool, &paths) {
+            dropped = 1 + lanes.paths + lane.len();
             break;
         }
         // What `stop` builds is no lane's: how much depends on when the solvers answer, which
         // must not change the order.
         built = pool.len();
         if !machine.settle(pool, config, &mut branches, &mut recorded) {
+            hunt.lost += 1;
             continue;
         }
         let waiting = lanes.paths + lane.len();
@@ -1409,6 +1439,7 @@ pub fn explore_tx_until(
             Pause::Fork { pc, taken, target } => (pc, taken, target),
             // The branch checker let it through, but no input reaches it.
             Pause::Unreachable => {
+                hunt.lost += 1;
                 branches.infeasible += 1;
                 continue;
             }
@@ -1750,6 +1781,7 @@ pub fn explore_tx_until(
         infeasible: recorded.infeasible,
         inconclusive: recorded.inconclusive,
         assumed_away,
+        dropped,
     }
 }
 
@@ -1890,12 +1922,17 @@ struct Tx {
     start: World,
     /// For a transaction that creates a contract, where its code goes.
     creates: Option<Address>,
+    /// How many values the transactions before made: [`Machine::created`] goes on from theirs.
+    made: usize,
     /// The calls the host offered `createCalldata` and `executeFromHere`, by the name their
     /// variables start with: paths that reach the same cheat share them, as each path is a query
     /// of its own and none is offered the same ones twice. Kept no longer than the transaction:
     /// a reverted one leaves its constraints but not what it created, so the next one's names
     /// start over.
     offers: RefCell<Vec<Offer>>,
+    /// The variables the `create*` cheats gave, by how many values their path had made, their
+    /// name and their sort: shared and kept as `offers` are.
+    inputs: RefCell<FxHashMap<(usize, String, Sort), ExprId>>,
 }
 
 /// What the host offered for one target.
@@ -1922,17 +1959,12 @@ struct Block {
 /// The state calls change, and a failed call restores.
 #[derive(Clone, PartialEq, Eq)]
 struct World {
-    /// How many values the transactions before made: [`Machine::created`] goes on from theirs.
-    made: usize,
     /// Every account that exists, with its code, which may be empty.
     code: OrdMap<Address, Rc<Program>>,
     storage: OrdMap<Address, Storage>,
     /// Transient storage, which starts as zero in every transaction: empty between them.
     transient: OrdMap<Address, Storage>,
     /// The slots accessed in the transaction: empty between them.
-    /// The variables the `create*` cheats gave, by how many values their path had made, their
-    /// name and their sort: shared and kept as `offers` are.
-    inputs: RefCell<FxHashMap<(usize, String, Sort), ExprId>>,
     warm: arbitrary::Warm,
     /// By [`account_key`], so any address has one; missing accounts have none.
     balances: Storage,
@@ -2363,7 +2395,9 @@ fn inputs(
         gasprice: Word::Concrete(tx.gasprice),
         start,
         creates,
+        made: state.created.len(),
         offers: RefCell::default(),
+        inputs: RefCell::default(),
     };
     let code = match world
         .code
@@ -2397,9 +2431,7 @@ fn starting_witness(pool: &ExprPool, tx: &TxInput, call: &Call, witness: &mut Mo
             address: _,
             calldata: Calldata::Symbolic { max_size },
         },
-        inputs: RefCell::default(),
         CallInput::Symbolic { bytes: _, size },
-        made: state.created.len(),
     ) = (&tx.to, &call.calldata)
         && let Node::Var(var) = pool.node(*size)
     {
@@ -3426,16 +3458,53 @@ impl Lane {
         self.group.pending.len() + self.queue.len()
     }
 
-    /// Where it stands among the lanes: the lowest runs first. A lane keeps its turn for
-    /// [`LANE_TURN`], so a function with few paths ends before the next one starts.
-    fn rank(&self) -> u64 {
-        self.cost / LANE_TURN
+    /// Where it stands among the lanes: the lowest runs first. A lane keeps its turn until it
+    /// has cost `turn` more, so a function with few paths ends before the next one starts.
+    fn rank(&self, turn: u64) -> u64 {
+        self.cost / turn
     }
 }
 
 /// What a lane may cost before the next one goes on: about a tenth of a second on
 /// ButterRouterV3.
 const LANE_TURN: u64 = 1 << 12;
+
+/// Where a hunt starts its paths ([`Config::hunt`]).
+#[derive(Default)]
+struct Hunt {
+    /// How many times a path was taken up.
+    taken: u64,
+    /// The paths ended or lost when the one followed was started: it goes on until there are
+    /// more.
+    ended: usize,
+    /// Paths found to have no input, which end without being listed.
+    lost: usize,
+    starts: usize,
+    /// How often a path was started at each `JUMPI`'s sides.
+    from: FxHashMap<(Address, usize), u32>,
+}
+
+impl Hunt {
+    /// The path to start: the newest, the oldest or the one where fewest were started.
+    fn start(&mut self, group: &mut Group) -> Option<Machine> {
+        let at = |machine: &Machine| (machine.frame.call.code, machine.frame.index);
+        let newest = group.pending.len().checked_sub(1);
+        self.starts += 1;
+        let chosen = match self.starts % 3 {
+            0 => newest,
+            1 => newest.map(|_| 0),
+            _ => (0..group.pending.len()).min_by_key(|&index| {
+                (group.pending.get(index)).map(|machine| self.from.get(&at(machine)).copied())
+            }),
+        };
+        let machine = match chosen {
+            Some(index) => group.pending.remove(index),
+            None => group.parked.pop()?,
+        };
+        *self.from.entry(at(&machine)).or_default() += 1;
+        Some(machine)
+    }
+}
 
 /// The lanes waiting, by rank and then by when they came. Each function has the same share of
 /// the search: followed one after the other, ButterRouterV3's `swapAndBridge`, whose paths
@@ -3446,6 +3515,8 @@ struct Lanes {
     /// The sum of [`Lane::len`] over them.
     paths: usize,
     started: u64,
+    /// What a lane may cost before the next one goes on.
+    turn: u64,
 }
 
 impl Lanes {
@@ -3454,7 +3525,7 @@ impl Lanes {
         let Some((&(rank, _), _)) = self.waiting.first_key_value() else {
             return;
         };
-        if (lane.is_empty() || rank < lane.rank())
+        if (lane.is_empty() || rank < lane.rank(self.turn))
             && let Some((_, next)) = self.waiting.pop_first()
         {
             self.paths -= next.len();
@@ -3467,7 +3538,8 @@ impl Lanes {
 
     fn push(&mut self, lane: Lane) {
         self.paths += lane.len();
-        self.waiting.insert((lane.rank(), self.started), lane);
+        self.waiting
+            .insert((lane.rank(self.turn), self.started), lane);
         self.started += 1;
     }
 
@@ -7354,6 +7426,12 @@ impl Machine {
             }
             Opcode::ReturnDataCopy => self.return_data_copy(pool, config),
             Opcode::ExtCodeSize => {
+                let address = self.peek(0).ok_or(Exit::Halt(Halt::StackUnderflow))?;
+                if let Some(size) = self.size_choice(pool, address) {
+                    self.pop()?;
+                    self.push(size)?;
+                    return Ok(Next::Continue);
+                }
                 let address = match self.code_address(pool)? {
                     Ok(address) => address,
                     Err(cond) => return Ok(Next::Split { cond }),
@@ -7426,12 +7504,6 @@ pub(super) fn hash(pool: &mut ExprPool, data: &[Byte]) -> Word {
     }
     if concrete.len() == data.len() {
         return Word::Concrete(pool.keccak_bytes(&concrete));
-                let address = self.peek(0).ok_or(Exit::Halt(Halt::StackUnderflow))?;
-                if let Some(size) = self.size_choice(pool, address) {
-                    self.pop()?;
-                    self.push(size)?;
-                    return Ok(Next::Continue);
-                }
     }
     let mut bytes = Vec::with_capacity(data.len());
     for &byte in data {

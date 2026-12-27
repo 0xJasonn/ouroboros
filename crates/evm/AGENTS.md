@@ -105,6 +105,8 @@ ID) before reporting or caching.
 The known exceptions, each of which can change which failure is reported, its counterexample and
 the counts beside it, but never turn PASS into FAIL, since every failure is replayed:
 
+- `--hunt` (opt-in) runs rounds that wall-clock time and memory end, on several threads, and says
+  NOT_FOUND where a proof would say PASS.
 - `--early-exit-fastest` (opt-in) reports whichever confirmed failure the parallel solvers finish
   first.
 - The solver race takes the first `sat` any racing solver gives, because waiting for Bitwuzla's

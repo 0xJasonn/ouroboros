@@ -78,7 +78,8 @@ reason in its commit.
   otherwise keep the rest from ever running. Groups, parked paths and late groups wait only for
   their own lane. Later calls on a path, and calls from an aimed or late group, stay where they are:
   a sequence of calls would leave as many paths waiting as it has orders. What `stop` builds isn't
-  charged, since it depends on when the solvers answer.
+  charged, since it depends on when the solvers answer, nor is the calldata of all the functions a
+  path picks from, or those of the contract that comes last would start behind the rest.
 - **Paths share the calls a host offers.** Paths of one transaction that reach `createCalldata` or
   `executeFromHere` at the same place on their path get the same variables (`Tx::offers`). Never
   keep them past the transaction: a reverted one leaves its constraints but not its `created`, so

@@ -6755,6 +6755,17 @@ fn a_callee_has_no_more_gas_than_its_call_names() {
 }
 
 #[test]
+fn a_function_does_not_wait_for_what_other_contracts_calldata_took() {
+    let mut options = Options::default();
+    options.config.hunt = Some(300);
+    options.config.loop_bound = None;
+    let contract = "NarrowAfterWideTest";
+    let results = run_fixture_with("basic", contract, contract, &options);
+    let found = verdict(&results, "check_a_small_function_comes_early(uint256)");
+    assert!(matches!(found, Verdict::Fail { .. }), "{results:?}");
+}
+
+#[test]
 fn a_later_calls_functions_have_their_turns_too() {
     let mut options = Options {
         early_exit: true,

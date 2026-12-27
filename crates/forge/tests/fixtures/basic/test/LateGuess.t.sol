@@ -453,3 +453,36 @@ contract FairSecondCallTest {
         assert(!target.broken());
     }
 }
+
+/// Its calldata takes many expressions to build.
+contract WideFunctions {
+    function first(bytes calldata, bytes calldata) external {}
+    function second(bytes calldata, bytes calldata) external {}
+    function third(bytes calldata, bytes calldata) external {}
+}
+
+contract Narrow {
+    bool public broken;
+
+    function poke(uint256 value) external {
+        if (value == 7) broken = true;
+    }
+}
+
+contract NarrowAfterWideTest is Cheats {
+    address[3] targets = [address(new CrowdedFirst()), address(new WideFunctions()), address(new Narrow())];
+    string[3] names = ["CrowdedFirst", "WideFunctions", "Narrow"];
+
+    /// FAIL: `poke` takes few steps, and doesn't wait until `crowd` has cost as much as the
+    /// calldata of `WideFunctions`, built between the two.
+    function check_a_small_function_comes_early(uint256 which) public {
+        for (uint256 i = 0; i < 3; i++) {
+            if (which == i) {
+                (bool ok,) = targets[i].call(svm.createCalldata(names[i]));
+                vm.assume(ok);
+                break;
+            }
+        }
+        assert(!Narrow(targets[2]).broken());
+    }
+}

@@ -1657,6 +1657,11 @@ pub fn explore_tx_until(
                 }
                 if split {
                     lanes.split(&lane, sides);
+                    // Every function's calldata was built here, which is no lane's either: a
+                    // function whose contract comes late would start behind by what the
+                    // others' took. Puppet V2's `borrow`, 12 steps, waited for 28,000 steps of
+                    // the router's functions.
+                    built = pool.len();
                 } else {
                     lane.group
                         .pending

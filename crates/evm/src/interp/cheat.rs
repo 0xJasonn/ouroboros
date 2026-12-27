@@ -1228,19 +1228,18 @@ impl Machine {
         self.cheat_return(pool, ret, returned, true)
     }
 
-    /// Returns `bytes`, the calldata of `signature` that `createCalldata` picked for this
-    /// path, from the cheat's call.
+    /// Returns the calldata of `choice`, which `createCalldata` picked for this path, from
+    /// the cheat's call.
     pub(super) fn chosen(
         &mut self,
         pool: &mut ExprPool,
         ret: Ret,
-        signature: String,
-        bytes: Vec<Byte>,
+        choice: CalldataChoice,
     ) -> Result<(), Exit> {
-        let returned = encode_bytes(&bytes);
+        let returned = encode_bytes(&choice.bytes);
         self.created.push_back(Created::Calldata {
-            signature: signature.into(),
-            bytes: bytes.into(),
+            signature: choice.signature,
+            bytes: choice.bytes,
         });
         self.cheat_return(pool, ret, returned, true)?;
         self.frame.index += 1;
@@ -1335,14 +1334,14 @@ impl Machine {
         &mut self,
         pool: &mut ExprPool,
         ret: Ret,
-        call: Option<(String, Vec<Byte>)>,
+        call: Option<CalldataChoice>,
     ) -> Result<(), Exit> {
         // A call too deep to start is recorded as none, so the counterexample doesn't show
         // a call that never ran.
         let call = call.filter(|_| self.callers.len() < CALL_DEPTH_LIMIT);
-        let bytes = call.as_ref().map(|(_, bytes)| bytes.clone());
+        let bytes = call.as_ref().map(|call| call.bytes.to_vec());
         self.created.push_back(Created::Reentry {
-            call: call.map(|(signature, bytes)| (signature.into(), bytes.into())),
+            call: call.map(|call| (call.signature, call.bytes)),
             bounded: false,
         });
         let program = self.world.code.get(&self.frame.call.account).map(Rc::clone);

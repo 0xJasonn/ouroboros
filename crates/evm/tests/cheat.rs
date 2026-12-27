@@ -1217,8 +1217,8 @@ impl Host for Choices {
             .into_iter()
             .zip(0u8..)
             .map(|(signature, byte)| CalldataChoice {
-                signature: signature.to_owned(),
-                bytes: vec![ouroboros_evm::Byte::Concrete(byte)],
+                signature: signature.into(),
+                bytes: vec![ouroboros_evm::Byte::Concrete(byte)].into(),
                 condition: None,
             })
             .collect())
@@ -1280,8 +1280,8 @@ impl Host for Counting {
         self.0.set(self.0.get() + 1);
         let byte = pool.fresh_var(prefix, Sort::BitVec(Width::BYTE));
         Ok(vec![CalldataChoice {
-            signature: String::from("a()"),
-            bytes: vec![ouroboros_evm::Byte::Symbolic(byte)],
+            signature: "a()".into(),
+            bytes: vec![ouroboros_evm::Byte::Symbolic(byte)].into(),
             condition: None,
         }])
     }
@@ -1545,8 +1545,8 @@ impl Host for Handler {
             return Err(format!("asked for {target:?}"));
         }
         Ok(vec![CalldataChoice {
-            signature: String::from("hit()"),
-            bytes: vec![ouroboros_evm::Byte::Concrete(0xaa)],
+            signature: "hit()".into(),
+            bytes: vec![ouroboros_evm::Byte::Concrete(0xaa)].into(),
             condition: None,
         }])
     }
@@ -1598,6 +1598,79 @@ fn execute_from_here_returns_at_once_at_the_call_depth_limit() {
         .collect();
     // The path that chose hit() records no call, since none could start.
     assert_eq!(reentries, [None, None]);
+}
+
+/// Offers `executeFromHere` three functions, the second under a condition that never holds.
+struct Handlers;
+
+impl Host for Handlers {
+    fn artifact(&self, _id: &str) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn calldata(
+        &self,
+        pool: &mut ExprPool,
+        _target: &CalldataTarget,
+        _include_view: bool,
+        _prefix: &str,
+    ) -> Result<Vec<CalldataChoice>, String> {
+        let never = pool.bool_const(false);
+        Ok([("a()", None), ("b()", Some(never)), ("c()", None)]
+            .into_iter()
+            .zip(0u8..)
+            .map(|((signature, condition), byte)| CalldataChoice {
+                signature: signature.into(),
+                bytes: vec![ouroboros_evm::Byte::Concrete(byte)].into(),
+                condition,
+            })
+            .collect())
+    }
+}
+
+#[test]
+fn execute_from_here_runs_each_call_offered_and_then_none() {
+    let mut body = Asm::default();
+    let body = body.call(SVM, &abi("executeFromHere()", &[])).ret(1);
+    // CALLER ADDRESS EQ, then JUMPI past the body, to JUMPDEST STOP: the call it makes to
+    // itself stops at once.
+    let mut code = Asm::default();
+    code.op(0x33).op(0x30).op(0x14);
+    let tail = u16::try_from(code.0.len() + 4 + body.len()).unwrap();
+    code.push(&tail.to_be_bytes()).op(0x57);
+    code.0.extend(body);
+    code.op(0x5b).op(0x00);
+    let (_, exploration) = run_with(&code.0, &Handlers);
+    let calls: Vec<Option<(&str, &[ouroboros_evm::Byte])>> = exploration
+        .paths
+        .iter()
+        .map(|path| {
+            assert!(
+                matches!(path.outcome, Outcome::Halted(Halt::Return(_))),
+                "{path:?}"
+            );
+            let [
+                Created::Reentry {
+                    call,
+                    bounded: false,
+                },
+            ] = path.state.created()
+            else {
+                panic!("one unbounded reentry, got {:?}", path.state.created());
+            };
+            call.as_ref()
+                .map(|(signature, bytes)| (&**signature, &**bytes))
+        })
+        .collect();
+    let byte = |byte| [ouroboros_evm::Byte::Concrete(byte)];
+    assert_eq!(
+        calls,
+        [
+            Some(("a()", byte(0).as_slice())),
+            Some(("c()", byte(2).as_slice())),
+            None
+        ]
+    );
 }
 
 #[test]

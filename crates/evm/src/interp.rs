@@ -1325,8 +1325,8 @@ pub enum CalldataTarget {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CalldataChoice {
     /// The function's signature, `foo(uint256[])`, or `receive()` or `fallback()`.
-    pub signature: String,
-    pub bytes: Vec<Byte>,
+    pub signature: Rc<str>,
+    pub bytes: Rc<[Byte]>,
     /// What the path must also assume for this call, if anything.
     pub condition: Option<ExprId>,
 }
@@ -1603,12 +1603,7 @@ pub fn explore_tx_until(
                 // The first side taken continues this path; each later one is a new path.
                 let mut first = true;
                 // `executeFromHere`'s path that calls nothing comes last.
-                let stays = execute.then(|| CalldataChoice {
-                    signature: String::new(),
-                    bytes: Vec::new(),
-                    condition: None,
-                });
-                let count = choices.len();
+                let choices = choices.into_iter().map(Some).chain(execute.then_some(None));
                 // Only a path's first call in the transaction: a sequence of calls would leave
                 // as many paths waiting as it has orders. A path from an aimed or late group
                 // stays there, or its turns would be the plain ones'.
@@ -1617,8 +1612,8 @@ pub fn explore_tx_until(
                     && matches!(lane.group.kind, Kind::Plain)
                     && !(machine.created.iter().skip(machine.tx.made))
                         .any(|created| matches!(created, Created::Calldata { .. }));
-                for (index, choice) in choices.into_iter().chain(stays).enumerate() {
-                    let side = match choice.condition {
+                for choice in choices {
+                    let side = match choice.as_ref().and_then(|choice| choice.condition) {
                         Some(cond) => {
                             machine.side(pool, config, pc, cond, &mut branches, &mut recorded)
                         }
@@ -1635,29 +1630,15 @@ pub fn explore_tx_until(
                         }
                         followed += 1;
                     }
-                    let function = choice.signature.clone();
-                    let done = if !execute {
-                        side.chosen(pool, ret, choice.signature, choice.bytes)
-                    } else if index < count {
-                        side.execute(pool, ret, Some((choice.signature, choice.bytes)))
-                    } else {
-                        side.execute(pool, ret, None)
-                    };
-                    match done {
-                        Ok(()) => sides.push((function, side)),
-                        // A stack overflow at most, with no revert data to judge.
-                        Err(Exit::Halt(halt)) => match side.end_frame(pool, config, halt) {
-                            Some(outcome) => paths.push(side.finish(outcome)),
-                            None => sides.push((function, side)),
-                        },
-                        Err(Exit::Stuck(reason)) => {
-                            paths.push(side.finish(Outcome::Stuck(Stuck { pc, reason })));
-                        }
-                        Err(Exit::Open(_)) => {
-                            let reason = StuckReason::SymbolicCheatArgument;
-                            paths.push(side.finish(Outcome::Stuck(Stuck { pc, reason })));
-                        }
-                    }
+                    let function = (choice.as_ref())
+                        .map_or_else(Rc::default, |choice| Rc::clone(&choice.signature));
+                    side.pick = Some(Box::new(Pick {
+                        pc,
+                        ret,
+                        execute,
+                        choice,
+                    }));
+                    sides.push((function, side));
                 }
                 if split {
                     lanes.split(&lane, sides);
@@ -1750,7 +1731,7 @@ pub fn explore_tx_until(
                         jumped.frame.index = index;
                         match &picked {
                             Some((function, Side::Jumped)) => {
-                                lanes.split(&lane, vec![(function.clone(), jumped)]);
+                                lanes.split(&lane, vec![(Rc::clone(function), jumped)]);
                             }
                             Some((_, Side::FellThrough)) | None => lane.group.pending.push(jumped),
                         }
@@ -1857,6 +1838,7 @@ fn start(
             reentries: 0,
             harness_split: false,
             landed: false,
+            pick: None,
             unpinned: false,
             swept: false,
             guessed: None,
@@ -3451,7 +3433,7 @@ impl Queue {
 #[derive(Default)]
 struct Lane {
     /// The function's signature or selector, or empty before any was picked.
-    function: String,
+    function: Rc<str>,
     group: Group,
     queue: Queue,
     /// The expressions built and the paths taken up following it, counted from the start of
@@ -3559,9 +3541,9 @@ impl Lanes {
     /// Gives each function in `sides`, the paths of `from` that called it, a lane, or a group
     /// in the lane an earlier path started for it: a lane each would share the search by how
     /// many paths came before the call.
-    fn split(&mut self, from: &Lane, sides: Vec<(String, Machine)>) {
+    fn split(&mut self, from: &Lane, sides: Vec<(Rc<str>, Machine)>) {
         // The host lists one function's calls together.
-        let mut functions: Vec<(String, Vec<Machine>)> = Vec::new();
+        let mut functions: Vec<(Rc<str>, Vec<Machine>)> = Vec::new();
         for (function, side) in sides {
             match functions.last_mut() {
                 Some((last, pending)) if *last == function => pending.push(side),
@@ -3592,6 +3574,18 @@ impl Lanes {
             }
         }
     }
+}
+
+/// The answer of `createCalldata`, or of `executeFromHere` if `execute`, that a path took at
+/// `pc`. The path gives it once it runs, as a cheat with thousands of answers leaves nearly all
+/// of their paths waiting: on Climber 134,000 of them held 2.8 GB of calldata and return data.
+#[derive(Clone)]
+struct Pick {
+    pc: Pc,
+    ret: cheat::Ret,
+    execute: bool,
+    /// The call, or `None` for the path on which `executeFromHere` calls nothing.
+    choice: Option<CalldataChoice>,
 }
 
 /// One path's state. Forking clones it; the transaction's inputs are shared.
@@ -3657,6 +3651,8 @@ struct Machine {
     /// Whether the instruction about to run again split on where writes landed
     /// ([`Memory::landing`]) and is on a side that doesn't split so again.
     landed: bool,
+    /// The cheat's answer this path took, still to be given: see [`Pick`].
+    pick: Option<Box<Pick>>,
     /// Whether [`Machine::pin`] still has to run for the last constraint, which
     /// [`Machine::waiting`] added.
     unpinned: bool,
@@ -3830,6 +3826,29 @@ impl Machine {
     ) -> Pause {
         if let Some(trail) = &mut self.trail {
             trail.break_off();
+        }
+        if let Some(pick) = self.pick.take() {
+            let Pick {
+                pc,
+                ret,
+                execute,
+                choice,
+            } = *pick;
+            let done = match choice {
+                Some(choice) if !execute => self.chosen(pool, ret, choice),
+                choice => self.execute(pool, ret, choice),
+            };
+            match done {
+                Ok(()) => {}
+                Err(Exit::Halt(halt)) => self.halting = Some(halt),
+                Err(Exit::Stuck(reason)) => {
+                    return Pause::Ended(Outcome::Stuck(Stuck { pc, reason }));
+                }
+                Err(Exit::Open(_)) => {
+                    let reason = StuckReason::SymbolicCheatArgument;
+                    return Pause::Ended(Outcome::Stuck(Stuck { pc, reason }));
+                }
+            }
         }
         let mut program = Rc::clone(&self.frame.program);
         loop {
@@ -4827,7 +4846,7 @@ impl Machine {
     /// where `taken` compares a symbolic selector of the test's call, or of the transaction,
     /// with a constant. Proxies between, which pass their calldata on by `DELEGATECALL`, count
     /// as the contract called; its own calls to others don't.
-    fn picked(&self, pool: &mut ExprPool, taken: ExprId) -> Option<(String, Side)> {
+    fn picked(&self, pool: &mut ExprPool, taken: ExprId) -> Option<(Rc<str>, Side)> {
         let (equal, side) = if let &Node::Not(equal) = pool.node(taken) {
             (equal, Side::FellThrough)
         } else {
@@ -4851,7 +4870,7 @@ impl Machine {
         let first = well_sorted(pool.bin(BinOp::Shr, shift, word));
         let constant = pool.word(U256::from(selector));
         (well_sorted(pool.eq(first, constant)) == equal)
-            .then(|| (format!("{selector:#010x}"), side))
+            .then(|| (format!("{selector:#010x}").into(), side))
     }
 
     /// [`Machine::side`], with the checker's costly stages when `search` says. A side
@@ -7617,8 +7636,8 @@ fn blob_hash(pool: &mut ExprPool, hashes: &[Word], index: Word) -> Word {
 }
 
 const _: () = assert!(
-    size_of::<Machine>() == 2912,
-    "a machine is 2912 bytes, copied at every fork"
+    size_of::<Machine>() == 2920,
+    "a machine is 2920 bytes, copied at every fork"
 );
 
 const _: () = assert!(

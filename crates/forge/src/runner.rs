@@ -1011,8 +1011,8 @@ impl ouroboros_evm::Host for Artifacts<'_> {
                 let calls = abi::nested(pool, function, &self.inner, self.lengths, &prefix)
                     .map_err(|error| format!("{}: {error}", function.signature()))?;
                 choices.extend(calls.into_iter().map(|(inside, bytes)| CalldataChoice {
-                    signature: format!("{} of {inside}", function.signature()),
-                    bytes,
+                    signature: format!("{} of {inside}", function.signature()).into(),
+                    bytes: bytes.into(),
                     condition: None,
                 }));
             }
@@ -1109,8 +1109,8 @@ fn calldata_choices(
                 .as_ref()
                 .and_then(|addresses| addresses.condition(pool, &call.args));
             choices.push(CalldataChoice {
-                signature: signature.clone(),
-                bytes: call.calldata,
+                signature: signature.as_str().into(),
+                bytes: call.calldata.into(),
                 condition,
             });
         }
@@ -1127,8 +1127,8 @@ fn calldata_choices(
             "fallback()"
         };
         choices.push(CalldataChoice {
-            signature: String::from(signature),
-            bytes: Vec::new(),
+            signature: signature.into(),
+            bytes: [].into(),
             condition: None,
         });
     }
@@ -1163,8 +1163,8 @@ fn calldata_choices(
             }));
             tried.push(bytes.len());
             choices.push(CalldataChoice {
-                signature: String::from("fallback()"),
-                bytes,
+                signature: "fallback()".into(),
+                bytes: bytes.into(),
                 condition,
             });
         }
@@ -5020,7 +5020,7 @@ mod tests {
         );
         let shapes: Vec<(&str, usize)> = choices
             .iter()
-            .map(|choice| (choice.signature.as_str(), choice.bytes.len()))
+            .map(|choice| (&*choice.signature, choice.bytes.len()))
             .collect();
         // With no `receive`, empty calldata reaches the fallback too.
         assert_eq!(
@@ -5085,7 +5085,7 @@ mod tests {
         .unwrap();
         let shapes: Vec<(&str, usize)> = choices
             .iter()
-            .map(|choice| (choice.signature.as_str(), choice.bytes.len()))
+            .map(|choice| (&*choice.signature, choice.bytes.len()))
             .collect();
         assert_eq!(
             shapes,

@@ -80,6 +80,8 @@ reason in its commit.
   a sequence of calls would leave as many paths waiting as it has orders. What `stop` builds isn't
   charged, since it depends on when the solvers answer, nor is the calldata of all the functions a
   path picks from, or those of the contract that comes last would start behind the rest.
+- **A picked call is built when its path runs** (`Pick`). A pick can leave thousands of paths
+  waiting, so a waiting path holds which call it took, not that call's calldata or frame.
 - **Paths share the calls a host offers.** Paths of one transaction that reach `createCalldata` or
   `executeFromHere` at the same place on their path get the same variables (`Tx::offers`). Never
   keep them past the transaction: a reverted one leaves its constraints but not its `created`, so

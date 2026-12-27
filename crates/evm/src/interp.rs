@@ -3,7 +3,7 @@
 //! errors.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -1503,7 +1503,7 @@ pub fn explore_tx_until(
                     machine.side(pool, config, at, cond, &mut branches, &mut recorded)
                 {
                     lane.queue.push(Group {
-                        pending: vec![side],
+                        pending: Pending::from(side),
                         parked: Vec::new(),
                         cost: 0,
                         kind: Kind::Aimed,
@@ -1525,7 +1525,7 @@ pub fn explore_tx_until(
                 }
                 for hit in hits {
                     lane.queue.push(Group {
-                        pending: vec![machine.waiting(pool, at, hit)],
+                        pending: Pending::from(machine.waiting(pool, at, hit)),
                         parked: Vec::new(),
                         cost: lane.group.cost,
                         kind: lane.group.kind,
@@ -1610,8 +1610,8 @@ pub fn explore_tx_until(
                 ret,
                 execute,
             } => {
-                // Pushed last to first, so the first choice runs first.
-                let mut sides = Vec::new();
+                let at = Picking { pc, ret, execute };
+                let mut sides: Vec<(Rc<str>, Waiting)> = Vec::new();
                 // The first side taken continues this path; each later one is a new path.
                 let mut first = true;
                 // `executeFromHere`'s path that calls nothing comes last.
@@ -1625,15 +1625,16 @@ pub fn explore_tx_until(
                     && !(machine.created.iter().skip(machine.tx.made))
                         .any(|created| matches!(created, Created::Calldata { .. }));
                 for choice in choices {
-                    let side = match choice.as_ref().and_then(|choice| choice.condition) {
-                        Some(cond) => {
-                            machine.side(pool, config, pc, cond, &mut branches, &mut recorded)
+                    let mut side = None;
+                    if let Some(cond) = choice.as_ref().and_then(|choice| choice.condition) {
+                        side = machine.side(pool, config, pc, cond, &mut branches, &mut recorded);
+                        if side.is_none() {
+                            continue;
                         }
-                        None => Some(machine.clone()),
-                    };
-                    let Some(mut side) = side else { continue };
+                    }
                     if !std::mem::take(&mut first) {
                         if followed >= config.path_limit {
+                            let side = side.unwrap_or_else(|| machine.clone());
                             paths.push(side.finish(Outcome::Stuck(Stuck {
                                 pc,
                                 reason: StuckReason::PathLimit,
@@ -1644,13 +1645,24 @@ pub fn explore_tx_until(
                     }
                     let function = (choice.as_ref())
                         .map_or_else(Rc::default, |choice| Rc::clone(&choice.signature));
-                    side.pick = Some(Box::new(Pick {
-                        pc,
-                        ret,
-                        execute,
-                        choice,
-                    }));
-                    sides.push((function, side));
+                    if let Some(mut side) = side {
+                        side.pick = Some(Box::new(Pick { at, choice }));
+                        sides.push((function, Waiting::from(side)));
+                    } else if let Some((last, waiting)) = sides.last_mut()
+                        && *last == function
+                        && let Some(picks) = &mut waiting.picks
+                    {
+                        picks.choices.push_back(choice);
+                    } else {
+                        let waiting = Waiting {
+                            machine: Box::new(machine.clone()),
+                            picks: Some(Picks {
+                                at,
+                                choices: VecDeque::from([choice]),
+                            }),
+                        };
+                        sides.push((function, waiting));
+                    }
                 }
                 if split {
                     lanes.split(&lane, sides);
@@ -1660,9 +1672,10 @@ pub fn explore_tx_until(
                     // the router's functions.
                     built = pool.len();
                 } else {
-                    lane.group
-                        .pending
-                        .extend(sides.into_iter().rev().map(|(_, side)| side));
+                    // The first choice runs first.
+                    for (_, side) in sides.into_iter().rev() {
+                        lane.group.pending.push_waiting(side);
+                    }
                 }
                 continue;
             }
@@ -1743,7 +1756,10 @@ pub fn explore_tx_until(
                         jumped.frame.index = index;
                         match &picked {
                             Some((function, Side::Jumped)) => {
-                                lanes.split(&lane, vec![(Rc::clone(function), jumped)]);
+                                lanes.split(
+                                    &lane,
+                                    vec![(Rc::clone(function), Waiting::from(jumped))],
+                                );
                             }
                             Some((_, Side::FellThrough)) | None => lane.group.pending.push(jumped),
                         }
@@ -1769,7 +1785,7 @@ pub fn explore_tx_until(
             fell_through.frame.index += 1;
             match picked {
                 Some((function, Side::FellThrough)) => {
-                    lanes.split(&lane, vec![(function, fell_through)]);
+                    lanes.split(&lane, vec![(function, Waiting::from(fell_through))]);
                 }
                 Some((_, Side::Jumped)) | None => lane.group.pending.push(fell_through),
             }
@@ -3279,7 +3295,7 @@ fn all_in_bounds(pool: &mut ExprPool, accesses: &[(Word, Word)], limit: MemSize)
 /// Paths followed depth first, apart from the other groups ([`explore_tx_until`]).
 #[derive(Default)]
 struct Group {
-    pending: Vec<Machine>,
+    pending: Pending,
     /// Paths whose last side the branch checker left without a witness wait until every
     /// path of the group with one has run: as forge --symbolic parks its hard branches, the
     /// cheap paths first. A hunt may give them turns before that ([`Config::hunt_unwitnessed`]).
@@ -3419,7 +3435,7 @@ impl Queue {
         let came = self.left;
         self.left += 1;
         self.push(Group {
-            pending: vec![machine],
+            pending: Pending::from(machine),
             parked: Vec::new(),
             cost: 0,
             kind: Kind::Late { came },
@@ -3498,7 +3514,6 @@ impl Hunt {
     /// one parked longest.
     fn start(&mut self, group: &mut Group, config: &Config) -> Option<Machine> {
         let at = |machine: &Machine| (machine.frame.call.code, machine.frame.index);
-        let newest = group.pending.len().checked_sub(1);
         self.starts += 1;
         self.parked =
             config.hunt_unwitnessed && self.starts.is_multiple_of(4) && !group.parked.is_empty();
@@ -3506,14 +3521,17 @@ impl Hunt {
             return Some(group.parked.remove(0));
         }
         let chosen = match self.starts % 3 {
-            0 => newest,
-            1 => newest.map(|_| 0),
-            _ => (0..group.pending.len()).min_by_key(|&index| {
-                (group.pending.get(index)).map(|machine| self.from.get(&at(machine)).copied())
-            }),
+            0 => group.pending.pop(),
+            1 => group.pending.remove_oldest(0),
+            _ => {
+                let rarest = (group.pending.waiting.iter().enumerate())
+                    .min_by_key(|(_, waiting)| self.from.get(&at(&waiting.machine)).copied())
+                    .map(|(index, _)| index);
+                rarest.and_then(|index| group.pending.remove_oldest(index))
+            }
         };
         let machine = match chosen {
-            Some(index) => group.pending.remove(index),
+            Some(machine) => machine,
             None => group.parked.pop()?,
         };
         *self.from.entry(at(&machine)).or_default() += 1;
@@ -3561,18 +3579,21 @@ impl Lanes {
     /// Gives each function in `sides`, the paths of `from` that called it, a lane, or a group
     /// in the lane an earlier path started for it: a lane each would share the search by how
     /// many paths came before the call.
-    fn split(&mut self, from: &Lane, sides: Vec<(Rc<str>, Machine)>) {
+    fn split(&mut self, from: &Lane, sides: Vec<(Rc<str>, Waiting)>) {
         // The host lists one function's calls together.
-        let mut functions: Vec<(Rc<str>, Vec<Machine>)> = Vec::new();
+        let mut functions: Vec<(Rc<str>, Vec<Waiting>)> = Vec::new();
         for (function, side) in sides {
             match functions.last_mut() {
-                Some((last, pending)) if *last == function => pending.push(side),
+                Some((last, sides)) if *last == function => sides.push(side),
                 _ => functions.push((function, vec![side])),
             }
         }
-        for (function, mut pending) in functions {
-            // The last of them runs first.
-            pending.reverse();
+        for (function, sides) in functions {
+            let mut pending = Pending::default();
+            // The first of them runs first.
+            for side in sides.into_iter().rev() {
+                pending.push_waiting(side);
+            }
             let group = Group {
                 pending,
                 ..Group::default()
@@ -3601,11 +3622,115 @@ impl Lanes {
 /// of their paths waiting: on Climber 134,000 of them held 2.8 GB of calldata and return data.
 #[derive(Clone)]
 struct Pick {
-    pc: Pc,
-    ret: cheat::Ret,
-    execute: bool,
+    at: Picking,
     /// The call, or `None` for the path on which `executeFromHere` calls nothing.
     choice: Option<CalldataChoice>,
+}
+
+/// The `createCalldata`, or `executeFromHere` if `execute`, at `pc` that a path picks a call at.
+#[derive(Clone, Copy)]
+struct Picking {
+    pc: Pc,
+    ret: Ret,
+    execute: bool,
+}
+
+/// The paths of a group still to run, oldest first.
+#[derive(Default)]
+struct Pending {
+    waiting: Vec<Waiting>,
+    /// How many paths they are.
+    paths: usize,
+}
+
+/// A path still to run, or one for each call it can pick, which differ in nothing else until
+/// they run. A state each took most of a hunt's memory: 640 for each `createCalldata` on Climber
+/// with arrays of up to 3, over 2 GB of a worker's 4. Taken up without a witness they are
+/// parked, a state each again.
+struct Waiting {
+    machine: Box<Machine>,
+    picks: Option<Picks>,
+}
+
+struct Picks {
+    at: Picking,
+    /// In the order offered, in which they run: the first is the newest path. Never empty.
+    choices: VecDeque<Option<CalldataChoice>>,
+}
+
+impl From<Machine> for Waiting {
+    fn from(machine: Machine) -> Self {
+        Self {
+            machine: Box::new(machine),
+            picks: None,
+        }
+    }
+}
+
+impl From<Machine> for Pending {
+    fn from(machine: Machine) -> Self {
+        Self {
+            waiting: vec![Waiting::from(machine)],
+            paths: 1,
+        }
+    }
+}
+
+impl Pending {
+    fn push(&mut self, machine: Machine) {
+        self.push_waiting(Waiting::from(machine));
+    }
+
+    fn push_waiting(&mut self, waiting: Waiting) {
+        self.paths += waiting
+            .picks
+            .as_ref()
+            .map_or(1, |picks| picks.choices.len());
+        self.waiting.push(waiting);
+    }
+
+    /// The newest path.
+    fn pop(&mut self) -> Option<Machine> {
+        let index = self.waiting.len().checked_sub(1)?;
+        self.take(index, VecDeque::pop_front)
+    }
+
+    /// The oldest path of those at `index`.
+    fn remove_oldest(&mut self, index: usize) -> Option<Machine> {
+        self.take(index, VecDeque::pop_back)
+    }
+
+    fn take(
+        &mut self,
+        index: usize,
+        next: fn(&mut VecDeque<Option<CalldataChoice>>) -> Option<Option<CalldataChoice>>,
+    ) -> Option<Machine> {
+        let waiting = self.waiting.get_mut(index)?;
+        let pick = waiting.picks.as_mut().and_then(|picks| {
+            let choice = next(&mut picks.choices)?;
+            let at = picks.at;
+            Some(Box::new(Pick { at, choice }))
+        });
+        let last = (waiting.picks.as_ref()).is_none_or(|picks| picks.choices.is_empty());
+        let mut machine = if last {
+            *self.waiting.remove(index).machine
+        } else {
+            (*waiting.machine).clone()
+        };
+        if pick.is_some() {
+            machine.pick = pick;
+        }
+        self.paths -= 1;
+        Some(machine)
+    }
+
+    fn len(&self) -> usize {
+        self.paths
+    }
+
+    fn is_empty(&self) -> bool {
+        self.waiting.is_empty()
+    }
 }
 
 /// One path's state. Forking clones it; the transaction's inputs are shared.
@@ -3848,12 +3973,8 @@ impl Machine {
             trail.break_off();
         }
         if let Some(pick) = self.pick.take() {
-            let Pick {
-                pc,
-                ret,
-                execute,
-                choice,
-            } = *pick;
+            let Pick { at, choice } = *pick;
+            let Picking { pc, ret, execute } = at;
             let done = match choice {
                 Some(choice) if !execute => self.chosen(pool, ret, choice),
                 choice => self.execute(pool, ret, choice),

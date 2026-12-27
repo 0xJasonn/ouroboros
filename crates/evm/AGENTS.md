@@ -85,7 +85,8 @@ reason in its commit.
   rule is often one of them. So one start in four takes the path parked longest, which isn't parked
   again. Each costs the exact stage, so only `--hunt`'s long rounds and single checks do it.
 - **A picked call is built when its path runs** (`Pick`). A pick can leave thousands of paths
-  waiting, so a waiting path holds which call it took, not that call's calldata or frame.
+  waiting, so a waiting path holds which call it took, not that call's calldata or frame, and the
+  paths of one pick share one state (`Waiting`) in the order they would have waited in.
 - **Paths share the calls a host offers.** Paths of one transaction that reach `createCalldata` or
   `executeFromHere` at the same place on their path get the same variables (`Tx::offers`). Never
   keep them past the transaction: a reverted one leaves its constraints but not its `created`, so

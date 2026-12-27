@@ -1628,19 +1628,23 @@ impl Host for Handlers {
     }
 }
 
-#[test]
-fn execute_from_here_runs_each_call_offered_and_then_none() {
+/// Calls `executeFromHere`, whose call back to the code stops at once.
+fn reentering() -> Vec<u8> {
     let mut body = Asm::default();
     let body = body.call(SVM, &abi("executeFromHere()", &[])).ret(1);
-    // CALLER ADDRESS EQ, then JUMPI past the body, to JUMPDEST STOP: the call it makes to
-    // itself stops at once.
+    // CALLER ADDRESS EQ, then JUMPI past the body, to JUMPDEST STOP.
     let mut code = Asm::default();
     code.op(0x33).op(0x30).op(0x14);
     let tail = u16::try_from(code.0.len() + 4 + body.len()).unwrap();
     code.push(&tail.to_be_bytes()).op(0x57);
     code.0.extend(body);
     code.op(0x5b).op(0x00);
-    let (_, exploration) = run_with(&code.0, &Handlers);
+    code.0
+}
+
+#[test]
+fn execute_from_here_runs_each_call_offered_and_then_none() {
+    let (_, exploration) = run_with(&reentering(), &Handlers);
     let calls: Vec<Option<(&str, &[ouroboros_evm::Byte])>> = exploration
         .paths
         .iter()
@@ -1671,6 +1675,78 @@ fn execute_from_here_runs_each_call_offered_and_then_none() {
             None
         ]
     );
+}
+
+/// Offers several calls of one function, one under a condition, and one of another.
+struct Overloads;
+
+impl Host for Overloads {
+    fn artifact(&self, _id: &str) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn calldata(
+        &self,
+        pool: &mut ExprPool,
+        _target: &CalldataTarget,
+        _include_view: bool,
+        _prefix: &str,
+    ) -> Result<Vec<CalldataChoice>, String> {
+        let open = pool.fresh_var("open", Sort::Bool);
+        let calls = [
+            ("a()", None),
+            ("a()", None),
+            ("a()", Some(open)),
+            ("a()", None),
+            ("a()", None),
+            ("b()", None),
+        ];
+        Ok((calls.into_iter().zip(0u8..))
+            .map(|((signature, condition), byte)| CalldataChoice {
+                signature: signature.into(),
+                bytes: vec![ouroboros_evm::Byte::Concrete(byte)].into(),
+                condition,
+            })
+            .collect())
+    }
+}
+
+#[test]
+fn paths_of_one_pick_wait_as_if_each_were_its_own() {
+    // The calls in the order their paths ended, and how many paths were left waiting.
+    let run = |hunt| {
+        let config = Config {
+            hunt,
+            ..Config::default()
+        };
+        let (_, exploration) = run_in(&reentering(), &Overloads, &[], &config);
+        let calls: Vec<Option<ouroboros_evm::Byte>> = (exploration.paths.iter())
+            .map(|path| match path.state.created() {
+                [Created::Reentry { call, bounded: _ }] => call.as_ref().map(|(_, bytes)| bytes[0]),
+                other => panic!("one reentry, got {other:?}"),
+            })
+            .collect();
+        (calls, exploration.dropped)
+    };
+    let calls = |bytes: &[Option<u8>]| -> Vec<Option<ouroboros_evm::Byte>> {
+        (bytes.iter())
+            .map(|byte| byte.map(ouroboros_evm::Byte::Concrete))
+            .collect()
+    };
+    let offered = [Some(0), Some(1), Some(2), Some(3), Some(4), Some(5), None];
+    assert_eq!(run(None), (calls(&offered), 0));
+    // By turns the newest, the oldest and the one where fewest were started.
+    let hunted = [Some(0), None, Some(5), Some(1), Some(4), Some(3), Some(2)];
+    assert_eq!(run(Some(u64::MAX)), (calls(&hunted), 0));
+    let mut cut = Vec::new();
+    for most in 3..20 {
+        let (ended, dropped) = run(Some(most));
+        assert_eq!(ended, calls(&hunted)[..ended.len()], "{most} steps");
+        assert_eq!(ended.len() + dropped, hunted.len(), "{most} steps");
+        cut.push(dropped);
+    }
+    cut.dedup();
+    assert_eq!(cut, [5, 4, 3, 2, 1, 0]);
 }
 
 #[test]

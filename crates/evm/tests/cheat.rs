@@ -1343,6 +1343,36 @@ fn a_call_after_a_reverted_transaction_is_offered_anew() {
 }
 
 #[test]
+fn paths_share_the_inputs_they_make_and_one_paths_inputs_differ() {
+    // Two paths make the same two values, the split before them.
+    let mut asm = Asm(splits_around_create_calldata(0));
+    asm.0.truncate(asm.0.len() - Asm::default().ret(1).len());
+    for _ in 0..2 {
+        asm.call(SVM, &abi("createUint256(string)", &[string("x")]));
+    }
+    asm.call(
+        SVM,
+        &abi("createBytes(uint256,string)", &[word(3), string("x")]),
+    );
+    let (_, exploration) = run_with(&asm.ret(1), &Counting::default());
+    let [a, b] = exploration.paths.as_slice() else {
+        panic!("{exploration:?}");
+    };
+    assert_eq!(a.state.created(), b.state.created());
+    let [
+        ..,
+        Created::Var(first),
+        Created::Var(second),
+        Created::Bytes { array, .. },
+    ] = a.state.created()
+    else {
+        panic!("{:?}", a.state.created());
+    };
+    assert_ne!(first, second);
+    assert_ne!(first, array);
+}
+
+#[test]
 fn paths_share_the_calls_execute_from_here_offers() {
     let mut code = splits_around_create_calldata(0);
     code.truncate(code.len() - Asm::default().ret(1).len());

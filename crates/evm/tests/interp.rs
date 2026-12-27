@@ -1422,6 +1422,18 @@ fn call_to_calldata_address(prefix: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn the_code_size_of_a_symbolic_address_is_a_choice_and_not_a_path_for_each_account() {
+    // PUSH0 CALLDATALOAD EXTCODESIZE PUSH1 7 JUMPI STOP JUMPDEST STOP
+    let code = [0x5f, 0x35, 0x3b, 0x60, 0x07, 0x57, 0x00, 0x5b, 0x00];
+    let exploration = explore_in(&code[..], &Env::default());
+    let all_stop =
+        (exploration.paths.iter()).all(|path| path.outcome == Outcome::Halted(Halt::Stop));
+    assert!(all_stop, "{:?}", exploration.paths);
+    // The accounts with code on one side, every other address on the other, however many there are.
+    assert_eq!(exploration.paths.len(), 2);
+}
+
+#[test]
 fn a_call_to_a_symbolic_address_splits_on_each_precompile() {
     let exploration = explore_in(&call_to_calldata_address(&[]), &Env::default());
     // The account running, each precompile, which runs on the empty input, then an

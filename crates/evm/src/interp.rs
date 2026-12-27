@@ -1930,6 +1930,9 @@ struct World {
     /// Transient storage, which starts as zero in every transaction: empty between them.
     transient: OrdMap<Address, Storage>,
     /// The slots accessed in the transaction: empty between them.
+    /// The variables the `create*` cheats gave, by how many values their path had made, their
+    /// name and their sort: shared and kept as `offers` are.
+    inputs: RefCell<FxHashMap<(usize, String, Sort), ExprId>>,
     warm: arbitrary::Warm,
     /// By [`account_key`], so any address has one; missing accounts have none.
     balances: Storage,
@@ -2394,6 +2397,7 @@ fn starting_witness(pool: &ExprPool, tx: &TxInput, call: &Call, witness: &mut Mo
             address: _,
             calldata: Calldata::Symbolic { max_size },
         },
+        inputs: RefCell::default(),
         CallInput::Symbolic { bytes: _, size },
         made: state.created.len(),
     ) = (&tx.to, &call.calldata)
@@ -7422,6 +7426,12 @@ pub(super) fn hash(pool: &mut ExprPool, data: &[Byte]) -> Word {
     }
     if concrete.len() == data.len() {
         return Word::Concrete(pool.keccak_bytes(&concrete));
+                let address = self.peek(0).ok_or(Exit::Halt(Halt::StackUnderflow))?;
+                if let Some(size) = self.size_choice(pool, address) {
+                    self.pop()?;
+                    self.push(size)?;
+                    return Ok(Next::Continue);
+                }
     }
     let mut bytes = Vec::with_capacity(data.len());
     for &byte in data {

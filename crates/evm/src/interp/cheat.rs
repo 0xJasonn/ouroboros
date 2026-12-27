@@ -1092,7 +1092,7 @@ impl Machine {
                     .ok()
                     .and_then(Width::new)
                     .ok_or(Exit::Stuck(StuckReason::InvalidCheatArgument))?;
-                let var = pool.fresh_var(&name, Sort::BitVec(width));
+                let var = self.fresh_input(pool, &name, Sort::BitVec(width));
                 self.created.push_back(Created::Var(var));
                 let wide = well_sorted(pool.zero_extend(256 - width.bits(), var));
                 let mut value = Word::from_expr(pool, wide);
@@ -1108,7 +1108,7 @@ impl Machine {
                 let name = symbol_name(&string_arg(pool, args, 0)?);
                 let value = match fresh {
                     Fresh::Word => {
-                        let var = pool.fresh_var(&name, Sort::BitVec(Width::WORD));
+                        let var = self.fresh_input(pool, &name, Sort::BitVec(Width::WORD));
                         self.created.push_back(Created::Var(var));
                         var
                     }
@@ -1116,7 +1116,7 @@ impl Machine {
                     Fresh::Bool => self.fresh_extended(pool, &name, width(1)),
                     Fresh::Bytes4 => {
                         // Left-aligned, as `bytes4` is in a word.
-                        let var = pool.fresh_var(&name, Sort::BitVec(width(32)));
+                        let var = self.fresh_input(pool, &name, Sort::BitVec(width(32)));
                         self.created.push_back(Created::Var(var));
                         let zeros = well_sorted(pool.bv_const(U256::ZERO, width(224)));
                         well_sorted(pool.concat(var, zeros))
@@ -1463,7 +1463,7 @@ impl Machine {
                     // A word whose bits from 8n up are clear: a shift by 256 clears every
                     // bit, so `n = 32` leaves it unbounded. Kontrol doesn't run the cheat
                     // for `n` outside 1..=32, so those paths are assumed away.
-                    let var = pool.fresh_var(&name, Sort::BitVec(Width::WORD));
+                    let var = self.fresh_input(pool, &name, Sort::BitVec(Width::WORD));
                     self.created.push_back(Created::Var(var));
                     let n = bytes.expr(pool);
                     let shift = word::bin(pool, BinOp::Shl, Word::Concrete(U256::from(3)), bytes);
@@ -1526,7 +1526,7 @@ impl Machine {
             .ok()
             .filter(|&size| size <= config.memory_limit.get())
             .ok_or(Exit::Halt(Halt::MemoryLimit))?;
-        let array = pool.fresh_var(name, CALLDATA);
+        let array = self.fresh_input(pool, name, CALLDATA);
         self.created.push_back(Created::Bytes { array, size });
         let mut bytes = Vec::with_capacity(size);
         for index in 0..size {
@@ -1537,8 +1537,16 @@ impl Machine {
         Ok(encode_bytes(&bytes))
     }
 
+    /// The variable a cheat that makes one gives, to be added to [`Machine::created`]: the
+    /// transaction's paths that made as many values before share it, as they do the calls a host
+    /// offers ([`super::Tx::offers`]), so ones that split before the cheat may merge after.
+    fn fresh_input(&self, pool: &mut ExprPool, name: &str, sort: Sort) -> ExprId {
+        let key = (self.created.len(), name.to_owned(), sort);
+        *(self.tx.inputs.borrow_mut().entry(key)).or_insert_with(|| pool.fresh_var(name, sort))
+    }
+
     fn fresh_extended(&mut self, pool: &mut ExprPool, name: &str, width: Width) -> ExprId {
-        let var = pool.fresh_var(name, Sort::BitVec(width));
+        let var = self.fresh_input(pool, name, Sort::BitVec(width));
         self.created.push_back(Created::Var(var));
         well_sorted(pool.zero_extend(256 - width.bits(), var))
     }

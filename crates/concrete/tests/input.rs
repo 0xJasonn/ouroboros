@@ -12,8 +12,8 @@ use alloy_json_abi::Function;
 use alloy_primitives::{Address, U256, address};
 use ouroboros_concrete::input::{
     Domain, MAX_ARRAY, MAX_BYTES, MAX_LEARNED, MAX_TUPLES, Rng, calldata, draw, draw_call,
-    holdings, leaf_words, leaves, mutate_call, round, set_leaf, shrink_call, shrinks, uint_leaves,
-    value, word_within,
+    holdings, leaf_words, leaves, magnitude, mutate_call, round, set_leaf, shrink_call, shrinks,
+    uint_leaves, value, word_within,
 };
 use ouroboros_evm::abi::{ArgValue, Scalar, Type};
 use ouroboros_expr::Width;
@@ -993,4 +993,71 @@ fn leaves_come_with_their_types() {
     assert_eq!(types.len(), leaf_words(&args).len());
     assert_eq!(types.last(), Some(&Some(uint(8))));
     assert!(types.iter().rev().skip(1).all(Option::is_none), "{types:?}");
+}
+
+/// A draw at a shared scale takes no amount from what the sender holds, which has a scale of
+/// its own.
+#[test]
+fn magnitudes_leave_out_the_senders_holdings() {
+    let held = U256::from(123_456_789u64);
+    let (inputs, _) = signature("f(uint256)");
+    let draws = |magnitudes| {
+        let mut domain = domain();
+        domain.words.clear();
+        domain.holdings = vec![held];
+        domain.magnitudes = magnitudes;
+        let mut rng = Rng::new(11);
+        (0..2000)
+            .filter(|_| leaf(&draw(&inputs[0], &domain, &mut rng)) == Some(held))
+            .count()
+    };
+    assert!(draws(None) > 0);
+    assert_eq!(draws(Some(9)), 0);
+}
+
+/// A magnitude is a digit times a power of ten up to the top, never past the type's range;
+/// each digit and each power up to the top comes up, and an `intN` takes both signs.
+#[test]
+fn magnitudes_are_digits_times_powers_of_ten_up_to_the_top() {
+    let mut rng = Rng::new(7);
+    let ten = U256::from(10u8);
+    let mut powers = [false; 4];
+    let mut digits = [false; 10];
+    for _ in 0..2000 {
+        let value = magnitude(Scalar::Uint(Width::WORD), 3, &mut rng);
+        let (mut digit, mut power) = (value, 0);
+        while digit % ten == U256::ZERO {
+            digit /= ten;
+            power += 1;
+        }
+        assert!(
+            digit >= U256::from(1u8) && digit <= U256::from(9u8),
+            "{value}"
+        );
+        assert!(power <= 3, "{value} past 10^3");
+        powers[power] = true;
+        digits[digit.to::<usize>()] = true;
+    }
+    assert!(powers.iter().all(|&seen| seen), "{powers:?}");
+    assert!(digits[1..].iter().all(|&seen| seen), "{digits:?}");
+    // 10^2 is the largest power a uint8 holds; 9 * 10^2 is clamped to 255.
+    for _ in 0..500 {
+        assert!(magnitude(Scalar::Uint(Width::BYTE), 77, &mut rng) <= U256::from(255u8));
+    }
+    let signed: Vec<U256> = (0..500)
+        .map(|_| magnitude(Scalar::Int(Width::BYTE), 77, &mut rng))
+        .collect();
+    assert!(
+        signed.iter().all(|&word| word <= U256::from(255u8)),
+        "{signed:?}"
+    );
+    assert!(
+        signed.iter().any(|&word| word > U256::from(127u8)),
+        "a negative"
+    );
+    assert!(
+        signed.iter().any(|&word| word <= U256::from(127u8)),
+        "a positive"
+    );
+    assert_eq!(magnitude(Scalar::Address, 5, &mut rng), U256::ZERO);
 }

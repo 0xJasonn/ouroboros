@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 4635438c0440abd5a5586a75d884f19228287a91837b92fb080e1e879a18df22 # shrinks to x = 0, y = 1, lo = 0
+cc 6bf88cc737067d1c70dbeb1e262f6264374553f825b07bac41ee20edcdb6f34e # shrinks to op = SDiv, narrow = false, a = Sample { value: 6277101735386680763835789423207666416102355444464034512896, below: 0, above: 6277101735386680763835789423207666416102355444464034512896, known: 0 }, b = Sample { value: 255, below: 1, above: 0, known: 116 }
+cc c9341dc5a01244de8f6bc558006fb2f1185efb0fc02586acb3a7dee43dc16af8 # shrinks to op = SMod, narrow = false, a = Sample { value: 255, below: 0, above: 0, known: 0 }, b = Sample { value: 256, below: 0, above: 0, known: 0 }

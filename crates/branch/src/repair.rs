@@ -10,7 +10,12 @@
 //! variables. A candidate is kept if it makes more conjuncts hold. When none does alone,
 //! each is tried again with every equality it leaves failing solved for another variable:
 //! one level of follow-up, so `i := 30` can bring `f == i + a * t` along by changing `f`.
-//! Conditions over several variables are fixed one change at a time.
+//! Conditions over several variables are fixed one change at a time, with one exception: a
+//! product whose factors are both zero, as in the witness most paths start with, moves with
+//! neither alone, so one becomes 1 and the other takes the product's value.
+//!
+//! A remainder is hit by solving the congruence for a factor of its dividend, through the
+//! other factor's inverse modulo the divisor.
 //!
 //! Inversion keeps the model's value in bits an operator drops (outside a mask, shifted
 //! out), so it is exact only when those operators sit outside any addition: under one,
@@ -25,14 +30,14 @@
 //! every balance read there would turn zero and the change would break the conjuncts
 //! those reads keep.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 use alloy_primitives::U256;
 use fixedbitset::FixedBitSet;
 use ouroboros_expr::{
-    BinOp, Evaluator, ExprId, ExprPool, FunId, Model, Node, Sort, Value, Values, VarId,
+    BinOp, Evaluator, ExprId, ExprPool, FunId, Model, Node, Sort, Value, Values, VarId, Width,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::knowledge::width_of;
 
@@ -76,7 +81,7 @@ pub(crate) fn repair(
             // carry their values along, on a copy of the model.
             let (var, value) = match change {
                 Change::Var(var, value) if unknown.is_empty() => (var, value),
-                change @ (Change::Var(_, _) | Change::Entry { .. }) => {
+                change @ (Change::Var(_, _) | Change::Pair(_, _) | Change::Entry { .. }) => {
                     let mut next = model.clone();
                     if change.clone().apply(pool, &mut next).is_err()
                         || carry(pool, &unknown, &model, &mut next).is_err()
@@ -290,8 +295,10 @@ fn followed(
     first: Change,
 ) -> Option<Model> {
     let mut changed = Vec::new();
-    if let Change::Var(var, _) = &first {
-        changed.push(*var);
+    match &first {
+        Change::Var(var, _) => changed.push(*var),
+        Change::Pair((a, _), (b, _)) => changed.extend([*a, *b]),
+        Change::Entry { .. } => {}
     }
     let mut model = {
         let mut next = model.clone();
@@ -319,7 +326,7 @@ fn followed(
         };
         let var = match &change {
             Change::Var(var, _) => Some(*var),
-            Change::Entry { .. } => None,
+            Change::Pair(_, _) | Change::Entry { .. } => None,
         };
         let mut next = model.clone();
         if change.apply(pool, &mut next).is_err()
@@ -373,6 +380,8 @@ fn bv_value(evaluator: &mut Evaluator<'_>, id: ExprId) -> Option<U256> {
 enum Change {
     /// A variable's value.
     Var(VarId, Value),
+    /// Two variables' values, where neither helps alone.
+    Pair((VarId, Value), (VarId, Value)),
     /// An unknown function's value at the arguments' values.
     Entry {
         fun: FunId,
@@ -385,18 +394,51 @@ impl Change {
     fn apply(self, pool: &ExprPool, model: &mut Model) -> Result<(), ouroboros_expr::SortError> {
         match self {
             Self::Var(var, value) => model.assign(pool, var, value),
+            Self::Pair((a, x), (b, y)) => {
+                model.assign(pool, a, x)?;
+                model.assign(pool, b, y)
+            }
             Self::Entry { fun, args, value } => model.define(pool, fun, args, value),
         }
     }
 }
 
-/// Candidate changes, in a fixed order, from the conjuncts the model falsifies.
-fn candidates(pool: &ExprPool, evaluator: &mut Evaluator<'_>, failing: &[ExprId]) -> Vec<Change> {
-    let mut out = Vec::new();
-    let nodes = pool.reachable_all(failing);
+/// How many comparisons are tried before the rest. A power such as `10 ** decimals` is an
+/// `ite` for each exponent, whose comparisons would take the whole budget before the one the
+/// condition makes of its quotient. Each gives up to 10 exact targets, so 4 leave a default
+/// budget room for their ranges.
+const NEAREST: usize = 4;
+
+/// The [`NEAREST`] nodes of `failing` closest to its roots that `compares`, breadth first.
+fn nearest(pool: &ExprPool, failing: &[ExprId], compares: impl Fn(&ExprId) -> bool) -> Vec<ExprId> {
+    let mut found = Vec::new();
+    let mut seen: FxHashSet<ExprId> = failing.iter().copied().collect();
+    let mut queue: VecDeque<ExprId> = failing.iter().copied().collect();
+    while let Some(id) = queue.pop_front() {
+        if compares(&id) {
+            found.push(id);
+            if found.len() == NEAREST {
+                break;
+            }
+        }
+        pool.for_each_child(id, |child| {
+            if seen.insert(child) {
+                queue.push_back(child);
+            }
+        });
+    }
+    found
+}
+
+/// Makes each side of a comparison hit the other side's value, or just miss it.
+fn hit_targets(
+    pool: &ExprPool,
+    evaluator: &mut Evaluator<'_>,
+    comparisons: &[ExprId],
+    out: &mut Vec<Change>,
+) {
     let one = U256::from(1u8);
-    // Make each side of a comparison hit the other side's value, or just miss it.
-    for &id in &nodes {
+    for &id in comparisons {
         let (a, b) = match pool.node(id) {
             Node::Eq(a, b) | Node::Ult(a, b) | Node::Slt(a, b) => (*a, *b),
             Node::Bool(_)
@@ -450,10 +492,19 @@ fn candidates(pool: &ExprPool, evaluator: &mut Evaluator<'_>, failing: &[ExprId]
             }
         }
     }
-    // Bring each side of a comparison into the range that flips it, through operators that
-    // are monotone in one operand: a ratio held to a narrow window, such as
-    // `1e18 * debt / deposits` within a billionth of one, has no exact target to invert.
-    for &id in &nodes {
+}
+
+/// Brings each side of a comparison into the range that flips it, through operators that
+/// are monotone in one operand: a ratio held to a narrow window, such as
+/// `1e18 * debt / deposits` within a billionth of one, has no exact target to invert.
+fn reach_ranges(
+    pool: &ExprPool,
+    evaluator: &mut Evaluator<'_>,
+    comparisons: &[ExprId],
+    out: &mut Vec<Change>,
+) {
+    let one = U256::from(1u8);
+    for &id in comparisons {
         let (a, b, equal) = match pool.node(id) {
             Node::Ult(a, b) => (*a, *b, false),
             Node::Eq(a, b) => (*a, *b, true),
@@ -522,8 +573,31 @@ fn candidates(pool: &ExprPool, evaluator: &mut Evaluator<'_>, failing: &[ExprId]
             }
         }
         for (term, lo, hi) in goals {
-            invert_range(pool, evaluator, term, lo, hi, &mut out);
+            invert_range(pool, evaluator, term, lo, hi, out);
         }
+    }
+}
+
+/// Candidate changes, in a fixed order, from the conjuncts the model falsifies.
+fn candidates(pool: &ExprPool, evaluator: &mut Evaluator<'_>, failing: &[ExprId]) -> Vec<Change> {
+    let mut out = Vec::new();
+    let nodes = pool.reachable_all(failing);
+    let one = U256::from(1u8);
+    let compares = |&id: &ExprId| {
+        matches!(
+            pool.node(id),
+            Node::Eq(_, _) | Node::Ult(_, _) | Node::Slt(_, _)
+        )
+    };
+    let near = nearest(pool, failing, compares);
+    let (near, far): (Vec<ExprId>, Vec<ExprId>) = nodes
+        .iter()
+        .copied()
+        .filter(compares)
+        .partition(|id| near.contains(id));
+    for group in [near, far] {
+        hit_targets(pool, evaluator, &group, &mut out);
+        reach_ranges(pool, evaluator, &group, &mut out);
     }
     // Every constant of the failing conjuncts, and its neighbours, for every variable.
     let mut constants = BTreeSet::new();
@@ -636,7 +710,9 @@ fn invert(
                     match &change {
                         None => change = Some(Change::Var(*var, value)),
                         Some(Change::Var(changed, old)) if changed == var && *old == value => {}
-                        Some(Change::Var(_, _) | Change::Entry { .. }) => return None,
+                        Some(Change::Var(_, _) | Change::Pair(_, _) | Change::Entry { .. }) => {
+                            return None;
+                        }
                     }
                     break;
                 }
@@ -657,7 +733,9 @@ fn invert(
                     match &change {
                         None => change = Some(entry),
                         Some(old) if *old == entry => {}
-                        Some(Change::Var(_, _) | Change::Entry { .. }) => return None,
+                        Some(Change::Var(_, _) | Change::Pair(_, _) | Change::Entry { .. }) => {
+                            return None;
+                        }
                     }
                     break;
                 }
@@ -669,7 +747,9 @@ fn invert(
                     let mut entries = match change.take() {
                         None => evaluator.eval(*array),
                         Some(Change::Var(changed, entries)) if changed == *var => entries,
-                        Some(Change::Var(_, _) | Change::Entry { .. }) => return None,
+                        Some(Change::Var(_, _) | Change::Pair(_, _) | Change::Entry { .. }) => {
+                            return None;
+                        }
                     };
                     let Value::Array(stored) = &mut entries else {
                         return None;
@@ -797,6 +877,9 @@ const RANGE_GOALS: usize = 32;
 /// extensions and low extracts. A variable gets the value of its range nearest its own and
 /// the range's middle, which keeps clear of a strict bound on the same ratio elsewhere. Any
 /// other operator takes the point of the range nearest its value, inverted exactly.
+///
+/// Under a product, a factor of zero is set to 1 ([`Goal::lifted`]) for the other to reach the
+/// range, and a remainder's dividend is solved for modulo its divisor ([`congruent`]).
 fn invert_range(
     pool: &ExprPool,
     evaluator: &mut Evaluator<'_>,
@@ -806,9 +889,20 @@ fn invert_range(
     out: &mut Vec<Change>,
 ) {
     let one = U256::from(1u8);
-    let mut goals = vec![(term, lo, hi)];
+    let mut goals = vec![Goal {
+        term,
+        lo,
+        hi,
+        lifted: None,
+    }];
     let mut worked = 0usize;
-    while let Some((term, lo, hi)) = goals.pop() {
+    while let Some(Goal {
+        term,
+        lo,
+        hi,
+        lifted,
+    }) = goals.pop()
+    {
         worked += 1;
         if worked > RANGE_GOALS {
             return;
@@ -822,11 +916,30 @@ fn invert_range(
             continue;
         }
         let nearest = now.clamp(lo, hi);
+        let goal = |term, lo, hi| Goal {
+            term,
+            lo,
+            hi,
+            lifted: lifted.clone(),
+        };
+        if lifted.is_none()
+            && let Some((dividend, divisor)) = remainder(pool, term)
+            && let Some(modulus) = bv_value(evaluator, divisor)
+            && lo < modulus
+        {
+            let target = now.clamp(lo, hi.min(modulus - one));
+            congruent(pool, evaluator, dividend, (target, modulus), &mut goals);
+        }
         match pool.node(term) {
             Node::Var(var) => {
                 let middle = lo + (hi - lo) / U256::from(2u8);
                 for value in [nearest, middle] {
-                    let change = Change::Var(*var, Value::Bv { value, width });
+                    let value = Value::Bv { value, width };
+                    let change = match &lifted {
+                        None => Change::Var(*var, value),
+                        Some((factor, _)) if factor == var => continue,
+                        Some(factor) => Change::Pair(factor.clone(), (*var, value)),
+                    };
                     if !out.contains(&change) {
                         out.push(change);
                     }
@@ -836,20 +949,20 @@ fn invert_range(
                 if let Some(inner) = width_of(pool, *arg)
                     && lo <= inner.mask()
                 {
-                    goals.push((*arg, lo, hi.min(inner.mask())));
+                    goals.push(goal(*arg, lo, hi.min(inner.mask())));
                 }
             }
             Node::Extract { hi: _, lo: 0, arg } => {
                 if let Some(whole) = bv_value(evaluator, *arg) {
                     let kept = whole & !mask;
-                    goals.push((*arg, kept | lo, kept | hi));
+                    goals.push(goal(*arg, kept | lo, kept | hi));
                 }
             }
             Node::Ite(c, a, b) => {
                 let taken = if is_true(evaluator, *c) { *a } else { *b };
-                goals.push((taken, lo, hi));
+                goals.push(goal(taken, lo, hi));
             }
-            Node::BvNot(a) => goals.push((*a, !hi & mask, !lo & mask)),
+            Node::BvNot(a) => goals.push(goal(*a, !hi & mask, !lo & mask)),
             Node::Bin(op, a, b) => {
                 let (a, b) = (*a, *b);
                 for (operand, other, left) in [(a, b, true), (b, a, false)] {
@@ -901,7 +1014,18 @@ fn invert_range(
                     if let Some((bottom, top)) = range
                         && bottom <= top
                     {
-                        goals.push((operand, bottom, top));
+                        goals.push(goal(operand, bottom, top));
+                    } else if *op == BinOp::Mul
+                        && k == U256::ZERO
+                        && lifted.is_none()
+                        && let Some(factor) = to_one(pool, evaluator, other)
+                    {
+                        goals.push(Goal {
+                            term: operand,
+                            lo,
+                            hi,
+                            lifted: Some(factor),
+                        });
                     } else if let Some(change) = invert(pool, evaluator, term, nearest)
                         && !out.contains(&change)
                     {
@@ -946,6 +1070,111 @@ fn invert_range(
     }
 }
 
+/// A range [`invert_range`] brings a term into.
+struct Goal {
+    term: ExprId,
+    lo: U256,
+    hi: U256,
+    /// The variable that takes a zero factor above `term` to 1, and its value there: `term`
+    /// is then the whole product.
+    lifted: Option<(VarId, Value)>,
+}
+
+/// The change of one variable that makes `factor` 1.
+fn to_one(
+    pool: &ExprPool,
+    evaluator: &mut Evaluator<'_>,
+    factor: ExprId,
+) -> Option<(VarId, Value)> {
+    match invert(pool, evaluator, factor, U256::from(1u8))? {
+        Change::Var(var, value) => Some((var, value)),
+        Change::Pair(_, _) | Change::Entry { .. } => None,
+    }
+}
+
+/// `p` and `d` of a term that is `p mod d`, also written `p - p / d * d`.
+fn remainder(pool: &ExprPool, term: ExprId) -> Option<(ExprId, ExprId)> {
+    let &Node::Bin(op, p, subtracted) = pool.node(term) else {
+        return None;
+    };
+    if op == BinOp::Mod {
+        return Some((p, subtracted));
+    }
+    let &Node::Bin(BinOp::Mul, a, b) = pool.node(subtracted) else {
+        return None;
+    };
+    let quotient_by = |quotient, divisor| {
+        matches!(*pool.node(quotient), Node::Bin(BinOp::Div, dividend, by)
+            if dividend == p && by == divisor)
+    };
+    let divisor = [(a, b), (b, a)]
+        .into_iter()
+        .find_map(|(quotient, divisor)| quotient_by(quotient, divisor).then_some(divisor))?;
+    (op == BinOp::Sub).then_some((p, divisor))
+}
+
+/// Goals that make `dividend` congruent to `target` modulo `modulus`, one factor at a time
+/// where it is a product: `x * k = target` has the solution `target * k^-1`, once their
+/// common divisor with the modulus is divided out. Of the solutions, the next two at the
+/// factor's own value keep the bounds it already meets, and are tried first.
+fn congruent(
+    pool: &ExprPool,
+    evaluator: &mut Evaluator<'_>,
+    dividend: ExprId,
+    (target, modulus): (U256, U256),
+    goals: &mut Vec<Goal>,
+) {
+    let one = U256::from(1u8);
+    let factors = if let &Node::Bin(BinOp::Mul, a, b) = pool.node(dividend) {
+        vec![(a, Some(b)), (b, Some(a))]
+    } else {
+        vec![(dividend, None)]
+    };
+    for (factor, other) in factors {
+        if pool.const_value(factor).is_some() {
+            continue;
+        }
+        let Some(now) = bv_value(evaluator, factor) else {
+            continue;
+        };
+        let (k, lifted) = match other {
+            None => (one, None),
+            Some(other) => match bv_value(evaluator, other) {
+                None => continue,
+                Some(U256::ZERO) => match to_one(pool, evaluator, other) {
+                    None => continue,
+                    lifted => (one, lifted),
+                },
+                Some(k) => (k, None),
+            },
+        };
+        let common = k.gcd(modulus);
+        if target % common != U256::ZERO {
+            continue;
+        }
+        let period = modulus / common;
+        let solution = if period == one {
+            U256::ZERO
+        } else {
+            let Some(inverse) = (k / common).inv_mod(period) else {
+                continue;
+            };
+            (target / common).mul_mod(inverse, period)
+        };
+        let below = (now - now % period).checked_add(solution);
+        let above = below.and_then(|below| below.checked_add(period));
+        // The last goal pushed is worked first.
+        for value in [Some(solution), above, below].into_iter().flatten() {
+            goals.push(Goal {
+                term: factor,
+                lo: value,
+                hi: value,
+                lifted: lifted.clone(),
+            });
+        }
+    }
+}
+
 /// The inverse of `k` modulo 2^256, which exists only for odd `k`; it is also the inverse
 /// modulo every smaller power of two. Each Newton step `x (2 - k x)` doubles the correct
 /// low bits, from the 3 that `x = k` gets right.
@@ -961,9 +1190,537 @@ fn odd_inverse(k: U256) -> Option<U256> {
     Some(x)
 }
 
+/// How many nodes [`sweep`] may evaluate in all, a few milliseconds' work.
+const SWEEP_NODES: usize = 1 << 22;
+
+/// A model that satisfies every conjunct, found by moving one variable at a time, the
+/// others at `witness`'s values, to the points where some conjunct's truth changes.
+///
+/// First the constants of the conjuncts, with 0, the largest value and the witness's: where
+/// a comparison with a constant flips. Repair takes its constants only
+/// from the conjuncts the witness falsifies and keeps a change only when more conjuncts
+/// hold, so a bound the witness already meets, such as an assumed window around a known
+/// value, is never tried; it is often where every conjunct holds, as at Curve's `get_y`
+/// balance where the cross term wraps.
+///
+/// Then, between each two neighbouring points whose conjuncts' truths differ, each
+/// conjunct that flips is bisected on its own truth down to two adjacent values: a strict
+/// comparison's `c + 1`, and the edge of a checked operation's guard, which no constant
+/// names, where a nonlinear term crosses its bound. Both values are tried. Bisection finds one flip per pair of points, wherever
+/// the conjunct flips more often between them.
+///
+/// Before that bisection, the points no constant names: where a divisor changes sign or a
+/// product starts to wrap ([`Singular`]). Between neighbouring points where one does, it is
+/// bisected to its edge, and points at growing distances on both sides of the edge join the
+/// others: arithmetic is worst conditioned there, so an answer that is wrong only in a
+/// sliver of the inputs most often sits beside one. Each term is then bisected again
+/// between the new neighbours ([`Probe::bands`]), and the conjuncts last, the pairs nearest
+/// an edge first. Only for a variable where some signed division's divisor changes sign between
+/// the constants: a product's wrap alone is what checked arithmetic guards, and an unsigned
+/// divisor has no sign. Read as signed, any input an unsigned division divides by changes it
+/// somewhere, which cost Uniswap's `mulDiv` checks 80% of their time for no model. A model found here gives the
+/// path a witness at its branch, so the path runs before the unwitnessed ones (the engine's
+/// `defer_unwitnessed`): only at the final query would the path come too late. The points
+/// near the edges and the bands each have a budget of [`SWEEP_NODES`]; the conjuncts'
+/// bisection has what the constants left of theirs.
+///
+/// `None` where the conjuncts apply an unknown function, whose table a change would have
+/// to carry ([`carry`]), or once [`SWEEP_NODES`] are spent. It never proves anything
+/// unsatisfiable.
+pub(crate) fn sweep(pool: &ExprPool, conjuncts: &[ExprId], witness: &Model) -> Option<Model> {
+    let conjuncts = flatten(pool, conjuncts);
+    if !unknown_applications(pool, &conjuncts).is_empty() {
+        return None;
+    }
+    let readers = Readers::new(pool, &conjuncts);
+    let mut constants = Vec::new();
+    let mut vars = Vec::new();
+    let mut singular = Vec::new();
+    for &id in &readers.nodes {
+        singular.extend(Singular::of(pool, id));
+        match *pool.node(id) {
+            Node::Const { value: _, width: _ } => constants.extend(pool.const_value(id)),
+            Node::Var(var) => vars.push(var),
+            Node::Bool(_)
+            | Node::Not(_)
+            | Node::And(_, _)
+            | Node::Or(_, _)
+            | Node::Ite(_, _, _)
+            | Node::Eq(_, _)
+            | Node::Ult(_, _)
+            | Node::Slt(_, _)
+            | Node::BvNot(_)
+            | Node::Clz(_)
+            | Node::Bin(_, _, _)
+            | Node::AddMod(_, _, _)
+            | Node::MulMod(_, _, _)
+            | Node::MulHigh(_, _)
+            | Node::MulDiv(_, _, _)
+            | Node::Concat(_, _)
+            | Node::Extract {
+                hi: _,
+                lo: _,
+                arg: _,
+            }
+            | Node::ZeroExtend { by: _, arg: _ }
+            | Node::ConstArray { index: _, value: _ }
+            | Node::Select { array: _, index: _ }
+            | Node::Store {
+                array: _,
+                index: _,
+                value: _,
+            }
+            | Node::Apply { fun: _, args: _ } => {}
+        }
+    }
+    constants.sort_unstable();
+    constants.dedup();
+    let mut probe = Probe {
+        pool,
+        conjuncts: &conjuncts,
+        readers,
+        model: witness.clone(),
+        values: Values::new(),
+        left: SWEEP_NODES,
+    };
+    for var in vars {
+        let Sort::BitVec(width) = pool.var_sort(var) else {
+            continue;
+        };
+        let mask = width.mask();
+        let before = probe.model.var(var).cloned();
+        let mut points: Vec<U256> = constants
+            .iter()
+            .copied()
+            .chain([U256::ZERO, mask])
+            .chain(match &before {
+                Some(Value::Bv { value, width: _ }) => Some(*value),
+                Some(Value::Bool(_) | Value::Array(_)) | None => None,
+            })
+            .filter(|&value| value <= mask)
+            .collect();
+        points.sort_unstable();
+        points.dedup();
+        let mut truths = Vec::with_capacity(points.len());
+        for &point in &points {
+            let truth = probe.truths(var, width, point)?;
+            if truth.is_full() {
+                return Some(probe.model);
+            }
+            truths.push(truth);
+        }
+        // The singular points between the others, with their neighbourhoods.
+        // A budget of their own, as for the bands: a quarter of one already misses Curve's.
+        let flips_left = probe.left;
+        probe.left = SWEEP_NODES;
+        let reads: FxHashSet<ExprId> = probe.readers.of(var).iter().copied().collect();
+        let terms: Vec<Singular> = (singular.iter())
+            .filter(|term| reads.contains(&term.node()))
+            .copied()
+            .collect();
+        let mut near = Vec::new();
+        let kinds: Option<Vec<Vec<u8>>> = if terms.is_empty() {
+            None
+        } else {
+            points
+                .iter()
+                .map(|&point| probe.kinds(var, width, point, &terms))
+                .collect()
+        };
+        // Only where a divisor changes sign: a product's wrap alone is what checked
+        // arithmetic guards and the bisection below already reaches.
+        let divides = kinds.as_ref().is_some_and(|kinds| {
+            kinds.windows(2).any(|pair| {
+                let [below, above] = pair else {
+                    return false;
+                };
+                (terms.iter().zip(below).zip(above))
+                    .any(|((term, from), to)| matches!(term, Singular::Divisor(_)) && from != to)
+            })
+        });
+        let terms = if divides { terms } else { Vec::new() };
+        if let Some(kinds) = kinds.filter(|_| divides) {
+            for (pair, kind) in points.windows(2).zip(kinds.windows(2)) {
+                let (&[low, high], [below, above]) = (pair, kind) else {
+                    continue;
+                };
+                for ((term, &from), &to) in terms.iter().zip(below).zip(above) {
+                    // A term whose edge can't be found, or the budget spent finding it,
+                    // leaves the sweep its bands and bisections below, which have budgets
+                    // of their own: yETH's unbacked first deposit is found there. Balancer's
+                    // pinned swap pays for them, 45 s to 80 s.
+                    if from != to
+                        && let Some((edge_low, edge_high)) =
+                            probe.singular_edge(var, width, *term, (low, from), high)
+                    {
+                        near.extend(around(edge_low, edge_high, mask));
+                    }
+                }
+            }
+        }
+        // Nearest first, over every edge: the budget may not reach the far ones.
+        near.sort_unstable();
+        let mut seen = FxHashSet::default();
+        near.retain(|&(_, point)| points.binary_search(&point).is_err() && seen.insert(point));
+        // Each point with its distance's rank from the nearest singular edge; the
+        // constants' is past every rank.
+        let mut all: Vec<(U256, FixedBitSet, usize)> = (points.into_iter().zip(truths))
+            .map(|(point, truth)| (point, truth, usize::MAX))
+            .collect();
+        for (rank, point) in near {
+            let Some(truth) = probe.truths(var, width, point) else {
+                break;
+            };
+            if truth.is_full() {
+                return Some(probe.model);
+            }
+            all.push((point, truth, rank));
+        }
+        all.sort_unstable_by_key(|&(point, ..)| point);
+        // Again between every neighbour: a product that wraps in a band near a divisor's zero,
+        // as Curve's `get_y` cross term does, shows its band only at the points around that
+        // zero, and the band's edges are where an answer turns wrong.
+        probe.left = SWEEP_NODES;
+        if !terms.is_empty() && probe.bands(var, width, &all, &terms, mask) {
+            return Some(probe.model);
+        }
+        probe.left = flips_left;
+        // The pairs beside a singular edge first: they are narrow, so cheap to bisect, and
+        // where a sliver of wrong answers sits.
+        let mut order: Vec<usize> = (0..all.len().saturating_sub(1)).collect();
+        order.sort_by_key(|&at| {
+            let rank = |at: usize| all.get(at).map_or(usize::MAX, |&(.., rank)| rank);
+            rank(at).min(rank(at + 1))
+        });
+        let (points, truths): (Vec<U256>, Vec<FixedBitSet>) = all
+            .into_iter()
+            .map(|(point, truth, _)| (point, truth))
+            .unzip();
+        if probe.flips(var, width, &points, &truths, &order)? {
+            return Some(probe.model);
+        }
+        // Put the variable back for the next one's points.
+        match before {
+            Some(value) => probe.model.assign(pool, var, value).ok()?,
+            None => probe.model.unassign(var),
+        }
+        let changed = probe.readers.of(var);
+        probe.values.forget(changed);
+    }
+    None
+}
+
+/// A term whose behaviour changes at a point no constant names: a signed division's divisor, changing
+/// sign, or a product `a * b` (node, operands), starting to wrap as unsigned or signed words.
+#[derive(Clone, Copy, Debug)]
+enum Singular {
+    Divisor(ExprId),
+    Product(ExprId, ExprId, ExprId),
+}
+
+impl Singular {
+    /// The term `id` makes, if it makes one.
+    fn of(pool: &ExprPool, id: ExprId) -> Option<Self> {
+        let Node::Bin(op, a, b) = *pool.node(id) else {
+            return None;
+        };
+        match op {
+            BinOp::SDiv | BinOp::SMod => Some(Self::Divisor(b)),
+            BinOp::Mul => Some(Self::Product(id, a, b)),
+            BinOp::Add
+            | BinOp::Sub
+            | BinOp::And
+            | BinOp::Or
+            | BinOp::Xor
+            | BinOp::Div
+            | BinOp::Mod
+            | BinOp::Exp
+            | BinOp::Shl
+            | BinOp::Shr
+            | BinOp::Sar
+            | BinOp::Byte
+            | BinOp::SignExtend => None,
+        }
+    }
+
+    /// The node whose value the term reads.
+    fn node(self) -> ExprId {
+        match self {
+            Self::Divisor(divisor) => divisor,
+            Self::Product(product, _, _) => product,
+        }
+    }
+}
+
+/// How many of [`around`]'s points [`Probe::bands`] tries beside each edge it finds: the
+/// edge and up to `2^14` on each side.
+const BAND_POINTS: usize = 18;
+
+/// How far from a singular edge [`sweep`] looks: the edge itself, then `2^k` on each side
+/// for every second `k`, as far as the variable's range goes; each point with its `k + 1`
+/// (0 for the edge), its distance's rank.
+fn around(low: U256, high: U256, mask: U256) -> impl Iterator<Item = (usize, U256)> {
+    [(0, low), (0, high)]
+        .into_iter()
+        .chain((0..256).step_by(2).flat_map(move |k: usize| {
+            let step = U256::from(1u8) << k;
+            let below = low.checked_sub(step);
+            let above = high.checked_add(step).filter(|&value| value <= mask);
+            below
+                .into_iter()
+                .chain(above)
+                .map(move |value| (k + 1, value))
+        }))
+}
+
+/// The two's-complement magnitude of `value` at `width`, and whether it is negative.
+fn signed(value: U256, width: Width) -> (U256, bool) {
+    let negative = value.bit(usize::from(width.bits()) - 1);
+    if negative {
+        ((!value).wrapping_add(U256::from(1u8)) & width.mask(), true)
+    } else {
+        (value, false)
+    }
+}
+
+/// [`sweep`]'s evaluation of one variable's values, the others fixed, within its budget.
+struct Probe<'a> {
+    pool: &'a ExprPool,
+    conjuncts: &'a [ExprId],
+    readers: Readers<'a>,
+    model: Model,
+    values: Values,
+    left: usize,
+}
+
+impl Probe<'_> {
+    /// Sets `var` to `value`, forgetting what read it; `None` once the budget is spent.
+    fn set(&mut self, var: VarId, width: Width, value: U256) -> Option<()> {
+        let changed = self.readers.of(var);
+        self.left = self.left.checked_sub(changed.len().max(1))?;
+        self.model
+            .assign(self.pool, var, Value::Bv { value, width })
+            .ok()?;
+        self.values.forget(changed);
+        Some(())
+    }
+
+    /// Which conjuncts hold with `var` at `value`.
+    fn truths(&mut self, var: VarId, width: Width, value: U256) -> Option<FixedBitSet> {
+        self.set(var, width, value)?;
+        let mut evaluator =
+            Evaluator::with_values(self.pool, &self.model, std::mem::take(&mut self.values));
+        let mut holds = FixedBitSet::with_capacity(self.conjuncts.len());
+        for (i, &conjunct) in self.conjuncts.iter().enumerate() {
+            holds.set(i, is_true(&mut evaluator, conjunct));
+        }
+        self.values = evaluator.into_values();
+        Some(holds)
+    }
+
+    /// Bisects each conjunct that flips between neighbouring `points`, the pairs taken in
+    /// `order` (by the index of the lower point), trying both values at its edge; whether
+    /// one satisfies every conjunct, the model then holding it.
+    fn flips(
+        &mut self,
+        var: VarId,
+        width: Width,
+        points: &[U256],
+        truths: &[FixedBitSet],
+        order: &[usize],
+    ) -> Option<bool> {
+        for &at in order {
+            let (Some(&[low, high]), Some([below, above])) =
+                (points.get(at..at + 2), truths.get(at..at + 2))
+            else {
+                continue;
+            };
+            let mut flips = below.clone();
+            flips.symmetric_difference_with(above);
+            for conjunct in flips.ones() {
+                let (edge_low, edge_high) =
+                    self.edge(var, width, conjunct, (low, below.contains(conjunct)), high)?;
+                for value in [edge_low, edge_high] {
+                    if self.truths(var, width, value)?.is_full() {
+                        return Some(true);
+                    }
+                }
+            }
+        }
+        Some(false)
+    }
+
+    /// The value of the word `id` with `var` at its current value.
+    fn word(&mut self, id: ExprId) -> Option<(U256, Width)> {
+        let mut evaluator =
+            Evaluator::with_values(self.pool, &self.model, std::mem::take(&mut self.values));
+        let value = bv_value(&mut evaluator, id);
+        self.values = evaluator.into_values();
+        Some((value?, width_of(self.pool, id)?))
+    }
+
+    /// Which side of its edge `term` is on with `var` at its current value: a divisor's
+    /// sign (0 negative, 1 zero, 2 positive), or a product's wraps (1 unsigned, 2 signed).
+    fn kind(&mut self, term: Singular) -> Option<u8> {
+        match term {
+            Singular::Divisor(divisor) => {
+                let (value, width) = self.word(divisor)?;
+                Some(match signed(value, width) {
+                    (magnitude, _) if magnitude.is_zero() => 1,
+                    (_, true) => 0,
+                    (_, false) => 2,
+                })
+            }
+            Singular::Product(_, a, b) => {
+                let (a, width) = self.word(a)?;
+                let (b, _) = self.word(b)?;
+                let unsigned = ouroboros_expr::evm::mul_high(a, b) != U256::ZERO
+                    || a.wrapping_mul(b) > width.mask();
+                let ((a, a_negative), (b, b_negative)) = (signed(a, width), signed(b, width));
+                let high = ouroboros_expr::evm::mul_high(a, b);
+                let low = a.wrapping_mul(b);
+                let half = U256::from(1u8) << (usize::from(width.bits()) - 1);
+                let limit = if a_negative == b_negative {
+                    half - U256::from(1u8)
+                } else {
+                    half
+                };
+                let signed = high != U256::ZERO || low > limit;
+                Some(u8::from(unsigned) | (u8::from(signed) << 1))
+            }
+        }
+    }
+
+    /// [`Probe::kind`] of each of `terms`, with `var` at `value`.
+    fn kinds(
+        &mut self,
+        var: VarId,
+        width: Width,
+        value: U256,
+        terms: &[Singular],
+    ) -> Option<Vec<u8>> {
+        self.set(var, width, value)?;
+        terms.iter().map(|&term| self.kind(term)).collect()
+    }
+
+    /// Bisects each of `terms` whose [`Probe::kind`] differs between neighbouring points of
+    /// `all` to its edge and tries the values beside it; whether one satisfies every
+    /// conjunct, the model then holding it. A spent budget, or a value the model can't take,
+    /// ends the search with `false`.
+    fn bands(
+        &mut self,
+        var: VarId,
+        width: Width,
+        all: &[(U256, FixedBitSet, usize)],
+        terms: &[Singular],
+        mask: U256,
+    ) -> bool {
+        let mut kinds = Vec::with_capacity(all.len());
+        for &(point, ..) in all {
+            let Some(kind) = self.kinds(var, width, point, terms) else {
+                break;
+            };
+            kinds.push(kind);
+        }
+        for (span, kind) in all.windows(2).zip(kinds.windows(2)) {
+            let ([(low, ..), (high, ..)], [below, above]) = (span, kind) else {
+                continue;
+            };
+            for ((term, &from), &to) in terms.iter().zip(below).zip(above) {
+                if from == to {
+                    continue;
+                }
+                let Some((edge_low, edge_high)) =
+                    self.singular_edge(var, width, *term, (*low, from), *high)
+                else {
+                    return false;
+                };
+                for (_, value) in around(edge_low, edge_high, mask).take(BAND_POINTS) {
+                    let Some(truth) = self.truths(var, width, value) else {
+                        return false;
+                    };
+                    if truth.is_full() {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Two adjacent values between `low` and `high` where `term`'s [`Probe::kind`] leaves
+    /// `low_kind`, its kind at `low`.
+    fn singular_edge(
+        &mut self,
+        var: VarId,
+        width: Width,
+        term: Singular,
+        (mut low, low_kind): (U256, u8),
+        mut high: U256,
+    ) -> Option<(U256, U256)> {
+        let one = U256::from(1u8);
+        while high - low > one {
+            let middle = low + ((high - low) >> 1);
+            self.set(var, width, middle)?;
+            if self.kind(term)? == low_kind {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        Some((low, high))
+    }
+
+    /// Two adjacent values between `low` and `high` where conjunct `at` flips, given its
+    /// truth `low_truth` at `low` and the other at `high`.
+    fn edge(
+        &mut self,
+        var: VarId,
+        width: Width,
+        at: usize,
+        (mut low, low_truth): (U256, bool),
+        mut high: U256,
+    ) -> Option<(U256, U256)> {
+        let conjunct = *self.conjuncts.get(at)?;
+        let one = U256::from(1u8);
+        while high - low > one {
+            let middle = low + ((high - low) >> 1);
+            self.set(var, width, middle)?;
+            let mut evaluator =
+                Evaluator::with_values(self.pool, &self.model, std::mem::take(&mut self.values));
+            let truth = is_true(&mut evaluator, conjunct);
+            self.values = evaluator.into_values();
+            if truth == low_truth {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        Some((low, high))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An unsigned divisor has no sign to change.
+    #[test]
+    fn only_a_signed_divisions_divisor_is_singular() {
+        let mut pool = ExprPool::new();
+        let [x, y] = ["x", "y"].map(|name| pool.var(name, Sort::BitVec(Width::WORD)).unwrap());
+        for (op, singular) in [
+            (BinOp::SDiv, true),
+            (BinOp::SMod, true),
+            (BinOp::Div, false),
+            (BinOp::Mod, false),
+        ] {
+            let term = pool.bin(op, x, y).unwrap();
+            let found = Singular::of(&pool, term);
+            let divisor = matches!(found, Some(Singular::Divisor(d)) if d == y);
+            assert_eq!(divisor, singular, "{op:?}: {found:?}");
+        }
+    }
 
     #[test]
     fn odd_numbers_have_inverses_and_even_ones_none() {

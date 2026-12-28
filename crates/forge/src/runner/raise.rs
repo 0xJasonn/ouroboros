@@ -2,8 +2,8 @@
 //! value behind an equation or a condition over several inputs, asked of the engine instead.
 //!
 //! [`raise`] asks one path whether it can return more than the best value found, by bisection.
-//! [`raise_call`] asks it of the paths of a whole sequence with one call's inputs unknown, for
-//! a better sequence.
+//! `optimize…` tests ask it of every path of their one call, for a proof; [`raise_call`] asks
+//! it of the paths of a whole sequence with one call's inputs unknown, for a better sequence.
 
 use std::time::{Duration, Instant};
 

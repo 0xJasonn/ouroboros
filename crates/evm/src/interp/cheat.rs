@@ -15,6 +15,7 @@ use super::account::{
     hashed_address,
 };
 use super::expect;
+use super::identity::decided_bytes;
 use super::mock;
 use super::{
     CALL_DEPTH_LIMIT, CHEATCODES, Call, CalldataTarget, Config, Created, EnvOr, EnvType, Exit,
@@ -25,7 +26,7 @@ use crate::calldata::{CALLDATA, CallInput, padded};
 use crate::forge_env::CREATE2_DEPLOYER;
 use crate::hardfork::Hardfork;
 use crate::layout::{self, OVERRUN, Stop};
-use crate::memory::{Byte, ReturnData};
+use crate::memory::{Byte, ENUMERATED_OFFSETS, ReturnData};
 use crate::program::{Pc, Program};
 use crate::storage::Storage;
 use crate::word::{self, Word, well_sorted};
@@ -47,9 +48,15 @@ pub(super) fn arg(pool: &mut ExprPool, args: &[Byte], index: usize) -> Word {
 }
 
 pub(super) fn concrete_arg(pool: &mut ExprPool, args: &[Byte], index: usize) -> Result<U256, Exit> {
-    arg(pool, args, index)
-        .concrete()
-        .ok_or(Exit::Stuck(StuckReason::SymbolicCheatArgument))
+    known(arg(pool, args, index))
+}
+
+/// The value of an argument a cheat can't run without.
+fn known(word: Word) -> Result<U256, Exit> {
+    match word {
+        Word::Concrete(value) => Ok(value),
+        Word::Symbolic(id) => Err(Exit::Open(id)),
+    }
 }
 
 pub(super) fn address_arg(
@@ -76,9 +83,7 @@ fn sequence_arg(
 ) -> Result<Vec<Byte>, Exit> {
     let offset = concrete_arg(pool, args, index)?;
     let length = padded(args, offset, 32, Byte::Concrete(0));
-    let length = word::from_bytes(pool, &length)
-        .concrete()
-        .ok_or(Exit::Stuck(StuckReason::SymbolicCheatArgument))?
+    let length = known(word::from_bytes(pool, &length))?
         .checked_mul(U256::from(element))
         .ok_or(Exit::Stuck(StuckReason::InvalidCheatArgument))?;
     let start = offset.saturating_add(U256::from(32u8));
@@ -264,7 +269,115 @@ fn holds(pool: &mut ExprPool, assertion: Assertion, a: Word, b: Word) -> ExprId 
     }
 }
 
+/// The bitvector variables in `bytes`, as words.
+fn word_variables(pool: &mut ExprPool, bytes: &[Byte]) -> Vec<ExprId> {
+    let roots: Vec<ExprId> = bytes
+        .iter()
+        .filter_map(|byte| match *byte {
+            Byte::Symbolic(id) => Some(id),
+            Byte::Concrete(_) => None,
+        })
+        .collect();
+    let mut words = Vec::new();
+    for var in pool.vars_in_order(&roots) {
+        let Sort::BitVec(width) = pool.var_sort(var) else {
+            continue;
+        };
+        let var = pool.var_expr(var);
+        let by = Width::WORD.bits() - width.bits();
+        words.push(if by == 0 {
+            var
+        } else {
+            well_sorted(pool.zero_extend(by, var))
+        });
+    }
+    words
+}
+
 impl Machine {
+    /// [`Self::cheat`] with every argument it needs the value of known: read off the path's
+    /// constraints, or, where the path leaves a few values, a split on the next of them, after
+    /// which each side runs the cheat again. An argument is read before the cheat changes
+    /// anything, so running it again starts from the same state.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the call's inputs, each needed here"
+    )]
+    pub(super) fn cheat_with_values(
+        &mut self,
+        pool: &mut ExprPool,
+        config: &Config,
+        host: &dyn Host,
+        callee: (Address, bool),
+        input: &[Byte],
+        ret: Ret,
+        pc: Pc,
+    ) -> Result<Next, Exit> {
+        let open = match self.cheat(pool, config, host, callee, input, ret, pc) {
+            Err(Exit::Open(word)) => word,
+            done => return done,
+        };
+        let stuck = || Exit::Stuck(StuckReason::SymbolicCheatArgument);
+        // A loop's exit pins its count by two bounds, which the constraints alone don't show.
+        let mut known = self.constraints.clone();
+        for var in word_variables(pool, input) {
+            if let Some(&[value]) = self.few_values(pool, var).as_deref() {
+                let value = pool.word(value);
+                known.push(well_sorted(pool.eq(var, value)));
+            }
+        }
+        let decided = decided_bytes(pool, &known, input).map_err(|_| stuck())?;
+        let open = if decided == input {
+            open
+        } else {
+            match self.cheat(pool, config, host, callee, &decided, ret, pc) {
+                Err(Exit::Open(word)) => word,
+                done => return done,
+            }
+        };
+        // The argument's own values, or else those of a variable it is made of, as the memory
+        // written after an array of symbolic length is.
+        if let Some(cond) = self.next_value(pool, open) {
+            return Ok(Next::Split { cond });
+        }
+        for var in word_variables(pool, &[Byte::Symbolic(open)]) {
+            if let Some(cond) = self.next_value(pool, var) {
+                return Ok(Next::Split { cond });
+            }
+        }
+        Err(stuck())
+    }
+
+    /// The next of the few values `word` can take for the path to split on, `None` if it can
+    /// take more or a split would change nothing.
+    fn next_value(&self, pool: &mut ExprPool, word: ExprId) -> Option<ExprId> {
+        for value in self.few_values(pool, word)? {
+            let value = pool.word(value);
+            let cond = well_sorted(pool.eq(word, value));
+            let excluded = well_sorted(pool.not(cond));
+            if pool.bool_value(cond) == Some(false) || self.constraints.contains(&excluded) {
+                continue;
+            }
+            // Equal to it already, yet still not read as it.
+            let settled = pool.bool_value(cond).is_some() || self.constraints.contains(&cond);
+            return (!settled).then_some(cond);
+        }
+        None
+    }
+
+    /// The values `word` can take, by its form or its bounds on the path, if there are a few.
+    fn few_values(&self, pool: &ExprPool, word: ExprId) -> Option<Vec<U256>> {
+        pool.values(word, ENUMERATED_OFFSETS).or_else(|| {
+            let (lower, upper) = self.bounds.ask(pool, &self.constraints, |bounds| {
+                (bounds.lower(pool, word), bounds.upper(pool, word))
+            });
+            let lower = lower.unwrap_or_default();
+            let count = usize::try_from(upper?.checked_sub(lower)?).ok()?;
+            (count < ENUMERATED_OFFSETS)
+                .then(|| (0..=count).map(|step| lower + U256::from(step)).collect())
+        })
+    }
+
     /// A call to the cheatcode address or to svm, with `input` as its calldata.
     #[expect(
         clippy::too_many_arguments,
@@ -282,9 +395,10 @@ impl Machine {
     ) -> Result<Next, Exit> {
         let mut selector = [0u8; 4];
         for (slot, byte) in selector.iter_mut().zip(input) {
-            *slot = byte
-                .concrete()
-                .ok_or(Exit::Stuck(StuckReason::SymbolicCheatArgument))?;
+            *slot = match *byte {
+                Byte::Concrete(value) => value,
+                Byte::Symbolic(id) => return Err(Exit::Open(id)),
+            };
         }
         let args = input.get(4..).unwrap_or_default();
         let cheat = match table::route(to, selector, input.len()) {

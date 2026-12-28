@@ -248,6 +248,17 @@ fn assignments_left_after_filtering_are_charged_the_rest() {
     assert!(matches!(decide(&pool, &query), Some(Enumerated::Sat(_))));
 }
 
+/// Two variables no conjunct reads alone, with more values than memory holds: the count must
+/// reject the query from their ranges, not from a list of their values.
+#[test]
+fn a_query_past_the_budget_is_rejected_without_listing_its_values() {
+    let mut pool = ExprPool::new();
+    let x = pool.var("x", bits(48)).unwrap();
+    let y = pool.var("y", bits(48)).unwrap();
+    let below = pool.ult(x, y).unwrap();
+    assert_eq!(decide_within(&pool, &[below], 1 << 50), None);
+}
+
 /// A word whose range is 1..=16, as InvMod17's seed: too wide for [`decide`], 16 values for
 /// [`decide_within`], which finds x = 7 for x² = 49 and no x for x² = 2.
 #[test]

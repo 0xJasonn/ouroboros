@@ -56,6 +56,7 @@ pub(crate) fn check_with(
         pivots: limits.pivots / 10,
         branches: limits.branches / 10,
         lemmas: limits.lemmas.min(2),
+        arith: limits.arith / 10,
     };
     let (answer, again, _) = solve(pool, conjuncts, again_limits, true, bounds);
     let work = Work {
@@ -63,6 +64,7 @@ pub(crate) fn check_with(
         pivots: work.pivots + again.pivots,
         branches: work.branches + again.branches,
         lemmas: work.lemmas + again.lemmas,
+        arith: work.arith + again.arith,
     };
     (answer, work)
 }

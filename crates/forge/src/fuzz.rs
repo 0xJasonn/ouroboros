@@ -17,7 +17,7 @@
 pub(crate) mod climb;
 mod closest;
 mod descent;
-mod dictionary;
+pub(crate) mod dictionary;
 pub mod domains;
 mod entries;
 mod formula;

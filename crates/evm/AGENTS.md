@@ -71,7 +71,7 @@ the counts beside it, but never turn PASS into FAIL, since every failure is repl
   first.
 - The solver race takes the first `sat` any racing solver gives, because waiting for Bitwuzla's
   model cost seconds where cvc5 answered in milliseconds. `--solver-race-deterministic` makes a
-  rival's `sat` wait for Bitwuzla's model; benchmarks that compare counterexamples or counts pass
+  rival's `sat`, and the Z3 integer race's, wait for Bitwuzla's model; benchmarks that compare counterexamples or counts pass
   it.
 - Temporary, on by default: the invariant search's reachability check asks the wall-clock-limited
   final-query solvers whether a passing path's state is reachable, so which states it keeps can

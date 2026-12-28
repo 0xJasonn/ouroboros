@@ -287,10 +287,22 @@ impl Opcode {
     /// The newest fork that [`Opcode::added`] names: from it on, every instruction is in.
     pub const NEWEST_ADDED: Hardfork = Hardfork::Osaka;
 
-    /// The fork that added this instruction and its byte, for those added after Berlin:
+    /// The fork that added this instruction and its byte, for those added after Frontier:
     /// before that fork it halts as `INVALID` does.
     pub fn added(&self) -> Option<(Hardfork, u8)> {
         match self {
+            Self::DelegateCall => Some((Hardfork::Homestead, 0xf4)),
+            Self::ReturnDataSize => Some((Hardfork::Byzantium, 0x3d)),
+            Self::ReturnDataCopy => Some((Hardfork::Byzantium, 0x3e)),
+            Self::StaticCall => Some((Hardfork::Byzantium, 0xfa)),
+            Self::Revert => Some((Hardfork::Byzantium, 0xfd)),
+            Self::Shl => Some((Hardfork::Petersburg, 0x1b)),
+            Self::Shr => Some((Hardfork::Petersburg, 0x1c)),
+            Self::Sar => Some((Hardfork::Petersburg, 0x1d)),
+            Self::ExtCodeHash => Some((Hardfork::Petersburg, 0x3f)),
+            Self::Create2 => Some((Hardfork::Petersburg, 0xf5)),
+            Self::ChainId => Some((Hardfork::Istanbul, 0x46)),
+            Self::SelfBalance => Some((Hardfork::Istanbul, 0x47)),
             Self::BaseFee => Some((Hardfork::London, 0x48)),
             Self::Push { size: 0, value: _ } => Some((Hardfork::Shanghai, 0x5f)),
             Self::BlobHash => Some((Hardfork::Cancun, 0x49)),
@@ -322,9 +334,6 @@ impl Opcode {
             | Self::Xor
             | Self::Not
             | Self::Byte
-            | Self::Shl
-            | Self::Shr
-            | Self::Sar
             | Self::Keccak256
             | Self::Address
             | Self::Balance
@@ -339,17 +348,12 @@ impl Opcode {
             | Self::GasPrice
             | Self::ExtCodeSize
             | Self::ExtCodeCopy
-            | Self::ReturnDataSize
-            | Self::ReturnDataCopy
-            | Self::ExtCodeHash
             | Self::BlockHash
             | Self::Coinbase
             | Self::Timestamp
             | Self::Number
             | Self::PrevRandao
             | Self::GasLimit
-            | Self::ChainId
-            | Self::SelfBalance
             | Self::Pop
             | Self::MLoad
             | Self::MStore
@@ -370,10 +374,6 @@ impl Opcode {
             | Self::Call
             | Self::CallCode
             | Self::Return
-            | Self::DelegateCall
-            | Self::Create2
-            | Self::StaticCall
-            | Self::Revert
             | Self::Invalid
             | Self::SelfDestruct
             | Self::Unknown(_) => None,

@@ -1,0 +1,8 @@
+# Built twice, by solc and with `forge build --use solar`: the two must get the same verdicts.
+[profile.default]
+src = "src"
+test = "test"
+out = "out"
+libs = []
+evm_version = "cancun"
+dynamic_test_linking = false

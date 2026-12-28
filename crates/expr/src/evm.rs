@@ -4,7 +4,7 @@
 //! EVM arithmetic is total: nothing here fails or panics. Binary operands are in EVM
 //! stack order, `a` being the top of the stack (`SHL(shift, value)`, `BYTE(i, x)`).
 
-use alloy_primitives::{U256, U512};
+use alloy_primitives::{I256, U256, U512};
 use ruint::algorithms::div::{div_2x1_mg10, reciprocal_mg10};
 
 use crate::{BinOp, Width};
@@ -117,6 +117,42 @@ fn by_limb(a: &[u64; 4], d: u64) -> ([u64; 4], u64) {
 
 fn is_negative(a: U256) -> bool {
     a.bit(255)
+}
+
+/// What `x + c` subtracts when compilers wrote `x - k` as it: `k = -c`, for a constant `c`
+/// with its top bit set. `-2^255` is its own negation, so it is no such constant.
+pub fn negated_addend(c: U256) -> Option<U256> {
+    (c.bit(255) && c != U256::from(1u8) << 255).then(|| c.wrapping_neg())
+}
+
+/// Whether `ADD`, `SUB` or `MUL` on words, `a` the top of the stack, wraps: out of
+/// `[0, 2^256)` as unsigned words, out of `[-2^255, 2^255)` as `signed` ones. No other `op`
+/// wraps.
+pub fn wraps(signed: bool, op: BinOp, a: U256, b: U256) -> bool {
+    match (signed, op) {
+        (false, BinOp::Add) => a.overflowing_add(b).1,
+        (false, BinOp::Sub) => a < b,
+        (false, BinOp::Mul) => a.overflowing_mul(b).1,
+        (true, BinOp::Add) => I256::from_raw(a).overflowing_add(I256::from_raw(b)).1,
+        (true, BinOp::Sub) => I256::from_raw(a).overflowing_sub(I256::from_raw(b)).1,
+        (true, BinOp::Mul) => I256::from_raw(a).overflowing_mul(I256::from_raw(b)).1,
+        (
+            false | true,
+            BinOp::And
+            | BinOp::Or
+            | BinOp::Xor
+            | BinOp::Div
+            | BinOp::SDiv
+            | BinOp::Mod
+            | BinOp::SMod
+            | BinOp::Exp
+            | BinOp::Shl
+            | BinOp::Shr
+            | BinOp::Sar
+            | BinOp::Byte
+            | BinOp::SignExtend,
+        ) => false,
+    }
 }
 
 fn abs(a: U256) -> U256 {

@@ -88,7 +88,8 @@ pub enum Feasibility {
 /// input doesn't depend on machine load.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Budget {
-    /// Candidate models tried when the witness doesn't satisfy the condition.
+    /// Candidate models tried when the witness doesn't satisfy the condition. With none,
+    /// the constant sweep (`repair::sweep`) is off too.
     pub repairs: u32,
     /// Whether stage 2B, the in-house solver, runs.
     pub exact: bool,
@@ -113,6 +114,10 @@ const EXACT_LIMITS: Limits = Limits {
     pivots: 200_000,
     branches: 2_000,
     lemmas: 16,
+    // Of the Cardano rung's stage-2B queries (`check_cardano_1e12`), those decided needed at
+    // most 1.67M words and those left undecided up to 3.9M; the shadow and profile corpora's
+    // decided queries at most 76k. A cap that keeps every decided one cuts 12% of the work.
+    arith: 2_000_000,
 };
 
 /// The in-house solver's lemma rounds on a query past Z3's caps ([`cuts::beyond_caps`]).
@@ -152,6 +157,9 @@ pub struct Stage2 {
     pub exact_unsat: u64,
     /// Stage 2B's models that hold: the side is feasible.
     pub exact_sat: u64,
+    /// Sides the constant sweep ([`repair::sweep`]) searched: those no stage before it
+    /// decided.
+    pub sweeps: u64,
 }
 
 impl std::ops::AddAssign for Stage2 {
@@ -161,6 +169,7 @@ impl std::ops::AddAssign for Stage2 {
         self.exact += other.exact;
         self.exact_unsat += other.exact_unsat;
         self.exact_sat += other.exact_sat;
+        self.sweeps += other.sweeps;
     }
 }
 
@@ -187,9 +196,15 @@ pub fn check_counting(
     budget: Budget,
     stage2: &mut Stage2,
 ) -> Feasibility {
-    let answer = decide(pool, path, witness, cond, budget, stage2, || {
+    let answer = match decide(pool, path, witness, cond, budget, stage2, || {
         slice(pool, path, cond)
-    });
+    }) {
+        Early::Decided(answer) => answer,
+        Early::Left(query, bounds, sweeps) => {
+            let answer = exact(pool, (&query, *bounds), path, witness, cond, stage2);
+            or_swept(pool, answer, &query, witness, sweeps, stage2)
+        }
+    };
     snapshots::record(pool, path, witness, cond, &answer);
     answer
 }
@@ -217,13 +232,53 @@ pub fn check_indexed(
     };
     #[cfg(debug_assertions)]
     agrees_with_whole_path(pool, index, cond, checked);
-    let pool: &ExprPool = pool;
     let path = index.images();
-    let answer = decide(pool, path, witness, checked, budget, stage2, || {
+    let answer = match decide(pool, path, witness, checked, budget, stage2, || {
         index.partition(pool, checked)
-    });
+    }) {
+        Early::Decided(answer) => answer,
+        Early::Left(query, bounds, sweeps) => {
+            let (query, bounds) = match lawful(pool, &query) {
+                Some(query) => {
+                    let bounds = Bounds::new(pool, &query);
+                    (query, bounds)
+                }
+                None => (query, *bounds),
+            };
+            let answer = exact(pool, (&query, bounds), path, witness, checked, stage2);
+            or_swept(pool, answer, &query, witness, sweeps, stage2)
+        }
+    };
     snapshots::record(pool, path, witness, checked, &answer);
     answer
+}
+
+/// `query` with the idioms of full-precision arithmetic replaced by what they compute
+/// ([`ExprPool::unoptimize`]), as final queries have them. Only for a query with a `mulmod`:
+/// every such idiom has one, except a high word built from halves. Left as written, OpenZeppelin's
+/// and Uniswap's `mulDiv` used up stage 2B's whole budget at every branch after them. The laws
+/// are identities, so the models are the same.
+fn lawful(pool: &mut ExprPool, query: &[ExprId]) -> Option<Vec<ExprId>> {
+    if !pool
+        .reachable_all(query)
+        .iter()
+        .any(|&id| matches!(pool.node(id), Node::MulMod(..)))
+    {
+        return None;
+    }
+    let rewritten: Vec<ExprId> = query
+        .iter()
+        .map(|&conjunct| pool.unoptimize(conjunct).unwrap_or(conjunct))
+        .collect();
+    (rewritten != query).then_some(rewritten)
+}
+
+/// What the stages before 2B made of a check.
+enum Early {
+    Decided(Feasibility),
+    /// Undecided: the query stage 2B takes, of at most [`EXACT_NODES`] nodes, its bounds, and
+    /// whether [`or_swept`] may sweep it.
+    Left(Vec<ExprId>, Box<Bounds>, bool),
 }
 
 /// Checks the index against substituting and slicing the whole path afresh.
@@ -261,15 +316,15 @@ fn decide(
     budget: Budget,
     stage2: &mut Stage2,
     partition: impl FnOnce() -> (Vec<ExprId>, Vec<ExprId>),
-) -> Feasibility {
+) -> Early {
     if pool.bool_value(cond) == Some(false) {
-        return Feasibility::Infeasible;
+        return Early::Decided(Feasibility::Infeasible);
     }
     // `cond` first: on the side the witness doesn't take it fails at once, and when it
     // holds with the path, the slice below is never built.
     let mut evaluator = Evaluator::new(pool, witness);
     if holds(&mut evaluator, &[cond]) && holds(&mut evaluator, path) {
-        return Feasibility::Feasible(witness.clone());
+        return Early::Decided(Feasibility::Feasible(witness.clone()));
     }
     let (mut slice, rest) = partition();
     slice.push(cond);
@@ -278,22 +333,22 @@ fn decide(
     let rest_holds = holds(&mut evaluator, &rest);
     let knowledge = Knowledge::build(pool, &slice, Site::Check);
     if !consistent(pool, knowledge.as_ref()) {
-        return Feasibility::Infeasible;
+        return Early::Decided(Feasibility::Infeasible);
     }
     match xor::solve(pool, &slice, &[path, &[cond]], witness) {
-        Solved::Unsat => return Feasibility::Infeasible,
-        Solved::Sat(model) => return Feasibility::Feasible(model),
+        Solved::Unsat => return Early::Decided(Feasibility::Infeasible),
+        Solved::Sat(model) => return Early::Decided(Feasibility::Feasible(model)),
         Solved::NotApplicable(_) => {}
     }
     let (query, knowledge) = if rest_holds {
         if let Some(model) = repair::repair(pool, &slice, witness, budget.repairs) {
-            return Feasibility::Feasible(model);
+            return Early::Decided(Feasibility::Feasible(model));
         }
         if knowledge.as_ref().is_some_and(|knowledge| {
             matches!(bisect(pool, knowledge, BISECT_PASSES), Bisection::Refuted)
         }) {
             stage2.bisected += 1;
-            return Feasibility::Infeasible;
+            return Early::Decided(Feasibility::Infeasible);
         }
         (slice, knowledge)
     } else {
@@ -312,26 +367,51 @@ fn decide(
         };
         if let Some(decided) = enumerate::decide_bounded(pool, &query, BRANCH_WORK, &mut bounds) {
             stage2.enumerated += 1;
-            return match decided {
+            return Early::Decided(match decided {
                 Enumerated::Unsat => Feasibility::Infeasible,
                 Enumerated::Sat(found) => witnessed(pool, path, witness, cond, found),
-            };
+            });
         }
         if enumerate::refuted_by_cuts(pool, &query, BRANCH_WORK, &mut bounds) {
             stage2.enumerated += 1;
-            return Feasibility::Infeasible;
+            return Early::Decided(Feasibility::Infeasible);
         }
         Some(bounds)
     } else {
         None
     };
-    let bounds = || {
-        built.unwrap_or_else(|| match knowledge {
-            Some(knowledge) => Bounds::from_knowledge(pool, Some(knowledge)),
-            None => Bounds::new(pool, &query),
-        })
-    };
-    exact(pool, &query, path, witness, cond, budget, stage2, bounds)
+    // A model of the query alone says nothing of `rest` where the witness breaks it.
+    let sweeps = rest_holds && budget.repairs > 0;
+    if !budget.exact || pool.reachable_all(&query).len() > EXACT_NODES {
+        let answer = Feasibility::Inconclusive;
+        return Early::Decided(or_swept(pool, answer, &query, witness, sweeps, stage2));
+    }
+    let bounds = built.unwrap_or_else(|| match knowledge {
+        Some(knowledge) => Bounds::from_knowledge(pool, Some(knowledge)),
+        None => Bounds::new(pool, &query),
+    });
+    Early::Left(query, Box::new(bounds), sweeps)
+}
+
+/// `answer`, or where it is inconclusive and `sweeps` is set, the model the constant sweep
+/// ([`repair::sweep`]) finds. It comes after every stage that can refute the side, stage 2B
+/// included: on a side they rule out, such as the revert of a checked operation that can't
+/// overflow, the sweep would spend its whole budget finding nothing. On yETH's pool in Vyper,
+/// which checks every operation with a branch, the sweep before bisection took 96% of the run,
+/// and before stage 2B it took 90% of Uniswap's `check_uni_mulDiv`.
+fn or_swept(
+    pool: &ExprPool,
+    answer: Feasibility,
+    query: &[ExprId],
+    witness: &Model,
+    sweeps: bool,
+    stage2: &mut Stage2,
+) -> Feasibility {
+    if !sweeps || !matches!(answer, Feasibility::Inconclusive) {
+        return answer;
+    }
+    stage2.sweeps += 1;
+    repair::sweep(pool, query, witness).map_or(answer, Feasibility::Feasible)
 }
 
 /// `Feasible` with `found` over the witness if the path and condition hold under it, with
@@ -353,31 +433,18 @@ fn witnessed(
     }
 }
 
-/// Stage 2B, if `query` has at most [`EXACT_NODES`] nodes: the in-house solver, over the
-/// query's bounds as `bounds` builds them.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the check's state, passed down once"
-)]
+/// Stage 2B: the in-house solver on `query`, over its `bounds`.
 fn exact(
     pool: &ExprPool,
-    query: &[ExprId],
+    (query, bounds): (&[ExprId], Bounds),
     path: &[ExprId],
     witness: &Model,
     cond: ExprId,
-    budget: Budget,
     stage2: &mut Stage2,
-    bounds: impl FnOnce() -> Bounds,
 ) -> Feasibility {
-    if !budget.exact {
-        return Feasibility::Inconclusive;
-    }
-    if pool.reachable_all(query).len() > EXACT_NODES {
-        return Feasibility::Inconclusive;
-    }
     corpus::record(pool, query);
     stage2.exact += 1;
-    match lift::check_with(pool, query, exact_limits(pool, query), bounds()).0 {
+    match lift::check_with(pool, query, exact_limits(pool, query), bounds).0 {
         Lifted::Unsat => {
             stage2.exact_unsat += 1;
             Feasibility::Infeasible
@@ -889,36 +956,34 @@ pub fn bisection_candidate(pool: &ExprPool, conjuncts: &[ExprId]) -> Option<(Exp
 /// with two values, such as TickMath v4's first factor, `1 << 128` or a constant by bit 0,
 /// has no range or bits that keep its lower bound. At most `passes` pieces; a piece of one
 /// value stage 1 still allows ends the search with that value, which may be feasible.
+///
+/// With no term tested bit by bit, a variable that a divisor reaching zero depends on is split
+/// by range instead ([`divided_variable`]).
 fn bisect(pool: &ExprPool, knowledge: &Knowledge, passes: usize) -> Bisection {
     let ids = knowledge.nodes();
-    let mut tests: FxHashMap<ExprId, (usize, U256)> = FxHashMap::default();
-    for &id in ids {
-        if let Node::Bin(BinOp::And, a, b) = *pool.node(id) {
-            let (term, mask) = match (pool.const_value(a), pool.const_value(b)) {
-                (Some(mask), None) => (b, mask),
-                (None, Some(mask)) => (a, mask),
-                (Some(_), Some(_)) | (None, None) => continue,
-            };
-            if mask.count_ones() == 1 {
-                let (count, bits) = tests.entry(term).or_default();
-                *count += 1;
-                *bits |= mask;
-            }
-        }
+    let bits = bit_tested(pool, ids);
+    // Most checks have neither, and the forward pass would be spent for nothing.
+    let divides = || {
+        ids.iter().any(|&id| {
+            matches!(
+                pool.node(id),
+                Node::Bin(BinOp::Div | BinOp::Mod | BinOp::SDiv | BinOp::SMod, _, _)
+            )
+        })
+    };
+    if bits.is_none() && !divides() {
+        return Bisection::Open;
     }
-    // The most tests, then the smallest ID, so the same query picks the same term.
-    let Some((term, (_, tested))) = tests
-        .into_iter()
-        .filter(|&(_, (count, _))| count >= 2)
-        .min_by_key(|&(term, (count, _))| (std::cmp::Reverse(count), term))
+    let Some(base) = forward(pool, knowledge) else {
+        return Bisection::Refuted;
+    };
+    let Some((term, tested)) =
+        bits.or_else(|| divided_variable(pool, ids, &base).map(|term| (term, None)))
     else {
         return Bisection::Open;
     };
     let (Ok(at), Some(width)) = (ids.binary_search(&term), width_of(pool, term)) else {
         return Bisection::Open;
-    };
-    let Some(base) = forward(pool, knowledge) else {
-        return Bisection::Refuted;
     };
     let Some(AbsValue::Bv(range)) = base.get(at).copied() else {
         return Bisection::Open;
@@ -942,10 +1007,12 @@ fn bisect(pool: &ExprPool, knowledge: &Knowledge, passes: usize) -> Bisection {
         if lo == hi {
             return Bisection::Candidate(term, lo);
         }
+        let tested = tested.unwrap_or(U256::ZERO);
         // Every bit test of the term is decided in this piece and none contradicts: splitting
         // the bits nothing tests rarely changes that, and on WidthTest's 256-bit terms it took
-        // all 256 passes on each of 12,261 checks, finding nothing.
-        if tested & !(piece.ones | piece.zeros) == U256::ZERO {
+        // all 256 passes on each of 12,261 checks, finding nothing. A divided variable has no
+        // bit tests, and splits until the passes run out.
+        if tested != U256::ZERO && tested & !(piece.ones | piece.zeros) == U256::ZERO {
             return Bisection::Open;
         }
         // `lo` has a 0 and `hi` a 1 at the highest bit where they differ.
@@ -971,6 +1038,60 @@ fn bisect(pool: &ExprPool, knowledge: &Knowledge, passes: usize) -> Bisection {
         work.extend([halves.1, halves.0].into_iter().flatten());
     }
     Bisection::Refuted
+}
+
+/// The term most often tested bit by bit, at least twice, and the bits tested: the most tests,
+/// then the smallest ID, so the same query picks the same term.
+fn bit_tested(pool: &ExprPool, ids: &[ExprId]) -> Option<(ExprId, Option<U256>)> {
+    let mut tests: FxHashMap<ExprId, (usize, U256)> = FxHashMap::default();
+    for &id in ids {
+        if let Node::Bin(BinOp::And, a, b) = *pool.node(id) {
+            let (term, mask) = match (pool.const_value(a), pool.const_value(b)) {
+                (Some(mask), None) => (b, mask),
+                (None, Some(mask)) => (a, mask),
+                (Some(_), Some(_)) | (None, None) => continue,
+            };
+            if mask.count_ones() == 1 {
+                let (count, bits) = tests.entry(term).or_default();
+                *count += 1;
+                *bits |= mask;
+            }
+        }
+    }
+    tests
+        .into_iter()
+        .filter(|&(_, (count, _))| count >= 2)
+        .min_by_key(|&(term, (count, _))| (std::cmp::Reverse(count), term))
+        .map(|(term, (_, tested))| (term, Some(tested)))
+}
+
+/// A variable that the divisor of a division depends on, where stage 1 lets that divisor be
+/// zero: the first such division's variable with the smallest ID. A quotient by a divisor
+/// that can be zero, or that crosses zero for a signed division, can be anything, and a
+/// signed divisor that crosses zero has 0 in its unsigned hull. Split by range, each piece of
+/// the variable away from the divisor's roots leaves the divisor one sign, where the quotient
+/// keeps a tight range: `get_y`'s `b = K / x - c` crosses zero at one balance.
+fn divided_variable(pool: &ExprPool, ids: &[ExprId], base: &[AbsValue]) -> Option<ExprId> {
+    ids.iter().find_map(|&id| {
+        let Node::Bin(BinOp::Div | BinOp::Mod | BinOp::SDiv | BinOp::SMod, _, divisor) =
+            *pool.node(id)
+        else {
+            return None;
+        };
+        let at = ids.binary_search(&divisor).ok()?;
+        let Some(AbsValue::Bv(range)) = base.get(at) else {
+            return None;
+        };
+        if range.lo != U256::ZERO || range.singleton().is_some() {
+            return None;
+        }
+        pool.reachable_all(&[divisor])
+            .into_iter()
+            .filter(|&leaf| {
+                matches!(pool.node(leaf), Node::Var(_)) && ids.binary_search(&leaf).is_ok()
+            })
+            .min()
+    })
 }
 
 /// Meets a node's computed value with what the facts say about its class: its truth and

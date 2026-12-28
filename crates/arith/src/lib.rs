@@ -15,5 +15,6 @@ pub use delta::Delta;
 pub use farkas::{Constraint, Rel, Side, gcd_refutes, refutes};
 pub use platsat::{Lit, Var as BoolVar};
 pub use rat::Rat;
+pub use rat::work as rat_work;
 pub use simplex::{Asserted, Conflict, Implied, Simplex, Tag, Var};
 pub use solver::{Answer, Limits, Solver, Work};

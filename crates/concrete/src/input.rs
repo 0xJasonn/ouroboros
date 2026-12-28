@@ -102,6 +102,12 @@ pub struct Domain {
     /// argument's amounts draw from these half the time, as an amount is most often bounded
     /// by what its caller holds.
     pub holdings: Vec<U256>,
+    /// With `Some(top)`, half the number draws that take no dictionary value are a digit
+    /// times a power of ten up to `10^top` ([`magnitude`]): amounts of every size, where
+    /// the other draws give edges, small numbers, powers of two and whole words. A check
+    /// test's `--sample` picks `top` afresh for each call, so its arguments share a scale,
+    /// as a pool's deposits do; the fuzzer leaves it `None`.
+    pub magnitudes: Option<usize>,
 }
 
 /// The longest dynamic array drawn.
@@ -131,6 +137,7 @@ impl Domain {
             fixed: std::array::from_fn(|_| Vec::new()),
             learned_bytes: [Vec::new(), Vec::new()],
             holdings: Vec::new(),
+            magnitudes: None,
         }
     }
 
@@ -561,8 +568,8 @@ pub fn mask(scalar: Scalar) -> U256 {
 }
 
 /// A leaf of `scalar`: an edge of its range, a small number, a power of two, for a `uintN`
-/// an amount ([`amount`]), or any value, always within its width. For `intN` the powers of two include the minimum, so the
-/// edges leave it out.
+/// an amount ([`amount`]), or any value, always within its width. For `intN` the powers of
+/// two include the minimum, so the edges leave it out.
 fn draw_scalar(scalar: Scalar, domain: &Domain, rng: &mut Rng) -> U256 {
     let mask = mask(scalar);
     let bits = usize::from(scalar.width().bits());
@@ -581,17 +588,24 @@ fn draw_scalar(scalar: Scalar, domain: &Domain, rng: &mut Rng) -> U256 {
             return word;
         }
     }
+    if let Some(top) = domain.magnitudes
+        && let Scalar::Uint(_) | Scalar::Int(_) = scalar
+        && rng.one_in(2)
+    {
+        return magnitude(scalar, top, rng);
+    }
     match scalar {
         Scalar::Bool => U256::from(rng.next_u64() & 1),
         Scalar::Address => domain.address(rng),
-        Scalar::Uint(_) => match rng.below(6) {
+        // An amount at a scale of its own would only thin out magnitudes, which share one.
+        Scalar::Uint(_) => match rng.below(if domain.magnitudes.is_none() { 6 } else { 5 }) {
             0 => pick(
                 rng,
                 &[U256::ZERO, U256::from(1u8), mask, mask - U256::from(1u8)],
             ),
             1 => U256::from(rng.next_u64() % 1000) & mask,
             2 => U256::from(1u8) << rng.below(bits),
-            3 => amount(mask, domain, rng),
+            3 if domain.magnitudes.is_none() => amount(mask, domain, rng),
             _ => rng.word() & mask,
         },
         Scalar::FixedBytes(_) => match rng.below(5) {
@@ -632,6 +646,33 @@ fn amount(mask: U256, domain: &Domain, rng: &mut Rng) -> U256 {
     }
     let most = domain.holdings.last().copied().unwrap_or_default();
     round(rng, mask, most)
+}
+
+/// A digit from 1 to 9 times a power of ten up to `10^top`, each such power that fits
+/// `scalar` as likely, at most its largest value; for `intN` either sign. Any other scalar
+/// draws 0.
+pub fn magnitude(scalar: Scalar, top: usize, rng: &mut Rng) -> U256 {
+    let ten = U256::from(10u8);
+    let (most, signed) = match scalar {
+        Scalar::Uint(_) => (mask(scalar), false),
+        Scalar::Int(_) => (mask(scalar) >> 1usize, true),
+        Scalar::Bool | Scalar::Address | Scalar::FixedBytes(_) => return U256::ZERO,
+    };
+    let digit = U256::from(1 + rng.below(9));
+    let mut powers = 0;
+    let mut power = U256::from(1u8);
+    while powers < top && power <= most / ten {
+        power *= ten;
+        powers += 1;
+    }
+    let value = digit
+        .saturating_mul(ten.pow(U256::from(rng.below(powers + 1))))
+        .min(most);
+    if signed && rng.one_in(2) {
+        U256::ZERO.wrapping_sub(value) & mask(scalar)
+    } else {
+        value
+    }
 }
 
 /// One of `words` (sorted) that fits `scalar`, as its leaf, if any does: those up to its

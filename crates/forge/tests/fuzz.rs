@@ -46,10 +46,17 @@ const SETTINGS: Settings = Settings {
     max_chain: fuzz::MAX_CHAIN,
     timeout: None,
     max_tree_bytes: usize::MAX,
-    directed: true,
+    unblock: 20,
     symbolic_worker: false,
     domains: None,
     jobs: 1,
+};
+
+/// Settings for a test of what becomes of many chains: in few calls on a small contract, long
+/// ones leave a handful.
+const SHORT_CHAINS: Settings = Settings {
+    max_chain: 5,
+    ..SETTINGS
 };
 
 /// Each invariant's verdict in the fixture's contract `contract`, by name.
@@ -563,32 +570,6 @@ fn calls_wait_as_the_delays_allow() {
         steps.iter().any(|step| step.contains(" time=+")),
         "{steps:?}"
     );
-}
-
-/// A directed call reruns a call that waited from the state before its wait, delay and all:
-/// from the wait's own state, its counterexample would leave the wait out, and the replay's
-/// `poke`, days too early, would revert (seed 7 did).
-#[test]
-fn a_directed_rerun_of_a_call_that_waited_waits_too() {
-    let (root, index) = build_fixture("basic", "fuzz_wait_directed");
-    let mut options = Options::default();
-    ouroboros_forge::settings::load(&root, &mut options).unwrap();
-    let artifact = index
-        .artifacts()
-        .iter()
-        .find(|artifact| artifact.name == "WaitDirectedTest")
-        .unwrap();
-    for seed in 1..=8 {
-        let results = fuzz::run(artifact, &index, &options, Settings { seed, ..SETTINGS }).results;
-        let [result] = results.as_slice() else {
-            panic!("{results:?}");
-        };
-        let steps = calls(&result.verdict);
-        assert!(
-            steps.last().is_some_and(|poke| poke.contains(".poke(")),
-            "seed {seed}: {steps:?}"
-        );
-    }
 }
 
 /// A Chimera tester runs as Echidna and Medusa run it in assertion mode: each target
@@ -2063,18 +2044,12 @@ fn diagnosed_lender(name: &str, campaigns: &[Settings]) -> Vec<String> {
         .collect()
 }
 
-/// The seeds of the LenderTester campaigns that look for directed calls keeping a state. A
-/// campaign of 5000 calls lines its directed calls up at its 128th call and, lining up only a
-/// few, not again, so whether one succeeds turns on the seed: of seeds 1 to 12, from four to
-/// eleven kept one as changes to what campaigns draw came in, different seeds each time.
-const DIRECTED_SEEDS: std::ops::RangeInclusive<u64> = 1..=8;
-
 /// Under a tree budget that evicts, a state's index goes to a later state: the frontier names
 /// no call from a state that is gone, so every closest call reruns from its own state and
-/// runs its branch the way it had, and directed calls still keep states.
+/// runs its branch the way it had.
 #[test]
 fn an_evicting_campaigns_closest_calls_are_from_states_it_holds() {
-    let campaigns: Vec<Settings> = DIRECTED_SEEDS
+    let campaigns: Vec<Settings> = (1..=8)
         .map(|seed| Settings {
             calls: 5000,
             seed,
@@ -2082,7 +2057,6 @@ fn an_evicting_campaigns_closest_calls_are_from_states_it_holds() {
             ..SETTINGS
         })
         .collect();
-    let mut directed = false;
     for (events, settings) in diagnosed_lender("fuzz_chimera_frontier_evicting", &campaigns)
         .iter()
         .zip(&campaigns)
@@ -2107,11 +2081,7 @@ fn an_evicting_campaigns_closest_calls_are_from_states_it_holds() {
             closest.iter().all(|gap| gap[11] != "-"),
             "seed {seed}: {closest:?}"
         );
-        directed |= events
-            .iter()
-            .any(|event| event[..2] == ["tree-keep", "directed"]);
     }
-    assert!(directed);
 }
 
 /// A handler forwards `bytes` to a gate no artifact describes, etched in setUp: the fuzzer
@@ -2227,12 +2197,14 @@ fn a_target_call_coming_closer_to_its_assertion_keeps_its_state() {
 }
 
 /// The settings of a campaign that fuzzes for `timeout`, with the symbolic worker if `worker`.
+/// Unblocking is off: it can work a guard's product back to an argument before the worker does.
 fn timed(seed: u64, timeout: u64, worker: bool) -> Settings {
     Settings {
         seed,
         calls: u64::MAX,
         timeout: Some(Duration::from_secs(timeout)),
         symbolic_worker: worker,
+        unblock: 0,
         ..SETTINGS
     }
 }
@@ -2290,9 +2262,9 @@ fn last_two(call: &str, name: &str) -> Option<(u64, u64)> {
     Some((a, b))
 }
 
-/// Guards no fuzzer draw passes and no directed call answers: a product of two arguments, as
-/// a branch and as a `require` every drawn call reverts on, the same behind more static paths
-/// than the frontier lists gaps for, and a square. The symbolic worker's descent from setUp's
+/// Guards no fuzzer draw passes: a product of two arguments, as a branch and as a `require`
+/// every drawn call reverts on, the same behind more static paths than the frontier lists gaps
+/// for, and a square. The symbolic worker's descent from setUp's
 /// storage, all the fuzzer keeps, solves each as new coverage, and the campaign runs its
 /// call; without the worker no seed finds them.
 #[test]
@@ -2416,46 +2388,6 @@ fn the_symbolic_worker_solves_a_shared_gate_again_from_each_new_storage() {
         let fresh = off.found.get("call").calls + off.found.get("delay-dictionary").calls;
         assert!(fresh >= 1, "{}", off.found);
     }
-}
-
-/// Whether one of the LenderTester campaigns of [`DIRECTED_SEEDS`], with directed calls if
-/// `directed`, kept a state one made.
-fn lender_kept_directed(name: &str, directed: bool) -> bool {
-    let campaigns: Vec<Settings> = DIRECTED_SEEDS
-        .map(|seed| Settings {
-            calls: 5000,
-            seed,
-            directed,
-            ..SETTINGS
-        })
-        .collect();
-    let mut kept = false;
-    for events in diagnosed_lender(name, &campaigns) {
-        assert!(
-            events.lines().any(|line| line.contains("tree-keep")),
-            "{events}"
-        );
-        kept |= events.lines().any(|line| {
-            line.split('\t')
-                .skip(1)
-                .take(2)
-                .eq(["tree-keep", "directed"])
-        });
-    }
-    kept
-}
-
-/// The directed calls answer gaps from their origins and keep states. (Diagnostics are on
-/// once per process: one campaign per test.)
-#[test]
-fn directed_calls_keep_states() {
-    assert!(lender_kept_directed("fuzz_chimera_origins", true));
-}
-
-/// Turned off, no directed call runs.
-#[test]
-fn directed_calls_run_not_at_all_when_off() {
-    assert!(!lender_kept_directed("fuzz_chimera_undirected", false));
 }
 
 /// Each `DomainGuards` handler's domains from the setUp state (input-domains design, 9):
@@ -3034,7 +2966,6 @@ fn calls_drawn_from_a_domain_pass_its_guard_and_repeat_with_the_seed() {
         .unwrap();
     let settings = Settings {
         calls: 400,
-        directed: false,
         domains: Some(answered_at_once()),
         ..SETTINGS
     };
@@ -3084,7 +3015,6 @@ fn a_handler_the_fuzzer_passes_gets_no_domains() {
         .unwrap();
     let settings = Settings {
         calls: 400,
-        directed: false,
         domains: Some(answered_at_once()),
         ..SETTINGS
     };
@@ -3110,7 +3040,6 @@ fn answers_are_taken_from_the_state_they_were_asked_in_even_mid_chain() {
         .unwrap();
     let settings = Settings {
         calls: 2000,
-        directed: false,
         domains: Some(answered_at_once()),
         ..SETTINGS
     };
@@ -3139,7 +3068,6 @@ fn the_revert_report_counts_each_call_by_how_its_arguments_were_chosen() {
         .unwrap();
     let settings = Settings {
         calls: 400,
-        directed: false,
         domains: Some(answered_at_once()),
         ..SETTINGS
     };
@@ -3367,7 +3295,6 @@ fn a_complete_request_refutes_the_exit_no_input_reaches() {
     let window = |name: &str, domains: fuzz::Domains| {
         let settings = Settings {
             calls: 400,
-            directed: false,
             domains: Some(domains),
             ..SETTINGS
         };
@@ -3446,7 +3373,6 @@ fn a_diagnosed_request_splits_its_solving_time() {
     ouroboros_forge::diagnose::enable(&dir).unwrap();
     let settings = Settings {
         calls: 400,
-        directed: false,
         domains: Some(answered_at_once()),
         ..SETTINGS
     };
@@ -3508,12 +3434,63 @@ fn parallel_workers_share_the_calls_and_the_failures() {
     );
 }
 
-/// A gap behind a product, which the directed calls can't solve: the symbolic worker asks the
-/// engine for it. The fuzzer alone now climbs there too, kept by guesses (in calls that wait,
-/// whose states are kept though nothing else changes) whose square came closer to the
-/// constant ([`ouroboros_concrete::Conditions`]).
+/// The four calls of `ExitQueue`'s exit, each stopped by what the one before it sets, and an
+/// argument that fits storage only once scaled and joined by a fee: the fuzzer gets there by
+/// working back from what stopped each call, within calls that without it aren't enough.
 #[test]
-fn a_gap_the_directed_calls_give_up_on_is_reached_by_asking_the_engine() {
+fn a_call_is_got_past_what_stops_it_by_the_calls_it_needs_first() {
+    let (root, index) = build_fixture("basic", "fuzz_unblock");
+    let mut options = Options::default();
+    ouroboros_forge::settings::load(&root, &mut options).unwrap();
+    let run = |contract: &str, calls, unblock, seeds: u64| {
+        let artifact = index
+            .artifacts()
+            .iter()
+            .find(|artifact| artifact.name == contract)
+            .unwrap();
+        let found = |seed| {
+            let settings = Settings {
+                calls,
+                seed,
+                unblock,
+                ..SHORT_CHAINS
+            };
+            let run = fuzz::run(artifact, &index, &options, settings);
+            let [result] = run.results.as_slice() else {
+                panic!("{:?}", run.results);
+            };
+            assert!(
+                matches!(
+                    result.verdict,
+                    Verdict::Fail { .. } | Verdict::NoFailure { .. }
+                ),
+                "{:?}",
+                result.verdict
+            );
+            matches!(result.verdict, Verdict::Fail { .. })
+        };
+        (1..=seeds).filter(|&seed| found(seed)).count()
+    };
+    let queue = [0, 20].map(|unblock| run("UnblockQueueTest", 10_000, unblock, 32));
+    let exact = [0, 20].map(|unblock| run("UnblockExactTest", 1_300, unblock, 16));
+    let value = [0, 20].map(|unblock| run("UnblockValueTest", 1_300, unblock, 16));
+    // Of 96 seeds, 61 against 27 get through the queue. Long chains alone do too.
+    assert!(queue[1] >= queue[0] + 6, "{queue:?}");
+    assert!(exact[1] == 16 && exact[0] < 16, "{exact:?}");
+    assert!(value[1] == 16 && value[0] < 16, "{value:?}");
+    // A deposit made again with what an exit still lacks: of 16 seeds, 16 against 3 in
+    // ether and 16 against 1 in a token.
+    for contract in ["UnblockEtherDuesTest", "UnblockTokenDuesTest"] {
+        let dues = [0, 20].map(|unblock| run(contract, 3_000, unblock, 16));
+        assert!(dues[1] >= dues[0] + 8, "{contract}: {dues:?}");
+    }
+}
+
+/// A gap behind a product: the symbolic worker asks the engine for it. The fuzzer alone climbs
+/// there too, kept by guesses (in calls that wait, whose states are kept though nothing else
+/// changes) whose square came closer to the constant ([`ouroboros_concrete::Conditions`]).
+#[test]
+fn a_branch_side_no_call_took_is_reached_by_asking_the_engine() {
     let (root, index) = build_fixture("basic", "fuzz_gaps");
     let mut options = Options::default();
     ouroboros_forge::settings::load(&root, &mut options).unwrap();
@@ -3945,7 +3922,6 @@ fn the_corpus_holds_each_chain_starts_sequence_and_changes_no_call() {
         "transplant",
         "mutated",
         "repeat",
-        "directed",
         "value-argument",
         "value-dictionary",
         "delay-dictionary",

@@ -4,8 +4,8 @@ pragma solidity ^0.8.24;
 // Thirteen exclusive tests on one argument, each guarding a transient write (a state change,
 // so pruning keeps the branch, that leaves no storage behind), give the function 2^13 static
 // paths, more than the frontier lists gaps for, though calls reach only fourteen of them.
-// Behind them, the product guard of `WorkerProduct.t.sol`. With no gap listed, the directed calls
-// never try it; the symbolic worker's search from setUp's state solves it.
+// Behind them, the product guard of `WorkerProduct.t.sol`. With no gap listed, the engine is
+// never asked for that branch alone; the symbolic worker's search from setUp's state solves it.
 
 contract Wide {
     bool public hit;

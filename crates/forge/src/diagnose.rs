@@ -70,8 +70,6 @@
 //!     coverage, states it made, the tree's size, the states to pick and the tree's bytes;
 //!     and each state taken out of the states to pick, by why (`picks` or `bytes`), with
 //!     how many states that evicted from the tree.
-//!   - `directed-refresh`: each time a fuzz campaign lines up directed calls again: its
-//!     calls so far, the attempts lined up and the microseconds the refresh took.
 //!   - `domains-ask`, `domains-request`, `domains-found` and `domains-lookups`: a fuzz
 //!     campaign's input domains (`--domains`). As a request starts, written at once: callee
 //!     and request number. Each request as it ends: callee, request number, the milliseconds in all,

@@ -937,6 +937,27 @@ pub fn set_leaf(args: &[ArgValue<U256>], leaf: usize, value: U256) -> Vec<ArgVal
         .collect()
 }
 
+/// The type of each leaf of `args`, numbered as [`leaf_words`] numbers them: `None` for a
+/// chunk of `bytes`.
+pub fn leaf_types(args: &[ArgValue<U256>]) -> Vec<Option<Scalar>> {
+    fn collect(value: &ArgValue<U256>, out: &mut Vec<Option<Scalar>>) {
+        match value {
+            ArgValue::Scalar(scalar, _) => out.push(Some(*scalar)),
+            ArgValue::Bytes { chunks, .. } => out.extend(chunks.iter().map(|_| None)),
+            ArgValue::Array { items, .. } | ArgValue::Tuple(items) => {
+                for item in items {
+                    collect(item, out);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for arg in args {
+        collect(arg, &mut out);
+    }
+    out
+}
+
 /// The mask of each leaf of `value`, in `map` order: its type's for a scalar, a chunk's
 /// size for `bytes`.
 fn collect_masks(value: &ArgValue<U256>, out: &mut Vec<U256>) {

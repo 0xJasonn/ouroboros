@@ -18,7 +18,7 @@
 //!
 //! A fuzz campaign's states also say what made them (`source`: the label the campaign's
 //! `coverage by source` line counts by, such as `call`, `mutated`, `repeat`, `transplant`,
-//! `directed`, `symbolic`, `gap` or `domain`) and what that call added (`added`: the
+//! `symbolic`, `gap` or `domain`) and what that call added (`added`: the
 //! paths and changed slots new to the campaign; zeros for a chain's last state, kept though
 //! its call added nothing). Under `--jobs N` each worker has a tree of its own: a state
 //! names its `worker` too, its file is `<worker>-<state>.json`, and its parent is in the same

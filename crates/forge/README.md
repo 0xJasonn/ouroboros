@@ -246,11 +246,15 @@ How a campaign works:
   dictionary seeded with the contracts' storage and reachable constants and grown from
   return values and events, from the words a function's earlier calls were compared
   against, and from the target's own storage.
-- **Directed calls** (off with `--no-directed`). For a path no call has run, the fuzzer
-  reruns the call that came closest, to learn what the branch where it turned away
-  compared, then changes an
-  argument, a mapping key or the sender to match, or first calls something that writes
-  the slot.
+- **Getting past what stops a call.** Up to `--unblock` percent of the calls go to functions
+  that mostly revert. A call that reverted is rerun with each word's source recorded, to find
+  the last branch that a storage read, an argument, the sender or the time decided. What may
+  turn that branch is tried: the argument, or the ether sent, where the comparison turns, worked
+  back through the arithmetic on it; another sender; a wait; another key of the mapping; or, made first, a
+  call seen to write that slot or mapping, its amount raised where the slot holds too little. A try counts if the call then runs further. A call
+  made first that reverts is worked on the same way, two deep. The calls that got it further
+  then start a chain. While fewer than one attempt in five helps, the share falls, to a
+  tenth at the least.
 - **Several campaigns** (`--jobs`). Each has its own interpreter, tree and seed, without
   locks. They share the call budget and the verdicts: once one fails an invariant, the
   others stop checking it, and the shortest counterexample is reported.
@@ -264,8 +268,8 @@ How a campaign works:
 | `--shrink-limit N` | 5,000 | Replays spent shrinking a failure, as Echidna and Medusa. |
 | `--max-states N` | 10,000 | States chains start from. Past it the weakest are evicted. |
 | `--max-tree-mb N` | 1,024 | Memory for the state tree, split between the workers. Past it the weakest states are evicted, those no chain has started from yet among them. |
+| `--unblock P` | 20 | Percent of the calls spent getting reverted calls past what stops them. 0 turns it off. |
 | `--repro DIR` | off | Write each failure as a forge test in `DIR`. |
-| `--no-directed` | directed on | Turn off directed calls toward paths no call has run. |
 | `--symbolic-worker` | off | A depth-first symbolic descent beside the campaign. It asks the engine for calls that take branch sides no kept call took, then runs them first. |
 | `--domains` | off | When a handler has stalled (30 of its last 32 undirected calls reverted), the engine explores it from the current state, and half its fresh calls then draw arguments from the ranges a path allows. |
 | `--domains-branch-only` | off | `--domains` without the SMT solver: only the in-house branch checker. |

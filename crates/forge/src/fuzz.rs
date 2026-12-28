@@ -14,11 +14,12 @@
 //! same way from a fresh deployment, then shrunk within `shrink_limit` more replays: calls
 //! dropped, arguments, values and waits simplified, each candidate replayed (`shrink`).
 
+mod closest;
 mod descent;
 mod dictionary;
-mod directed;
 pub mod domains;
 mod entries;
+mod formula;
 pub mod found;
 mod kept;
 mod keys;
@@ -27,7 +28,9 @@ pub mod paths;
 mod reads;
 pub mod reverts;
 mod signature;
+mod unblock;
 mod worker;
+mod writers;
 
 use std::collections::{BTreeSet, VecDeque};
 use std::num::NonZeroUsize;
@@ -56,11 +59,13 @@ use crate::replay::{self, Call, Disagreement, Failure};
 use crate::repro::{Ending, Repro};
 use crate::runner::domain::{Budget, Label};
 use crate::runner::{self, Options, TestResult, Verdict};
-use directed::{Campaign, Director};
+use closest::Closest;
 use entries::Entries;
 use keys::Keys;
 use reads::Reads;
+use unblock::{Pursuit, Unblock};
 use worker::{Jobs, Preimages};
+use writers::Writers;
 
 pub use descent::{Endings as SymbolicEndings, Stats as SymbolicStats};
 
@@ -78,7 +83,8 @@ pub struct Settings {
     /// `shrinkLimit` (5000 by default in both).
     pub shrink_limit: u64,
     /// The most calls one chain from a kept state makes: [`MAX_CHAIN`], or fewer under a
-    /// Chimera file's sequence length.
+    /// Chimera file's sequence length. A chain that starts with the calls that got a stopped
+    /// call further (`unblock`) makes those besides.
     pub max_chain: usize,
     /// How long the campaign's calls may run, as Echidna's `timeout`: no call starts once
     /// it has passed.
@@ -87,12 +93,12 @@ pub struct Settings {
     /// state that is a leaf leaves the states to pick and the tree, as Agamotto bounds its
     /// snapshots by memory and evicts only leaves.
     pub max_tree_bytes: usize,
-    /// Whether chains also start with calls changed toward a path no call ran, from what the
-    /// closest call's condition was made of (`directed`).
-    pub directed: bool,
+    /// The percent of the calls spent getting calls that revert past what stops them
+    /// (`unblock`), or fewer while that gets nowhere; none at 0.
+    pub unblock: u64,
     /// Whether the symbolic worker runs beside the campaign (`descent`): on a helper thread,
     /// the engine asked for calls that add coverage, descending from kept states, and for the
-    /// gaps the directed calls gave up on. Its answers come back whenever they are done, so a
+    /// branch sides no call took. Its answers come back whenever they are done, so a
     /// run with it doesn't repeat exactly.
     pub symbolic_worker: bool,
     /// Whether fresh calls of a function that changes state and takes arguments draw them
@@ -331,6 +337,46 @@ struct Step {
     /// Its index among the campaign's callees.
     callee: usize,
     args: Vec<ArgValue<U256>>,
+}
+
+impl Step {
+    /// Its arguments' leaves, numbered as `ArgValue::map` visits them.
+    fn leaves(&self) -> Vec<U256> {
+        let mut leaves = Vec::new();
+        for arg in &self.args {
+            arg.map(&mut |word| leaves.push(word));
+        }
+        leaves
+    }
+
+    /// The leaf whose word starts at calldata byte `offset`.
+    fn leaf_at(&self, offset: u32) -> Option<usize> {
+        let word = offset.checked_sub(4).filter(|at| at % 32 == 0)? / 32;
+        input::leaf_words(&self.args)
+            .iter()
+            .position(|&at| at == word as usize)
+    }
+
+    /// The call with leaf `leaf` of its arguments set to `word`, its calldata made again.
+    fn with_leaf(&self, leaf: usize, word: U256) -> Self {
+        let args = input::set_leaf(&self.args, leaf, word);
+        let selector = self.call.calldata.first_chunk().copied();
+        let mut changed = self.clone();
+        changed.call.calldata = input::calldata(selector.unwrap_or_default(), &args);
+        changed.args = args;
+        changed
+    }
+
+    /// [`Step::with_leaf`], with a value the call sends as that argument says kept so where it
+    /// may send `most`.
+    fn with_amount(&self, leaf: usize, word: U256, most: U256) -> Self {
+        let old = self.leaves().get(leaf).copied().unwrap_or_default();
+        let mut changed = self.with_leaf(leaf, word);
+        if !old.is_zero() && self.call.value == old && word <= most {
+            changed.call.value = word;
+        }
+        changed
+    }
 }
 
 /// How a failing sequence ends: with a call of the invariant named `name` (`check`), or with
@@ -659,8 +705,13 @@ fn campaign(
     seen.add_structs(&mut domain, &set_up_logs);
     let most_words = domain.words.len() + dictionary::MAX_SEEN;
     let mut rng = Rng::new(settings.seed);
-    coverage.record_reach();
-    let mut director = Director::default();
+    let symbolic_ran = settings.symbolic_worker && lead;
+    let mut closest = Closest::default();
+    // Every call's frames are walked for them, the reverted ones' too, so only for a reader.
+    let track_closest = symbolic_ran || runner::coverage::enabled() || diagnose::enabled();
+    if track_closest {
+        coverage.record_reach();
+    }
     let mut book = domains::Book::new(callees.len());
     let mut stalls = domains::Stalls::new(callees.len());
     let domain_callees: Vec<bool> = callees
@@ -679,7 +730,6 @@ fn campaign(
     // With `--symbolic-worker`, the lead's helper for the symbolic worker's requests; the one
     // it is answering (its callee, the state asked in, that state's serial and what asked:
     // "gap" or "symbolic"); and the call its answer made, to start a chain from that state.
-    let symbolic_ran = settings.symbolic_worker && lead;
     let mut symbolic_helper =
         symbolic_ran.then(|| domains::Helper::spawn(index, artifact, &options, &senders));
     let mut gapping: Option<(usize, State, u64, &'static str)> = None;
@@ -693,15 +743,21 @@ fn campaign(
     }
     // The descent running, if any.
     let mut descent: Option<descent::Descent> = None;
+    // Open branches and descents take turns, so neither keeps the engine from the other.
+    let mut branch_next = true;
     // States a request held until it was answered, with their serials: pruned at the next
     // bound unless something holds them again, as nothing did when they would have been.
     let mut released: Vec<(State, u64)> = Vec::new();
+    // The calls that reverted, to get further, and the calls that wrote each slot, to make
+    // before them.
+    let mut unblock = Unblock::new(settings.unblock, callees.len());
+    let mut writers = Writers::default();
     let mut finds = found::Found::default();
     let mut next_refresh = REFRESH_CALLS / 4;
     // By state, the call that made it; none at the root or a wait.
     let mut made: Vec<Option<Step>> = vec![None];
     // And, for `--corpus`, its source and what it added; for the path report, whether each
-    // call the director keeps reverted.
+    // call `closest` keeps reverted.
     let mut kept = kept::Kept::new(runner::corpus::enabled(), runner::coverage::enabled());
     let worker = hub.map(|(_, worker)| worker);
     let mut context = Context {
@@ -759,26 +815,12 @@ fn campaign(
                 hub.stock(&mut shelf_seen, &mut book);
             }
         }
-        // Some chains start with a directed call, from the state of the call it changes. The
-        // attempts are lined up again once they run out.
-        if settings.directed && !director.has_attempts() && calls >= next_refresh {
-            let started = Instant::now();
-            interp = director.refresh(
-                interp,
-                &mut tree,
-                &mut coverage,
-                &Campaign {
-                    keys: &keys,
-                    senders: &senders,
-                    looked_up: &looked_up,
-                    callees: &callees,
-                },
-            );
-            next_refresh = calls + refresh_after(director.lined());
-            diagnose::event(
-                "directed-refresh",
-                &[&calls, &director.lined(), &started.elapsed().as_micros()],
-            );
+        if track_closest && closest.lined() == 0 && calls >= next_refresh {
+            closest.forget_gone(&tree, &mut coverage);
+            if symbolic_helper.is_some() {
+                closest.line_up(&coverage);
+            }
+            next_refresh = calls + refresh_after(closest.lined());
         }
         // The helper's answer, if it is in or the campaign waits, from the state it was asked in.
         let taken = match (&helper, settings.domains, asking) {
@@ -865,30 +907,30 @@ fn campaign(
         }
         if gapping.is_none()
             && gapped.is_none()
-            && settings.directed
+            && descent.is_none()
+            && (branch_next || jobs.waiting() == 0)
             && let Some(helper) = &symbolic_helper
-            && let Some(stalled) = director.take_stalled(&tree)
-            && let Some(callee) = callees.get(stalled.step.callee)
+            && let Some(open) = closest.take_open(&tree)
+            && let Some(callee) = callees.get(open.step.callee)
         {
-            tree.load(&mut interp, stalled.state);
+            branch_next = false;
+            tree.load(&mut interp, open.state);
             let accounts = interp
                 .world
                 .accounts
                 .iter()
-                .filter(|(_, account)| {
-                    coverage.code_index(account.code.hash()) == Some(stalled.code)
-                })
+                .filter(|(_, account)| coverage.code_index(account.code.hash()) == Some(open.code))
                 .map(|(&address, _)| address)
                 .collect();
             let goal = domains::Goal::Branch {
                 accounts,
-                pc: stalled.pc as usize,
-                jumped: stalled.jumped,
+                pc: open.pc as usize,
+                jumped: open.jumped,
             };
             let balance = interp
                 .world
                 .accounts
-                .get(&stalled.step.call.sender)
+                .get(&open.step.call.sender)
                 .map_or(U256::ZERO, |account| account.balance);
             let most = sent_at_most(callee.target.function, balance, options.chimera.as_ref());
             let sent = domains::Job::new(
@@ -898,20 +940,15 @@ fn campaign(
                 SYMBOLIC_BUDGET,
             )
             .map_err(|error| diagnose::event("symbolic-error", &[&callee.target.name(), &error]))
-            .is_ok_and(|job| helper.send(job.at(&stalled.step.args).aimed(goal)));
+            .is_ok_and(|job| helper.send(job.at(&open.step.args).aimed(goal)));
             if sent {
                 symbolic_stats.gaps += 1;
-                symbolic_stats.asked(stalled.step.callee);
+                symbolic_stats.asked(open.step.callee);
                 diagnose::event(
                     "symbolic-gap",
-                    &[
-                        &callee.target.name(),
-                        &stalled.code,
-                        &stalled.pc,
-                        &stalled.jumped,
-                    ],
+                    &[&callee.target.name(), &open.code, &open.pc, &open.jumped],
                 );
-                gapping = Some((stalled.step.callee, stalled.state, stalled.serial, "gap"));
+                gapping = Some((open.step.callee, open.state, open.serial, "gap"));
             }
         }
         if gapping.is_none()
@@ -938,6 +975,7 @@ fn campaign(
                     jobs.waiting()
                 ));
                 descent = Some(started);
+                branch_next = true;
             }
             if let Some(running) = descent.as_mut()
                 && let Some((state, serial, at)) = running.next(&tree)
@@ -980,6 +1018,38 @@ fn campaign(
                 }
             }
         }
+        // A call that reverted, got past what stopped it, with the calls it needed first.
+        let freed = if gapped.is_none() && unblock.due(calls) {
+            let within = |made: u64, more: u64| {
+                in_time()
+                    && match hub {
+                        Some((hub, _)) => hub.reserve_all(more, settings.calls),
+                        None => calls + made + more <= settings.calls,
+                    }
+            };
+            let most = |step: &Step, world: &World| {
+                let balance = (world.accounts.get(&step.call.sender))
+                    .map_or(U256::ZERO, |account| account.balance);
+                callees.get(step.callee).map_or(U256::ZERO, |callee| {
+                    sent_at_most(callee.target.function, balance, options.chimera.as_ref())
+                })
+            };
+            let known = unblock::Known {
+                most: &most,
+                writers: &writers,
+                keys: &keys,
+                senders: &senders,
+                delays,
+                within: &within,
+            };
+            let pursuit;
+            (interp, pursuit) = unblock.pursue(interp, &mut tree, &known, &mut rng);
+            let Pursuit { calls: made, found } = pursuit;
+            calls += made;
+            found
+        } else {
+            None
+        };
         // The symbolic worker's answer runs first, as Echidna runs its symbolic worker's
         // transactions as soon as they are in.
         let gap_run = gapped.take();
@@ -989,20 +1059,16 @@ fn campaign(
         let descending = gap_run
             .as_ref()
             .is_some_and(|&(.., source)| source == "symbolic");
-        let attempt =
-            (gap_run.is_none() && director.has_attempts() && rng.below(100) < DIRECT_PERCENT)
-                .then(|| director.take(&tree, &mut rng))
-                .flatten();
         let (pick, from, mut forced, forced_by): (_, _, VecDeque<Step>, _) =
             if let Some((state, serial, step, source)) = gap_run {
                 symbolic_stats.run += 1;
                 released.push((state, serial));
                 (None, state, VecDeque::from([step]), source)
-            } else if let Some(attempt) = attempt {
-                (None, attempt.state, attempt.calls.into(), "directed")
+            } else if let Some((state, steps)) = freed {
+                (None, state, steps.into(), "unblock")
             } else {
                 let (pick, from) = picks.pick(&mut rng);
-                (Some(pick), from, VecDeque::new(), "directed")
+                (Some(pick), from, VecDeque::new(), "call")
             };
         let failed_before = invariants
             .iter()
@@ -1016,7 +1082,13 @@ fn campaign(
         // had been in its storage.
         let mut witnessed: Option<(State, bool)> = None;
         let mut adders = Vec::new();
-        let chain_len = chain_length(&mut rng, picks.len(), settings).max(forced.len());
+        let drawn = chain_length(&mut rng, picks.len(), settings);
+        // A call got past what stopped it is where a chain of its own starts.
+        let chain_len = if forced_by == "unblock" {
+            forced.len() + drawn
+        } else {
+            drawn.max(forced.len())
+        };
         for call_i in 0..chain_len {
             if !open(invariants) || !in_time() {
                 break;
@@ -1037,17 +1109,17 @@ fn campaign(
             // waits made none, so they leave a fresh draw.
             let roll = rng.below(100);
             let (donor, made_by, mutate) = donor(roll, &picks, tree.loaded(), &mut rng);
-            let directed = forced.pop_front();
-            let (made_by, mutate) = if directed.is_some() {
+            let first = forced.pop_front();
+            let (made_by, mutate) = if first.is_some() {
                 (forced_by, false)
             } else {
                 (made_by, mutate)
             };
-            let tail = (directed.is_none() && call_i + 1 == chain_len)
+            let tail = (first.is_none() && call_i + 1 == chain_len)
                 .then(|| tail_property(&properties, invariants, &reads, &mut rng))
                 .flatten();
             let donor = if tail.is_some() { None } else { donor };
-            let donor = directed
+            let donor = first
                 .or_else(|| donor.and_then(|state| made.get(state.index()).cloned().flatten()));
             let made_by = match (&donor, tail) {
                 (Some(_), _) => made_by,
@@ -1381,17 +1453,16 @@ fn campaign(
                 coverage.ran(&interp.world, &interp.rec);
                 coverage.comparisons(&interp.world, &interp.rec, false);
                 kept.ran(&coverage, source);
-                let name = director.reached(
-                    &mut coverage,
-                    &tree,
-                    ran_from,
-                    &Step {
-                        call,
-                        callee: at,
-                        args: args.clone(),
-                    },
-                );
+                let step = Step {
+                    call,
+                    callee: at,
+                    args: args.clone(),
+                };
+                let name = closest.reached(&mut coverage, &tree, ran_from, &step);
                 kept.named(name, true);
+                if unblock.on() && property.is_none() {
+                    unblock.stopped(&tree, ran_from, &step, source == "unblock");
+                }
                 record_tree("tree-discard", &[&"reverted"]);
                 tree.discard(&mut interp);
                 if waited.is_some() {
@@ -1423,9 +1494,12 @@ fn campaign(
                 args,
             };
             kept.ran(&coverage, source);
-            let name = director.reached(&mut coverage, &tree, ran_from, &step);
+            let name = closest.reached(&mut coverage, &tree, ran_from, &step);
             kept.named(name, false);
-            director.writers.learn(&step, &interp.rec);
+            if unblock.on() {
+                unblock.passed(at);
+                writers.learn(&step, &interp.rec);
+            }
             let parent = abstracts
                 .get(tree.loaded().index())
                 .cloned()
@@ -1685,7 +1759,7 @@ fn campaign(
     }
     // Before `record_frontier` drops the reach of the calls whose states are gone.
     let funnels = if runner::coverage::enabled() {
-        let ran_by = kept.reached((&coverage, &director), (&tree, &made), &callees);
+        let ran_by = kept.reached((&coverage, &closest), (&tree, &made), &callees);
         paths::Paths::of(
             &coverage.frontier(None),
             (&coverage, &ran_by),
@@ -1718,7 +1792,7 @@ fn campaign(
         (&tree, &made, &pickable),
         &callees,
     );
-    record_frontier(&mut coverage, &mut tree, interp, &mut director);
+    record_frontier(&mut coverage, &mut tree, interp, &mut closest);
     if diagnose::enabled() {
         book.report(callees.iter().map(|callee| callee.target.name()));
     }
@@ -2414,8 +2488,6 @@ const MAX_HINTS: usize = 16;
 /// mode does this 10% of the time (`stateful.rs:384-430`); over 100 seeds of the fixtures,
 /// 20% found the most failures without finding any less often, and 30% or more did.
 const REPEAT_PERCENT: usize = 20;
-/// How often a chain starts with a directed call ([`directed`]) when one is lined up.
-const DIRECT_PERCENT: usize = 10;
 /// In Chimera assertion mode, the percentage of chains whose last call is a zero-argument
 /// property whose check is still open, that no write triggers and that is no action
 /// ([`reads`]). There a property is only a target call, so a state that breaks it fails only
@@ -2474,15 +2546,15 @@ pub(crate) const SYMBOLIC_BUDGET: Budget = Budget {
     query_time: Duration::from_secs(1),
 };
 
-/// How many calls at least between two lineups of directed attempts.
+/// How many calls at least between two lineups of the closest calls ([`closest`]).
 const REFRESH_CALLS: u64 = 512;
 
-/// How many calls to wait after a refresh that lined up `lined` attempts: [`REFRESH_CALLS`]
+/// How many calls to wait after a refresh that lined up `lined` branches: [`REFRESH_CALLS`]
 /// after a full lineup, and longer in proportion as it lined up fewer. A refresh costs the
 /// same whatever it yields (it walks the whole frontier, ~130 ms on Aave v4), so one that
-/// lines up ten attempts every 512 calls took two thirds of the campaign's time.
+/// lines up a few every 512 calls took two thirds of the campaign's time.
 fn refresh_after(lined: usize) -> u64 {
-    let full = directed::MAX_ATTEMPTS as u64;
+    let full = closest::MAX_OPEN as u64;
     REFRESH_CALLS * full / (lined as u64).clamp(1, full)
 }
 
@@ -2586,17 +2658,17 @@ fn record_frontier(
     coverage: &mut Coverage,
     tree: &mut Tree,
     interp: Interp<'_, Trace>,
-    director: &mut Director,
+    closest: &mut Closest,
 ) {
     if !diagnose::enabled() {
         return;
     }
-    director.forget_gone(tree, coverage);
+    closest.forget_gone(tree, coverage);
     let coverage = &*coverage;
     let (mut probe, _) = interp.with_recorder(Origins::new());
     let mut last = None;
     let mut origin = |run: ouroboros_concrete::Run, code: u32, flip: Flip| {
-        director
+        closest
             .condition(&mut probe, tree, coverage, &mut last, (run, code, flip))
             .map_or_else(
                 || String::from("-"),
@@ -2966,7 +3038,7 @@ mod tests {
     /// empty one as long as a lineup of one.
     #[test]
     fn a_thin_lineup_waits_longer_for_the_next() {
-        let full = directed::MAX_ATTEMPTS;
+        let full = closest::MAX_OPEN;
         assert_eq!(refresh_after(full), REFRESH_CALLS);
         assert_eq!(refresh_after(full * 2), REFRESH_CALLS);
         assert_eq!(refresh_after(full / 4), REFRESH_CALLS * 4);
@@ -3224,7 +3296,7 @@ mod tests {
             max_chain: MAX_CHAIN,
             timeout: None,
             max_tree_bytes: usize::MAX,
-            directed: true,
+            unblock: 0,
             symbolic_worker: true,
             domains: None,
             jobs: 1,
@@ -3341,7 +3413,7 @@ mod tests {
             max_chain: MAX_CHAIN,
             timeout: None,
             max_tree_bytes: usize::MAX,
-            directed: true,
+            unblock: 0,
             symbolic_worker: false,
             domains: None,
             jobs: 1,
@@ -3389,7 +3461,7 @@ mod tests {
             max_chain: MAX_CHAIN,
             timeout: None,
             max_tree_bytes: usize::MAX,
-            directed: true,
+            unblock: 0,
             symbolic_worker: false,
             domains: None,
             jobs: 1,
@@ -3437,7 +3509,7 @@ mod tests {
             max_chain: MAX_CHAIN,
             timeout: None,
             max_tree_bytes: usize::MAX,
-            directed: true,
+            unblock: 0,
             symbolic_worker: false,
             domains: None,
             jobs: 1,
@@ -3485,7 +3557,7 @@ mod tests {
             max_chain: MAX_CHAIN,
             timeout: None,
             max_tree_bytes: usize::MAX,
-            directed: true,
+            unblock: 0,
             symbolic_worker: false,
             domains: None,
             jobs: 1,

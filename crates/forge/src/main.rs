@@ -14,7 +14,7 @@
 //! the others stop checking, and the shortest counterexample any found is reported. Only the
 //! first runs `--symbolic-worker` and `--domains` and reports progress; each tree of states gets
 //! `--max-tree-mb` / N, and a run with more than one doesn't repeat from its seed.
-//! `--no-directed` turns off the directed calls for paths no call ran. `--symbolic-worker`
+//! `--symbolic-worker`
 //! runs a depth-first descent beside the campaign, on a helper thread, as Echidna's and
 //! Foundry's symbolic workers run beside theirs: from a kept state that reached something
 //! new (setUp's once no other waits), the engine is asked for one call of a handler, its arguments and
@@ -22,7 +22,7 @@
 //! changed (or, with none such, changes storage at all); the campaign runs it first, and from
 //! the state it keeps, if no descent has been in its storage, the descent goes on, 8 calls
 //! deep at most and 10 s a descent, each request within 2 s. It also asks, from the state of
-//! the closest call, for the inputs that take each branch the directed calls gave up on.
+//! the closest call, for the inputs that take each branch side no call took.
 //! `--domains` has the engine explore a state-changing handler that takes arguments, with
 //! only its inputs symbolic, once the handler has stalled (30 of its last 32 undirected calls
 //! reverted) and is called from state its guards haven't read before; half its fresh calls
@@ -31,7 +31,10 @@
 //! the first chain start once the answer is in, never waiting for it, so runs with
 //! `--domains` don't repeat from their seed. `--domains-branch-only` does the same without the
 //! solver: a witness or an exactness check the branch checker can't settle makes the domain a
-//! hint. Chains start from at most `--max-states` states (10,000 by default), and the
+//! hint. `--unblock P` spends P percent of the calls (20 by default, fewer while it gets
+//! nowhere) on calls that revert: each is rerun to find the storage read or argument that
+//! stopped it, then tried with other arguments or ether, another sender, a wait, or a call that writes
+//! that storage made first. Chains start from at most `--max-states` states (10,000 by default), and the
 //! tree that holds them takes at most `--max-tree-mb` MiB (1024 by default): past either, the
 //! weakest states are evicted. In Chimera mode the settings file's `testLimit`,
 //! `shrinkLimit` and (Echidna's) `seed` stand in for flags not given; an invariant that never fails is `NO_FAILURE`,
@@ -56,7 +59,7 @@
 //! `--corpus DIR` writes, for every state an invariant search kept, the concrete call
 //! sequence that reaches it, as JSON in Medusa's call shape ([`runner::corpus`]). A fuzz run
 //! writes each state its chains start from the same way, with the source of the call that
-//! made it and the paths, slots and values that call added.
+//! made it and the paths and slots that call added.
 //!
 //! `--coverage DIR` writes the source lines, branches and functions that paths some input
 //! is shown to reach ran, as `DIR/lcov.info`, and what was missed and why to
@@ -581,12 +584,12 @@ struct FuzzArgs {
     /// Memory for the state tree, in MiB [default: 1024].
     #[arg(long, value_name = "N", value_parser = mib_above_zero, help_heading = "Fuzzer")]
     max_tree_mb: Option<usize>,
+    /// Percent of calls spent unblocking reverted calls [default: 20].
+    #[arg(long, value_name = "P", value_parser = percent, help_heading = "Fuzzer")]
+    unblock: Option<u64>,
     /// Write each failure as a forge test in DIR.
     #[arg(long, value_name = "DIR", help_heading = "Fuzzer")]
     repro: Option<PathBuf>,
-    /// Turn off directed calls toward paths no call has run.
-    #[arg(long, help_heading = "Fuzzer")]
-    no_directed: bool,
     /// Run a depth-first symbolic descent beside the campaign.
     #[arg(long, help_heading = "Fuzzer")]
     symbolic_worker: bool,
@@ -634,8 +637,8 @@ const FUZZ_FLAGS: [&str; 12] = [
     "--shrink-limit N",
     "--max-states N",
     "--max-tree-mb N",
+    "--unblock P",
     "--repro DIR",
-    "--no-directed",
     "--symbolic-worker",
     "--domains",
     "--domains-branch-only",
@@ -649,6 +652,13 @@ fn or_none<T: std::str::FromStr>(value: &str) -> Result<OrNone<T>, String> {
         .parse()
         .map(|value| OrNone(Some(value)))
         .map_err(|_| String::from("isn't a whole number or `none`"))
+}
+
+fn percent(value: &str) -> Result<u64, String> {
+    whole_number(value)
+        .ok()
+        .filter(|&percent| percent <= 100)
+        .ok_or_else(|| String::from("isn't a percentage from 0 to 100"))
 }
 
 fn whole_number(value: &str) -> Result<u64, String> {
@@ -785,6 +795,10 @@ const DEFAULT_MAX_TREE_MB: usize = 1024;
 /// Echidna's and Medusa's `shrinkLimit`.
 const DEFAULT_SHRINK_LIMIT: u64 = 5_000;
 
+/// `ouroboros fuzz`'s percent of calls spent getting reverted calls further when `--unblock`
+/// isn't given.
+const DEFAULT_UNBLOCK: u64 = 20;
+
 /// A seed from the clock when `--seed` isn't given; the verdicts print it, so a run repeats
 /// with `--seed`.
 fn time_seed() -> u64 {
@@ -839,7 +853,7 @@ impl FuzzArgs {
             max_chain: fuzz::MAX_CHAIN,
             timeout: self.timeout.map(Duration::from_secs),
             max_tree_bytes: self.max_tree_mb.unwrap_or(DEFAULT_MAX_TREE_MB << 20),
-            directed: !self.no_directed,
+            unblock: self.unblock.unwrap_or(DEFAULT_UNBLOCK),
             symbolic_worker: self.symbolic_worker,
             domains,
             jobs: self.jobs.unwrap_or(1),

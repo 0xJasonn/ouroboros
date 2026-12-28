@@ -1,5 +1,5 @@
 //! What a fuzz campaign records for `--corpus` ([`crate::runner::corpus`]) and the path
-//! report ([`super::paths`]): by state, what made it; by name the director gave a call,
+//! report ([`super::paths`]): by state, what made it; by name [`Closest::reached`] gave a call,
 //! whether it reverted; by path, the sources whose calls ran it. At the campaign's end, from
 //! these: the sequence of each state chains start from, and each reached path's sources and
 //! shortest kept sequence. Recorded only when the run
@@ -12,7 +12,7 @@ use ouroboros_concrete::{Coverage, PathId, State, Tree};
 use ouroboros_evm::abi;
 use rustc_hash::FxHashMap;
 
-use super::directed::Director;
+use super::closest::Closest;
 use super::paths::RanBy;
 use super::{Callee, Step};
 use crate::harness;
@@ -24,7 +24,7 @@ pub(super) struct Kept {
     paths: bool,
     /// By state index, what made it; `None` at the root and a wait.
     made: Vec<Option<Made>>,
-    /// By the name [`Director::reached`] gave a call, whether it reverted.
+    /// By the name [`Closest::reached`] gave a call, whether it reverted.
     reverted: FixedBitSet,
     /// By code, function and id, the sources whose calls ran the path.
     sources: FxHashMap<(u32, u32, u64), Vec<&'static str>>,
@@ -44,7 +44,7 @@ impl Kept {
     }
 
     /// Records that a call from `source` ran the paths `coverage` holds for the last call,
-    /// before [`Director::reached`] takes them.
+    /// before [`Closest::reached`] takes them.
     pub(super) fn ran(&mut self, coverage: &Coverage, source: &'static str) {
         if !self.paths {
             return;
@@ -83,7 +83,7 @@ impl Kept {
         }
     }
 
-    /// Records whether the call [`Director::reached`] kept under `name`, if it kept it,
+    /// Records whether the call [`Closest::reached`] kept under `name`, if it kept it,
     /// `reverted`.
     pub(super) fn named(&mut self, name: Option<u32>, reverted: bool) {
         if !self.paths {
@@ -133,13 +133,13 @@ impl Kept {
         corpus::record(contract, entries, 0);
     }
 
-    /// By code, function and id, each path a call `director` keeps ran, with the sources whose
+    /// By code, function and id, each path a call `closest` keeps ran, with the sources whose
     /// calls ran it and the shortest sequence that ran it: the calls `made` says made a state of `tree` such a call ran
     /// from, then that call. Calls from a state the tree no longer holds are left out. Empty
     /// unless the path report is written.
     pub(super) fn reached(
         &self,
-        (coverage, director): (&Coverage, &Director),
+        (coverage, closest): (&Coverage, &Closest),
         (tree, made): (&Tree, &[Option<Step>]),
         callees: &[Callee<'_>],
     ) -> BTreeMap<PathId, RanBy> {
@@ -153,7 +153,7 @@ impl Kept {
             let best = runs
                 .iter()
                 .filter_map(|&(number, name)| {
-                    let (step, state, serial) = director.rerun(name)?;
+                    let (step, state, serial) = closest.rerun(name)?;
                     let state = *state;
                     (state.index() == number as usize && tree.serial(state) == Some(*serial))
                         .then(|| (calls_to(tree, made, &mut lengths, state), name, step, state))

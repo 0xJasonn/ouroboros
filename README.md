@@ -81,9 +81,10 @@ limitation, is in [`crates/forge/README.md`](crates/forge/README.md).
   call to a comparison outcome not yet seen.
 - **Rare states first.** Start states are drawn by how rare what they reached is and by
   how often chains from them were kept.
-- **Directed calls.** For a path no call has run, the fuzzer reruns the call that came
-  closest, learns what the branch compared, and changes an argument, a mapping key, the
-  sender or an earlier write to match.
+- **Past what stops a call.** When a call reverts, the fuzzer finds the storage read or
+  argument the failing check used, and tries what may change it: the argument at the check's
+  edge, another sender, a wait, or first a call that writes that storage. If that call
+  reverts too, it is worked on the same way.
 - **The symbolic engine as a helper.** `--symbolic-worker` asks the engine for calls that
   take branch sides no call has taken, and follows them up to 8 calls deep. `--domains`
   asks it for the argument ranges that a stalled handler's paths allow.

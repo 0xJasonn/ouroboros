@@ -56,6 +56,16 @@ impl Hub {
         self.calls.fetch_add(1, Ordering::Relaxed) < budget
     }
 
+    /// Takes `calls` of the `budget` calls for the caller to make, if that many are left: all
+    /// of them or none.
+    pub(super) fn reserve_all(&self, calls: u64, budget: u64) -> bool {
+        self.calls
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |made| {
+                made.checked_add(calls).filter(|&made| made <= budget)
+            })
+            .is_ok()
+    }
+
     /// Shares the failures in `checks` and takes the others': a check another worker failed
     /// is decided elsewhere, and this worker stops checking it.
     pub(super) fn sync(&self, checks: &mut [Check<'_>]) {
@@ -333,5 +343,17 @@ mod tests {
         hub.share(&lead);
         hub.stock(&mut seen, &mut other);
         assert_eq!(other.valid(0, &world, &block).0.len(), 1);
+    }
+
+    /// Calls are taken all together or not at all, and those left still go to a caller that
+    /// asks for fewer.
+    #[test]
+    fn calls_reserved_together_never_pass_the_budget() {
+        let hub = Hub::new(0);
+        assert!(hub.reserve_all(7, 10));
+        assert!(!hub.reserve_all(4, 10));
+        assert!(hub.reserve_all(3, 10));
+        assert!(!hub.reserve_all(1, 10));
+        assert_eq!(hub.calls(), 10);
     }
 }

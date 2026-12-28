@@ -1,6 +1,6 @@
 //! The coverage the kept calls found, by where each call came from: the fuzzer's own draws
-//! (`call`, `mutated`, `repeat`, `transplant`, a chain's `tail` property), the directed calls,
-//! the input domains or the symbolic worker (`worker`, `gap`). The run reports it at its end,
+//! (`call`, `mutated`, `repeat`, `transplant`, a chain's `tail` property), the
+//! input domains or the symbolic worker (`worker`, `gap`). The run reports it at its end,
 //! so a helper's share of the coverage shows beside the fuzzer's, as Echidna labels each
 //! worker's finds.
 

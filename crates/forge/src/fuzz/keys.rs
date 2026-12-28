@@ -71,6 +71,16 @@ impl Keys {
         }
     }
 
+    /// Every key learned for `mapping`, the newest first, with the slot whose write taught it.
+    pub(crate) fn known(&self, mapping: Mapping) -> impl Iterator<Item = (U256, U256)> {
+        self.by_mapping
+            .get(&mapping)
+            .into_iter()
+            .flatten()
+            .rev()
+            .map(|learned| (learned.key, learned.slot))
+    }
+
     /// The known keys of `mapping` whose entries `world` holds.
     pub(crate) fn live<'a>(
         &'a self,
@@ -377,5 +387,22 @@ mod tests {
                 plain: (1, 0)
             }
         );
+    }
+
+    /// Every key a mapping's writes taught is known, the newest first, set in this state or not.
+    #[test]
+    fn known_keys_come_newest_first_with_the_slot_that_taught_each() {
+        let mut keys = Keys::default();
+        keys.learn(&Trace {
+            pairs: Pairs::from_iter([
+                pair(at(1), word(1000), 7, word(3)),
+                pair(at(1), word(2000), 8, word(3)),
+            ]),
+            writes: vec![write(at(1), word(1000), 1), write(at(1), word(2000), 1)],
+            ..Trace::default()
+        });
+        let known: Vec<_> = keys.known((at(1), word(3))).collect();
+        assert_eq!(known, [(word(8), word(2000)), (word(7), word(1000))]);
+        assert_eq!(keys.known((at(2), word(3))).count(), 0);
     }
 }

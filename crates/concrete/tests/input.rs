@@ -12,8 +12,8 @@ use alloy_json_abi::Function;
 use alloy_primitives::{Address, U256, address};
 use ouroboros_concrete::input::{
     Domain, MAX_ARRAY, MAX_BYTES, MAX_LEARNED, MAX_TUPLES, Rng, calldata, draw, draw_call,
-    holdings, leaf_words, mutate_call, round, set_leaf, shrink_call, shrinks, uint_leaves, value,
-    word_within,
+    holdings, leaf_types, leaf_words, mutate_call, round, set_leaf, shrink_call, shrinks,
+    uint_leaves, value, word_within,
 };
 use ouroboros_evm::abi::{ArgValue, Scalar, Type};
 use ouroboros_expr::Width;
@@ -963,4 +963,31 @@ fn uint_leaves_are_the_unsigned_numbers_at_any_depth_in_order() {
     ];
     assert_eq!(uint_leaves(&args), [1u64, 4, 5, 7].map(U256::from));
     assert_eq!(uint_leaves(&[]), Vec::<U256>::new());
+}
+
+/// A leaf's type is its scalar's, inside arrays and structs too, and none for `bytes`.
+#[test]
+fn leaf_types_line_up_with_the_leaves() {
+    let uint = |bits| Scalar::parse(&format!("uint{bits}")).unwrap();
+    let address = Scalar::parse("address").unwrap();
+    let word = |scalar| ArgValue::Scalar(scalar, U256::ZERO);
+    let args = [
+        word(address),
+        ArgValue::Tuple(vec![word(uint(8)), word(uint(256))]),
+        word(address),
+    ];
+    assert_eq!(
+        leaf_types(&args),
+        [address, uint(8), uint(256), address].map(Some)
+    );
+    let (inputs, _) = signature("f(bytes,uint8)");
+    let mut rng = Rng::new(1);
+    let args: Vec<_> = inputs
+        .iter()
+        .map(|ty| draw(ty, &domain(), &mut rng))
+        .collect();
+    let types = leaf_types(&args);
+    assert_eq!(types.len(), leaf_words(&args).len());
+    assert_eq!(types.last(), Some(&Some(uint(8))));
+    assert!(types.iter().rev().skip(1).all(Option::is_none), "{types:?}");
 }

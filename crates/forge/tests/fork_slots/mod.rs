@@ -241,7 +241,7 @@ fn the_fuzzer_calls_a_named_fork_proxy_by_its_implementations_functions() {
         max_chain: ouroboros_forge::fuzz::MAX_CHAIN,
         timeout: None,
         max_tree_bytes: usize::MAX,
-        directed: true,
+        unblock: 0,
         symbolic_worker: false,
         domains: None,
         jobs: 1,

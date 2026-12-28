@@ -4924,6 +4924,11 @@ fn fuzz_refuses_what_it_cant_run() {
             "0",
             "error: invalid value '0' for '--max-states <N>': isn't a count above 0",
         ),
+        (
+            "--unblock",
+            "101",
+            "error: invalid value '101' for '--unblock <P>': isn't a percentage from 0 to 100",
+        ),
     ] {
         let output = binary().args(["fuzz", flag, value]).output().unwrap();
         assert_eq!(output.status.code(), Some(2), "{flag}");

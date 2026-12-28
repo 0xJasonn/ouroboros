@@ -9217,7 +9217,7 @@ fn a_contract_deployed_on_every_call_adds_coverage_once() {
     let (code, stdout, stderr) = fuzz_cli("basic", "new_each_call", &args);
     assert_eq!(code, Some(0), "{stdout}{stderr}");
     // setUp's state and the first make()'s: the boxes the later calls deploy are the same
-    // program, so their slot and its value bucket are covered.
+    // program, so their slot is covered.
     assert!(
         stdout.contains(
             "[NO_FAILURE] invariant_holds() (no failure in 200 calls, 2 states kept, seed 1)"

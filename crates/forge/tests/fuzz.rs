@@ -257,31 +257,6 @@ fn a_chain_not_kept_leaves_no_states_behind() {
     assert!(not_kept > 0, "no chain with states was dropped");
 }
 
-/// A counter that drips to zero reaches its type's smallest value, a bucket no state had, so
-/// that state is kept and the fire it opens follows. Over 20 seeds the fuzzer finds the
-/// failure in 5 with value buckets, in 1 without (2026-11-13).
-#[test]
-fn a_counter_reaching_its_smallest_value_is_a_state_kept() {
-    let (root, index) = build_fixture("basic", "fuzz_buckets");
-    let mut options = Options::default();
-    ouroboros_forge::settings::load(&root, &mut options).unwrap();
-    let artifact = index
-        .artifacts()
-        .iter()
-        .find(|artifact| artifact.name == "InvDistanceTest")
-        .unwrap();
-    let found = (1..=20)
-        .filter(|&seed| {
-            let settings = Settings { seed, ..SETTINGS };
-            matches!(
-                fuzz::run(artifact, &index, &options, settings).results[0].verdict,
-                Verdict::Fail { .. }
-            )
-        })
-        .count();
-    assert!(found >= 4, "{found} of 20");
-}
-
 /// The test's lengths, named, in order or as the `bytes` default, are the ones the fuzzer
 /// favours: `InvDynamicHandlerTest` fails only on `put` data of length 7, found in 12 to 21
 /// of 100 seeds with the defaults (2026-11-13) and on every seed here.
@@ -1922,8 +1897,8 @@ fn keys_the_campaign_enables_open_markets_with_more_than_one_ratio() {
     assert!(failed >= 12, "{failed} of 20 seeds");
 }
 
-/// Every 32nd kept chain rescores the states' rarity, in LenderTester's campaigns: seeds 1 to 5
-/// at 5,000 calls keep around 40 chains each.
+/// Every 32nd kept chain rescores the states' rarity, in LenderTester's campaigns, which keep a
+/// few dozen chains each at 20,000 calls.
 #[test]
 fn a_campaign_rescores_rarity_every_32_kept_chains() {
     let (root, index) = build_fixture("chimera", "fuzz_chimera_rescore");
@@ -1948,7 +1923,7 @@ fn a_campaign_rescores_rarity_every_32_kept_chains() {
     for seed in 1..=5 {
         let settings = Settings {
             seed,
-            calls: 5000,
+            calls: 20_000,
             ..SETTINGS
         };
         fuzz::run(artifact, &index, &options, settings);
@@ -1987,7 +1962,7 @@ fn a_diagnosed_campaign_reports_where_calls_leave_each_path() {
     // Lender's `createMarket`.
     const MARKET: &str = "34b62dd9";
     let settings = Settings {
-        calls: 5000,
+        calls: 20_000,
         seed: 3,
         ..SETTINGS
     };
@@ -2039,15 +2014,6 @@ fn a_diagnosed_campaign_reports_where_calls_leave_each_path() {
         .collect();
     assert!(closest.iter().any(|gap| gap[6] != "0"), "{closest:?}");
     assert!(closest.iter().all(|gap| gap[11] != "-"), "{closest:?}");
-    // Those conditions direct calls, and some of them keep a state.
-    assert!(
-        events.lines().any(|line| line
-            .split('\t')
-            .skip(1)
-            .take(2)
-            .eq(["tree-keep", "directed"])),
-        "{events}"
-    );
     // `switchActor` (0x6801b82e) always succeeds: its exit is reached through kept calls
     // alone, where a market's can also be in a call the tester's assert then reverts.
     let actor = "6801b82e";

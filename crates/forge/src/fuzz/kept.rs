@@ -70,14 +70,14 @@ impl Kept {
         if let Some(slot) = self.made.get_mut(at) {
             *slot = source.map(|source| Made {
                 source,
-                added: [0; 3],
+                added: [0; 2],
             });
         }
     }
 
-    /// Records the paths, slots and values new to the campaign that the call that made
+    /// Records the paths and slots new to the campaign that the call that made
     /// `state` found.
-    pub(super) fn added(&mut self, state: State, added: [usize; 3]) {
+    pub(super) fn added(&mut self, state: State, added: [usize; 2]) {
         if let Some(Some(made)) = self.made.get_mut(state.index()) {
             made.added = added;
         }

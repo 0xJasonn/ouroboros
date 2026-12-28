@@ -295,7 +295,7 @@ impl Probe<'_, '_> {
         };
         interp.rec.clear();
         let _ = replay::run_call(interp, &call);
-        let adds = self.coverage.adds(&interp.world, &interp.rec, &[], &[]);
+        let adds = self.coverage.adds(&interp.world, &interp.rec, &[]);
         self.coverage.keep();
         self.tree.discard(interp);
         adds

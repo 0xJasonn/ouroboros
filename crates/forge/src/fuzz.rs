@@ -6,19 +6,19 @@
 //! the delays allow (a state of its own, [`Tree::wait`]), then goes to a target from a
 //! sender with drawn arguments and, if payable, a value, and its state is checked against
 //! every invariant not yet failed. A chain is kept only if one of its calls ran a viable
-//! path, changed a slot or put a variable in a value bucket that no kept call did
-//! ([`Coverage`], `buckets`). A target call that fails fails every invariant, as in forge;
+//! path, changed a slot or made a combination of mapping entries that no kept call did, or
+//! came closer to a comparison's other outcome ([`Coverage`], `signature`). A target call that fails fails every invariant, as in forge;
 //! in Chimera mode it fails only its own function's check, as in Echidna's and Medusa's
 //! assertion mode, and a property fails when its call doesn't end as its goal says
 //! (`replay::property_failure`), as in their property mode. A failure is reported only once the replay ([`replay::replay`]) fails the
 //! same way from a fresh deployment, then shrunk within `shrink_limit` more replays: calls
 //! dropped, arguments, values and waits simplified, each candidate replayed (`shrink`).
 
-mod buckets;
 mod descent;
 mod dictionary;
 mod directed;
 pub mod domains;
+mod entries;
 pub mod found;
 mod kept;
 mod keys;
@@ -56,8 +56,8 @@ use crate::replay::{self, Call, Disagreement, Failure};
 use crate::repro::{Ending, Repro};
 use crate::runner::domain::{Budget, Label};
 use crate::runner::{self, Options, TestResult, Verdict};
-use buckets::Buckets;
 use directed::{Campaign, Director};
+use entries::Entries;
 use keys::Keys;
 use reads::Reads;
 use worker::{Jobs, Preimages};
@@ -617,8 +617,7 @@ fn campaign(
         .collect();
     let mut reads = Reads::new(properties.len());
     let known = addresses(&interp, &senders, &filters);
-    let mut buckets = Buckets::new(index, known.clone());
-    let mut values = Vec::new();
+    let mut entries = Entries::new(index);
     // Each kept state's abstraction, by index, and the signatures kept states reached.
     let mut abstracts: Vec<signature::Abstract> = vec![signature::Abstract::default()];
     let mut signatures = signature::Seen::default();
@@ -1413,13 +1412,8 @@ fn campaign(
             if symbolic_helper.is_some() || helper.is_some() {
                 preimages.learn(&interp.rec);
             }
-            buckets.read(
-                &interp.world,
-                &interp.rec,
-                &mut values,
-                (&mut changes, &mut folded),
-            );
-            let adds = coverage.adds(&interp.world, &interp.rec, &values, &folded);
+            entries.read(&interp.world, &interp.rec, &mut changes, &mut folded);
+            let adds = coverage.adds(&interp.world, &interp.rec, &folded);
             // Closer to a comparison outcome no call had, though nothing new is covered: kept,
             // its arguments' small changes climb the rest of the way.
             let closer = coverage.comparisons(&interp.world, &interp.rec, true);
@@ -1580,10 +1574,10 @@ fn campaign(
                 };
                 // The symbolic worker's finds each get a line, so its share shows however
                 // often the fuzzer's own calls find something.
-                if matches!(source, "symbolic" | "gap") && counts != [0; 3] {
-                    let [paths, slots, values] = counts;
+                if matches!(source, "symbolic" | "gap") && counts != [0; 2] {
+                    let [paths, slots] = counts;
                     progress::fuzz_event(&format!(
-                        "[symbolic] {} (+{paths} paths, +{slots} slots, +{values} values)",
+                        "[symbolic] {} (+{paths} paths, +{slots} slots)",
                         line()
                     ));
                 } else {

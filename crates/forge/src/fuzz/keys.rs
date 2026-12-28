@@ -6,7 +6,7 @@
 //! is.
 //!
 //! An entry's slot is a 64-byte hash of its key and the mapping's slot, plus a small field
-//! offset, as [`Buckets`](super::buckets::Buckets) reads writes; a mapping of mappings is keyed
+//! offset, as [`Entries`](super::entries::Entries) reads writes; a mapping of mappings is keyed
 //! by its inner hash, so `position[id][user]` learns users per market. A mapping is its
 //! contract's storage and its slot: slot numbers repeat across contracts, and on a Morpho
 //! harness keyed by slot alone, `isIrmEnabled` (slot 4) gathered a dozen addresses and small

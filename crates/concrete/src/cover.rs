@@ -1,13 +1,12 @@
 //! What a fuzzer's kept calls covered, and whether another call adds to it: novelty is
 //! state coverage, not edges. A call adds to it when it runs a viable path no kept call
-//! ran, a Ball–Larus id over relevant branches ([`track`]), changes a slot no kept call
-//! changed, or puts a variable in a value bucket no kept call did ([`ValueKey`]; the caller
-//! classes the writes, from the contracts' storage layouts).
+//! ran, a Ball–Larus id over relevant branches ([`track`]), or changes a slot no kept call
+//! changed.
 //!
 //! Code is one program whatever its immutables: a [`Template`] names the bytes a constructor
 //! fills, so each `new` of a contract that stores a price or an address in an immutable
-//! shares the first one's analysis, paths, slots and value buckets, rather than counting as
-//! new code. Slots and buckets are keyed by program, not account, for the same reason.
+//! shares the first one's analysis, paths and slots, rather than counting as
+//! new code. Slots are keyed by program, not account, for the same reason.
 
 use alloy_primitives::{Address, B256, U256, keccak256};
 use fixedbitset::FixedBitSet;
@@ -52,10 +51,6 @@ enum Stored {
 
 /// How far past its entry's hash a field may lie: a struct of up to this many slots.
 pub const MAX_FIELD: u64 = 256;
-
-/// A variable in a value bucket, as [`ValueKey`] with its account's program in place of the
-/// account, as [`SlotKey`] has.
-type BucketKey = (u32, u32, u32, u8);
 
 /// The walks of a call's frames, and beside them the program each frame's code is
 /// ([`NO_PROGRAM`] for none).
@@ -154,10 +149,6 @@ const NO_FUNCTION: u32 = u32::MAX;
 /// is decoded against each id calls ran.
 const MAX_LISTED: u64 = 4096;
 
-/// A variable in a value bucket: the account, the variable's number in its layout, the
-/// class of the mapping key it lies under, and the bucket.
-pub type ValueKey = (Address, u32, u32, u8);
-
 /// A program whose deployed code differs from deployment to deployment only in `masked`: its
 /// length, those `(start, length)` ranges, and the hash of its code with them zeroed.
 #[derive(Clone, Debug)]
@@ -206,19 +197,16 @@ pub struct Coverage {
     sides: Vec<Sides>,
     paths: FxHashSet<PathKey>,
     slots: FxHashSet<SlotKey>,
-    values: FxHashSet<BucketKey>,
     /// What the calls since the last [`Coverage::keep`] or [`Coverage::forget`] found that
     /// isn't covered yet.
     new_paths: Vec<PathKey>,
     new_slots: Vec<SlotKey>,
-    new_values: Vec<BucketKey>,
     /// How many of each the last call found before it: what [`Coverage::retract`] goes back
     /// to.
-    before_last: (usize, usize, usize),
+    before_last: (usize, usize),
     /// The blocks calls ran, once [`Coverage::record_lines`] asks for them.
     lines: Option<Lines>,
-    /// How many calls [`Coverage::adds`] looked at reached each path, slot and value
-    /// bucket, by [`feature`] hash: how rare what a state first reached has stayed.
+    /// How many calls [`Coverage::adds`] looked at reached each path and slot, by [`feature`] hash: how rare what a state first reached has stayed.
     hits: FxHashMap<u64, u32>,
     /// The paths each state's calls ran, once [`Coverage::record_reach`] asks for them.
     reach: Option<Reach>,
@@ -236,18 +224,12 @@ impl Coverage {
         }
     }
 
-    /// Whether the call `trace` recorded, on `world` as it left it, ran a path, changed a
-    /// slot or reached one of the `values` that no kept call did. A slot in `folded` doesn't
+    /// Whether the call `trace` recorded, on `world` as it left it, ran a path or changed a
+    /// slot that no kept call did. A slot in `folded` doesn't
     /// count on its own: the caller counts it with others, as a mapping's entries count
     /// together. What it found counts only once [`Coverage::keep`] keeps it, with what the
     /// calls before it since the last keep or forget found.
-    pub fn adds(
-        &mut self,
-        world: &World,
-        trace: &Trace,
-        values: &[ValueKey],
-        folded: &[(Address, U256)],
-    ) -> bool {
+    pub fn adds(&mut self, world: &World, trace: &Trace, folded: &[(Address, U256)]) -> bool {
         let before = self.staged();
         self.before_last = before;
         self.conditions.start();
@@ -280,20 +262,6 @@ impl Coverage {
             *self.hits.entry(feature(&slot)).or_default() += 1;
             if !self.slots.contains(&slot) && !self.new_slots.contains(&slot) {
                 self.new_slots.push(slot);
-            }
-        }
-        let mut buckets: Vec<BucketKey> = values
-            .iter()
-            .map(|&(address, variable, class, bucket)| {
-                (self.program_at(world, address), variable, class, bucket)
-            })
-            .collect();
-        buckets.sort_unstable();
-        buckets.dedup();
-        for value in buckets {
-            *self.hits.entry(feature(&value)).or_default() += 1;
-            if !self.values.contains(&value) && !self.new_values.contains(&value) {
-                self.new_values.push(value);
             }
         }
         self.staged() != before
@@ -340,12 +308,8 @@ impl Coverage {
         program
     }
 
-    fn staged(&self) -> (usize, usize, usize) {
-        (
-            self.new_paths.len(),
-            self.new_slots.len(),
-            self.new_values.len(),
-        )
+    fn staged(&self) -> (usize, usize) {
+        (self.new_paths.len(), self.new_slots.len())
     }
 
     /// Counts what the calls [`Coverage::adds`] looked at since the last keep or forget
@@ -371,43 +335,39 @@ impl Coverage {
         }
         self.paths.extend(self.new_paths.drain(..));
         self.slots.extend(self.new_slots.drain(..));
-        self.values.extend(self.new_values.drain(..));
-        self.before_last = (0, 0, 0);
+        self.before_last = (0, 0);
     }
 
     /// Drops what those calls found, as calls whose states aren't kept.
     pub fn forget(&mut self) {
         self.new_paths.clear();
         self.new_slots.clear();
-        self.new_values.clear();
-        self.before_last = (0, 0, 0);
+        self.before_last = (0, 0);
     }
 
     /// Drops what the last call found, as a call whose state isn't kept while those before
     /// it may be. Once only, before the next call.
     pub fn retract(&mut self) {
         self.conditions.undo();
-        let (paths, slots, values) = self.before_last;
+        let (paths, slots) = self.before_last;
         self.new_paths.truncate(paths);
         self.new_slots.truncate(slots);
-        self.new_values.truncate(values);
     }
 
-    /// How many paths, slots and values the last call [`Coverage::adds`] looked at found
+    /// How many paths and slots the last call [`Coverage::adds`] looked at found
     /// that no kept call had, nor a call before it since the last keep or forget.
-    pub fn last_counts(&self) -> [usize; 3] {
-        let (paths, slots, values) = self.before_last;
+    pub fn last_counts(&self) -> [usize; 2] {
+        let (paths, slots) = self.before_last;
         [
             self.new_paths.len().saturating_sub(paths),
             self.new_slots.len().saturating_sub(slots),
-            self.new_values.len().saturating_sub(values),
         ]
     }
 
     /// The `feature` hashes of what the last call [`Coverage::adds`] looked at found that
     /// no kept call had.
     pub fn last_found(&self) -> impl Iterator<Item = u64> + '_ {
-        let (paths, slots, values) = self.before_last;
+        let (paths, slots) = self.before_last;
         let paths = self
             .new_paths
             .get(paths..)
@@ -420,13 +380,7 @@ impl Coverage {
             .unwrap_or_default()
             .iter()
             .map(feature);
-        let values = self
-            .new_values
-            .get(values..)
-            .unwrap_or_default()
-            .iter()
-            .map(feature);
-        paths.chain(slots).chain(values)
+        paths.chain(slots)
     }
 
     /// How many calls reached the feature `hash`, none if it is unknown.
@@ -479,11 +433,6 @@ impl Coverage {
     /// How many slots kept calls changed.
     pub fn slots(&self) -> usize {
         self.slots.len()
-    }
-
-    /// How many variables in value buckets kept calls reached.
-    pub fn values(&self) -> usize {
-        self.values.len()
     }
 
     /// How many programs were analysed: one per [`Template`] met, one per other code.
@@ -821,7 +770,7 @@ impl Coverage {
         let mut at_of: FxHashMap<(u32, u32), usize> = FxHashMap::default();
         let mut listed_ids: FxHashSet<(usize, u64)> = FxHashSet::default();
         // By state, then path: functions come in the order the lowest states reached them, and
-        // each path's run is its lowest state's, as the directed calls line gaps up by.
+        // each path's run is its lowest state's, as the fuzzer's closest calls are listed by.
         let mut runs: Vec<(u32, PathKey, u32)> = reach
             .by_path
             .iter()
@@ -995,7 +944,7 @@ pub struct Ran<'a> {
     pub lost: u64,
 }
 
-/// A feature's hash: a path, a slot or a value bucket, told apart by their types' layouts.
+/// A feature's hash: a path or a slot, told apart by their types' layouts.
 pub(crate) fn feature(key: &impl Hash) -> u64 {
     BuildHasherDefault::<FxHasher>::default().hash_one(key)
 }

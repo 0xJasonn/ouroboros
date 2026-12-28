@@ -463,7 +463,7 @@ fn parse(path: &Path) -> Result<Option<Parsed>, Error> {
     let Some(metadata) = raw.metadata else {
         return Ok(None);
     };
-    // Without a layout the fuzzer's state buckets see no mappings: on Aave a build without
+    // Without a layout the fuzzer's state signatures see no mappings: on Aave a build without
     // it kept seven times the states and made calls at half the rate. A compiler before
     // solc 0.5.13 has none to give, such as WETH9's 0.4 in many test setups.
     let layout = match (&raw.storage_layout, &metadata.compiler) {

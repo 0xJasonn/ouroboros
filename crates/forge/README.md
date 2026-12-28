@@ -234,10 +234,9 @@ How a campaign works:
   state can no longer be picked; past `--max-tree-mb`, the weakest leaf is evicted.
 - **What is kept.** After each call, the state it made is kept if the call ran a path no
   kept call ran (a path id over the branches that matter), changed a slot none changed,
-  moved a storage variable into a new value bucket (its minimum, its maximum, or between,
-  read through the storage layout), made a new combination of mapping values, or came
-  closer than any kept call to a comparison outcome not yet seen (branch distance). The
-  invariant checks are scored too, so a call that comes closer to failing one is kept.
+  made a new combination of mapping entries (how many each mapping holds, read through the
+  storage layout), or came closer than any kept call to a comparison outcome not yet seen
+  (branch distance).
 - **Where a chain starts.** A state never picked goes first. Then states are drawn by the
   rarity of what they first reached, times one plus the chains from them that were kept,
   over one plus their picks. Most chains are one to five calls; a few run to 50.

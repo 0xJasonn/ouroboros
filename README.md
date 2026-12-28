@@ -77,9 +77,8 @@ limitation, is in [`crates/forge/README.md`](crates/forge/README.md).
   made, in a tree. Moving to another state undoes and applies only those changes, so a
   call sequence can start from any kept state without replaying the calls that reached it.
 - **State coverage.** A call is kept when it runs a path no kept call ran, changes a slot
-  none changed, moves a storage variable into a new range of values, makes a new
-  combination of mapping values, or comes closer than any kept call to a comparison
-  outcome not yet seen, the invariant's own assertions included.
+  none changed, makes a new combination of mapping entries, or comes closer than any kept
+  call to a comparison outcome not yet seen.
 - **Rare states first.** Start states are drawn by how rare what they reached is and by
   how often chains from them were kept.
 - **Directed calls.** For a path no call has run, the fuzzer reruns the call that came
@@ -283,7 +282,7 @@ ouroboros -vv                             # trace each counterexample's calls
 same harness. It is a snapshot fuzzer: every state worth keeping is stored in a tree as
 the change its call made, and each new call sequence starts from one of those states
 rather than from `setUp`. A state is worth keeping when its call covered something new:
-a path, a storage slot, a range of values, or a step closer to an unseen comparison
+a path, a storage slot, a combination of mapping entries, or a step closer to an unseen comparison
 outcome. The run takes 50,000 calls by default, across one campaign per CPU. See
 [What makes it different](#the-snapshot-fuzzer) and the
 [manual](crates/forge/README.md#fuzzing).

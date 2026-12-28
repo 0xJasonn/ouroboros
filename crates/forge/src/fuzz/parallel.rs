@@ -272,7 +272,7 @@ mod tests {
             .into_iter()
             .map(|ran| {
                 let mut found = crate::fuzz::found::Found::default();
-                found.add("symbolic", [ran.len(), 1, 0]);
+                found.add("symbolic", [ran.len(), 1]);
                 Ok(Ran {
                     paths: Paths::ran(hash, 4, ran),
                     found,

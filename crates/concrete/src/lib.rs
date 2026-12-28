@@ -32,9 +32,7 @@ use ouroboros_evm::Hardfork;
 
 pub use code::{Code, JumpRecord};
 pub use conditions::{Conditions, Site, distance};
-pub use cover::{
-    Coverage, Frontier, Gap, MAX_FIELD, Novelty, PathId, Ran, Run, Template, ValueKey,
-};
+pub use cover::{Coverage, Frontier, Gap, MAX_FIELD, Novelty, PathId, Ran, Run, Template};
 pub use interp::{ArtifactCode, Carried, HostCheat, Interp};
 pub use origin::{Cmp, Cond, Node, Origins, Tag};
 pub use pairs::{Pair, Pairs};

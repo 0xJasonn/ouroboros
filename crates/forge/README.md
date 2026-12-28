@@ -239,7 +239,9 @@ How a campaign works:
   (branch distance).
 - **Where a chain starts.** A state never picked goes first. Then states are drawn by the
   rarity of what they first reached, times one plus the chains from them that were kept,
-  over one plus their picks. Most chains are one to five calls; a few run to 50.
+  over one plus their picks. Three chains in five are of any
+  length up to 100 calls, to go on from states that add no coverage and so aren't kept; the
+  others are one to five calls.
 - **What a call is.** A fresh call to a target function, the call that made another kept
   state run again, or the call that made the current state with one argument changed,
   which gains depth on counters that move one step per call. Arguments come from a

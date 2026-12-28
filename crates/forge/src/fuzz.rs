@@ -2427,18 +2427,19 @@ fn shown(steps: &[Step], end: &End, context: &Context<'_, '_>) -> Vec<(String, S
 }
 
 /// The most calls a chain makes, a long chain's longest.
-pub const MAX_CHAIN: usize = 50;
+pub const MAX_CHAIN: usize = 100;
 
 /// The most calls a chain that isn't long makes.
 const SHORT_CHAIN: usize = 5;
 
 /// The percentage of chains that are long, Echidna-like sequences: a call that only moves a
 /// state on (a second deposit, a request before its fulfilment) adds no coverage, so the
-/// campaign doesn't keep the state it makes, and only a longer chain goes on from it. On
-/// scfuzzbench's Superform harness over seeds 1 to 5, 3% found 34 more paths in 10 minutes on
-/// average (1320 to 1286) and as many failures; 10% and 30% took so many calls from 1-call
-/// chains that shallow failures came later.
-const LONG_PERCENT: usize = 3;
+/// campaign doesn't keep the state it makes, and only a longer chain goes on from it. With
+/// calls got past what stops them (`unblock`), 60% of up to 100 calls against 3% of up to 50
+/// found more on scfuzzbench's Aave (262 failures to 245 over 24 seeds) and Drips (240 to
+/// 228), sooner on Origin Dollar (16% fewer calls), and as many on Superform. On Nerite two
+/// batches of seeds disagreed.
+const LONG_PERCENT: usize = 60;
 
 /// The percentage of calls that run, as it was, the call that made a kept state drawn by
 /// weight: the snapshot form of splicing. Crucible's snapshot mode runs another state's
@@ -3500,7 +3501,7 @@ mod tests {
     }
 
     #[test]
-    fn a_chain_is_mostly_one_to_five_calls_a_few_up_to_max_chain_and_never_past_its_cap() {
+    fn a_chain_is_long_or_one_to_five_calls_and_never_past_its_cap() {
         let settings = Settings {
             calls: 0,
             seed: 1,
@@ -3527,8 +3528,8 @@ mod tests {
             .map(|_| chain_length(&mut rng, 1, settings))
             .collect();
         let long = drawn.iter().filter(|&&length| length > SHORT_CHAIN).count();
-        // 3% of chains are long, and 45 of every 50 of those pass `SHORT_CHAIN`: 270 expected.
-        assert!((200..340).contains(&long), "{long} long chains");
+        // 60% of chains are long, and 95 of every 100 of those pass `SHORT_CHAIN`: 5,700 expected.
+        assert!((5_500..5_900).contains(&long), "{long} long chains");
         assert_eq!(drawn.iter().max(), Some(&MAX_CHAIN));
         assert!((1..=SHORT_CHAIN).all(|length| drawn.contains(&length)));
         assert_eq!(
@@ -3572,7 +3573,7 @@ mod tests {
         assert_eq!(capped(None), MAX_CHAIN);
         assert_eq!(capped(Some(1)), 1);
         assert_eq!(capped(Some(2)), 2);
-        assert_eq!(capped(Some(100)), MAX_CHAIN);
+        assert_eq!(capped(Some(200)), MAX_CHAIN);
         assert_eq!(capped(Some(u64::MAX)), MAX_CHAIN);
     }
 

@@ -231,7 +231,7 @@ fn a_chain_not_kept_leaves_no_states_behind() {
     let settings = Settings {
         max_states: 12,
         calls: 3000,
-        ..SETTINGS
+        ..SHORT_CHAINS
     };
     let (verdict, events) = diagnosed("fuzz_few_states", settings);
     assert!(
@@ -1181,11 +1181,12 @@ fn echidnas_properties_fail_unless_true_or_for_revert_unless_reverted() {
         .find(|artifact| artifact.name == "PropertyTester")
         .unwrap();
     // `set` is one target of three and a dictionary word one draw in about 150, and half the
-    // calls make kept ones again: 2 of seeds 1 to 20 miss set(99) in 5000 calls, so 20000.
+    // calls make kept ones again, more in a long chain: 4 of seeds 1 to 40 miss set(1234) in
+    // 20000 calls, so 50000.
     for seed in 1..=2 {
         let settings = Settings {
             seed,
-            calls: 20_000,
+            calls: 50_000,
             ..SETTINGS
         };
         let results = fuzz::run(artifact, &index, &options, settings).results;
@@ -1590,7 +1591,7 @@ fn a_full_pick_set_evicts_its_weakest_and_still_keeps_chains() {
         max_states: 4,
         calls: 3000,
         seed: 3,
-        ..SETTINGS
+        ..SHORT_CHAINS
     };
     let (verdict, events) = diagnosed("fuzz_full_picks", settings);
     assert!(
@@ -1635,7 +1636,7 @@ fn a_tree_over_its_budget_evicts_leaves() {
             seed,
             calls: 3000,
             max_tree_bytes: 16 << 10,
-            ..SETTINGS
+            ..SHORT_CHAINS
         };
         let (verdict, events) = diagnosed("fuzz_tree_budget", settings);
         assert!(
@@ -3975,7 +3976,7 @@ fn each_reached_path_has_the_shortest_kept_sequence_that_ran_it() {
         .find(|artifact| artifact.name == "PathFunnelTest")
         .unwrap();
     runner::coverage::enable();
-    let run = fuzz::run(artifact, &index, &options, SETTINGS);
+    let run = fuzz::run(artifact, &index, &options, SHORT_CHAINS);
     let dir = std::env::temp_dir().join(format!("ouroboros-reached-{}", std::process::id()));
     run.paths.write(&dir, None).unwrap();
     let text = std::fs::read_to_string(dir.join("paths.json"));

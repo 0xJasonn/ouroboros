@@ -264,7 +264,7 @@ How a campaign works:
 | `--timeout S` | none | Stop starting calls after S seconds, as Echidna's `timeout`. |
 | `--shrink-limit N` | 5,000 | Replays spent shrinking a failure, as Echidna and Medusa. |
 | `--max-states N` | 10,000 | States chains start from. Past it the weakest are evicted. |
-| `--max-tree-mb N` | 1,024 | Memory for the state tree. |
+| `--max-tree-mb N` | 1,024 | Memory for the state tree, split between the workers. Past it the weakest states are evicted, those no chain has started from yet among them. |
 | `--repro DIR` | off | Write each failure as a forge test in `DIR`. |
 | `--no-directed` | directed on | Turn off directed calls toward paths no call has run. |
 | `--symbolic-worker` | off | A depth-first symbolic descent beside the campaign. It asks the engine for calls that take branch sides no kept call took, then runs them first. |

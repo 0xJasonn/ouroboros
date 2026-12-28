@@ -255,6 +255,27 @@ impl Delta {
             + codes
     }
 
+    /// Lets go of the analyses of the code the transaction deployed and ran: about twenty
+    /// times the code's size, and wasted on a contract no later transaction calls, as those a
+    /// test deploys for itself. The first later transaction to run the code from here analyses
+    /// it again, for all that follow.
+    pub(crate) fn drop_analyses(&mut self) {
+        let created = self
+            .created
+            .iter_mut()
+            .map(|(_, account)| &mut account.code);
+        for code in created.chain(self.codes.iter_mut().map(|(_, _, new)| new)) {
+            if code.is_analysed() {
+                *code = Rc::new(code.unrun());
+            }
+        }
+    }
+
+    /// Whether it holds code, whose analysis can grow [`Delta::bytes`] after the transaction.
+    pub(crate) fn holds_code(&self) -> bool {
+        !self.created.is_empty() || !self.codes.is_empty()
+    }
+
     /// What it holds by kind, for a record of the states a fuzzer keeps.
     pub fn shape(&self) -> Shape {
         let mut accounts: Vec<usize> = self.slots.iter().map(|&(id, ..)| id).collect();

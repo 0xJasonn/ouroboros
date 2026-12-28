@@ -1414,6 +1414,22 @@ impl Code {
         heap(&self.bytes) + self.analysis.get().map_or(0, Analysis::heap_bytes)
     }
 
+    /// Whether it has run, and so holds its analysis.
+    pub(crate) fn is_analysed(&self) -> bool {
+        self.analysis.get().is_some()
+    }
+
+    /// The same code as it was before it ran, without its analysis.
+    pub(crate) fn unrun(&self) -> Self {
+        Self {
+            bytes: self.bytes.clone(),
+            hash: self.hash.clone(),
+            fork: self.fork,
+            translate: self.translate,
+            analysis: OnceCell::new(),
+        }
+    }
+
     /// How the loop runs it, worked out on the first call.
     pub(crate) fn analysis(&self) -> &Analysis {
         self.analysis.get_or_init(|| self.analyse())

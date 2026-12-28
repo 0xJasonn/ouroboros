@@ -71,7 +71,7 @@ pub struct Settings {
     pub calls: u64,
     pub seed: u64,
     /// The most states chains start from, the setUp state among them: past it, the weakest
-    /// state picked before leaves them (`Picks::weakest`), and the tree too once nothing
+    /// state leaves them (`Picks::weakest`), and the tree too once nothing
     /// kept starts from it.
     pub max_states: usize,
     /// The most replays shrinking a counterexample may run, as Echidna's and Medusa's
@@ -1824,10 +1824,12 @@ impl<T: Copy> Picks<T> {
         }
     }
 
-    /// The index of the state least likely to be drawn among those picked before that
-    /// `eligible` allows, the root never among them; the oldest of equals.
+    /// The index of the state with the least weight that `eligible` allows, the root never
+    /// among them; the oldest of equals. One never picked weighs twice what it does once
+    /// picked in vain, so those picked go first; but it can go too, since chains can keep
+    /// states faster than they are picked, and those waiting would then grow without bound.
     fn weakest(&self, eligible: impl Fn(T) -> bool) -> Option<usize> {
-        (1..self.fresh)
+        (1..self.states.len())
             .filter(|&at| self.states.get(at).is_some_and(|&state| eligible(state)))
             .min_by_key(|&at| self.weight_at(at))
     }
@@ -2761,15 +2763,18 @@ fn bound(
     settings: Settings,
     (held, released): (&[State], &mut Vec<(State, u64)>),
 ) {
+    // The state the last chain ended in is loaded, so it can't leave the tree yet: taken out of
+    // `picks` now, nothing would prune it later.
+    let stays = |tree: &Tree, state: State| held.contains(&state) || state == tree.loaded();
     while picks.len() > settings.max_states
-        && let Some(at) = picks.weakest(|state| !held.contains(&state))
+        && let Some(at) = picks.weakest(|state| !stays(tree, state))
         && let Some(state) = picks.remove(at)
     {
         pickable.set(state.index(), false);
         prune(tree, pickable, held, state, "picks");
     }
     while tree.bytes() > settings.max_tree_bytes
-        && let Some(at) = picks.weakest(|state| tree.is_leaf(state) && !held.contains(&state))
+        && let Some(at) = picks.weakest(|state| tree.is_leaf(state) && !stays(tree, state))
         && let Some(state) = picks.remove(at)
     {
         pickable.set(state.index(), false);
@@ -3232,14 +3237,6 @@ mod tests {
         }
     }
 
-    /// Picks each of `picks`' states once, so that any may be evicted.
-    fn picked_once(picks: &mut Picks<State>) {
-        let mut rng = Rng::new(1);
-        for _ in 0..picks.len() {
-            picks.pick(&mut rng);
-        }
-    }
-
     /// An empty world with a tree at its root.
     fn rooted() -> (Interp<'static, ()>, Tree) {
         let interp = Interp::new(
@@ -3262,7 +3259,6 @@ mod tests {
         }
         let mut picks = Picks::new(State::ROOT);
         picks.add(kept.clone());
-        picked_once(&mut picks);
         let mut pickable = FixedBitSet::with_capacity(8);
         for state in &kept {
             pickable.insert(state.index());
@@ -3289,7 +3285,6 @@ mod tests {
         tree.load(&mut interp, State::ROOT);
         let mut picks = Picks::new(State::ROOT);
         picks.add(vec![child]);
-        picked_once(&mut picks);
         let mut pickable = FixedBitSet::with_capacity(8);
         pickable.insert(child.index());
         let serial = tree.serial(parent).unwrap();
@@ -3311,6 +3306,35 @@ mod tests {
         );
         assert_eq!(tree.state(parent.index()), None);
         assert_eq!(released, Vec::new());
+    }
+
+    /// Chains can keep states faster than they are picked, so the ones no chain has started from
+    /// yet count against the limits and leave like any other; the loaded state can't leave.
+    #[test]
+    fn states_never_picked_leave_a_tree_over_its_budget() {
+        let (mut interp, mut tree) = rooted();
+        let mut picks = Picks::new(State::ROOT);
+        let mut pickable = FixedBitSet::with_capacity(128);
+        let root_bytes = tree.bytes();
+        let mut settings = holding(1_000);
+        for at in 0..100 {
+            tree.load(&mut interp, State::ROOT);
+            let state = tree.keep(&interp);
+            if at == 0 {
+                settings.max_tree_bytes = root_bytes + 4 * (tree.bytes() - root_bytes);
+            }
+            pickable.insert(state.index());
+            picks.add([state]);
+            bound(
+                &mut tree,
+                (&mut picks, &mut pickable),
+                settings,
+                (&[], &mut Vec::new()),
+            );
+            assert!(tree.bytes() <= settings.max_tree_bytes);
+            assert_eq!(tree.state(state.index()), Some(state));
+        }
+        assert_eq!((picks.len(), tree.len()), (5, 5));
     }
 
     #[test]
@@ -3487,7 +3511,7 @@ mod tests {
     }
 
     #[test]
-    fn the_weakest_state_is_the_least_likely_picked_one_never_the_root_nor_one_never_picked() {
+    fn the_weakest_state_is_the_one_of_least_weight_never_the_root() {
         let mut picks = Picks::new(0u32);
         picks.add([1, 2, 3]);
         let mut rng = Rng::new(1);
@@ -3496,10 +3520,12 @@ mod tests {
         }
         picks.vote(2);
         picks.add([4]);
-        // 1 and 3 weigh (1 + 0) / (1 + 1), 2 weighs (1 + 1) / (1 + 1), and 4 was never picked.
+        // 1 and 3 weigh (1 + 0) / (1 + 1); 2 weighs (1 + 1) / (1 + 1), and 4, never picked, 1.
         assert_eq!(picks.weakest(|_| true), Some(1));
         assert_eq!(picks.weakest(|state| state != 1), Some(3));
-        assert_eq!(picks.weakest(|state| state == 4 || state == 0), None);
+        assert_eq!(picks.weakest(|state| state == 4 || state == 2), Some(2));
+        assert_eq!(picks.weakest(|state| state == 4 || state == 0), Some(4));
+        assert_eq!(picks.weakest(|state| state == 0), None);
     }
 
     #[test]

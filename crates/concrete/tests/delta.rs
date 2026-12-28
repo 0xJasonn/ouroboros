@@ -606,6 +606,52 @@ fn deployed_code_is_analysed_when_it_first_runs() {
     assert!(code.heap_bytes() > code.bytes().len());
 }
 
+/// A state keeps the code its call deployed and ran without the analysis the run made, and
+/// counts the one a later call makes of it once the chain that made that call is left.
+#[test]
+fn a_kept_state_counts_its_codes_analysis_only_once_a_later_call_runs_it() {
+    // Creates a contract from its calldata as initcode, then calls it: `CREATE(0, 0, size)`,
+    // `CALL(gas, child, 0, 0, 0, 0, 0)`.
+    let mut world = root();
+    let factory = Code::new(
+        &hex!("365f5f37365f5ff05f5f5f5f5f855af100"),
+        Config::default().hardfork,
+    );
+    world.accounts.get_mut(&STORE).unwrap().code = Rc::new(factory);
+    let mut run = interp(world);
+    let mut tree = Tree::new(&run);
+    let root_bytes = tree.bytes();
+    run.transact(&Tx {
+        // Deploys one byte, `STOP`.
+        input: hex!("60015ff3").to_vec(),
+        ..call(0, 0, 0, 0, 0)
+    });
+    let last = |run: &Interp<'_, ()>| {
+        let (address, account) = run.world.accounts.last().unwrap();
+        (*address, Rc::clone(&account.code))
+    };
+    let (child, ran) = last(&run);
+    assert_eq!(ran.bytes(), &[0]);
+    assert!(ran.heap_bytes() > 1, "the call that deployed it ran it");
+    let deployed = tree.keep(&run);
+    let kept = tree.bytes();
+    tree.load(&mut run, State::ROOT);
+    assert_eq!(tree.bytes(), kept);
+    tree.load(&mut run, deployed);
+    let (_, code) = last(&run);
+    assert_eq!(code.heap_bytes(), 1);
+    run.transact(&Tx {
+        to: To::Call(child),
+        ..call(0, 0, 0, 0, 0)
+    });
+    tree.discard(&mut run);
+    tree.load(&mut run, State::ROOT);
+    assert!(code.heap_bytes() > 1);
+    assert_eq!(tree.bytes(), kept + code.heap_bytes() - 1);
+    assert_eq!(tree.evict(deployed), Some(State::ROOT));
+    assert_eq!(tree.bytes(), root_bytes);
+}
+
 /// Each kept state has its own serial, the root 0: one that takes an evicted state's index
 /// gets a new serial, so a caller holding the old state can tell it's gone.
 #[test]

@@ -1630,8 +1630,6 @@ fn a_diagnosed_campaign_records_its_tree_of_states() {
 /// ends or finds `InvDistance`'s failure.
 #[test]
 fn a_full_pick_set_evicts_its_weakest_and_still_keeps_chains() {
-    // Seed 3: states a chain keeps join the picks unpicked and can't be evicted until drawn, so
-    // on seeds where one chain keeps several at once the picks briefly pass `max_states`.
     let settings = Settings {
         max_states: 4,
         calls: 3000,

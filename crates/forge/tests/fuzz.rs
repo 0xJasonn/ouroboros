@@ -556,7 +556,7 @@ fn an_objective_is_climbed_to_the_attacks_best_amounts_and_repeats() {
     }
     // About one seed in fourteen ends at a sequence it can't improve.
     let good = values.iter().filter(|&&value| value > ether(30)).count();
-    assert!(good >= 2, "{values:?}");
+    assert!(good >= 3, "{values:?}");
     assert!(values.iter().any(|&value| value > ether(79)), "{values:?}");
 }
 

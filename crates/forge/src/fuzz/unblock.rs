@@ -594,10 +594,10 @@ impl Search<'_, '_> {
                 })
                 .collect();
         }
-        input::leaf_types(&writer.args)
-            .iter()
+        input::leaves(&writer.args)
+            .into_iter()
             .enumerate()
-            .filter(|&(at, scalar)| Some(at) != key && matches!(scalar, Some(Scalar::Uint(_))))
+            .filter(|&(at, (scalar, _))| Some(at) != key && matches!(scalar, Some(Scalar::Uint(_))))
             .take(2)
             .flat_map(|(at, _)| amounts.map(|amount| writer.with_amount(at, amount, most)))
             .collect()

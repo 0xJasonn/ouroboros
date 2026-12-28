@@ -71,7 +71,7 @@ pub enum Failure {
 }
 
 /// One transaction after `setUp()`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Call {
     pub sender: Address,
     /// The value sent, which the sender must hold.
@@ -334,6 +334,50 @@ impl<'a> Replayer<'a> {
             tree.forget(interp);
         }
         replayed.map_err(|disagreement| gas_first(interp.out_of_gas, disagreement))
+    }
+
+    /// What the last of `calls`, run in turn from the state `setUp()` left, returns, or
+    /// `None` if it doesn't return or a call before it doesn't succeed. `Err` for an outcome
+    /// that ends a replay.
+    pub(crate) fn returned(&mut self, calls: &[Call]) -> Result<Option<Vec<u8>>, Disagreement> {
+        let Self {
+            interp,
+            tree,
+            values,
+            out_of_gas,
+        } = self;
+        interp.snapshot_failure = false;
+        interp.out_of_gas = *out_of_gas;
+        interp.path_values = Some(values.clone());
+        let mut last = Ok(None);
+        for call in calls {
+            let outcome = run_call(interp, call);
+            if outcome.is_ok() {
+                tree.keep(interp);
+            }
+            let ended = outcome.as_ref().is_ok_and(succeeded);
+            last = outcome.map(Some);
+            if !ended {
+                break;
+            }
+        }
+        while tree.loaded() != State::ROOT {
+            tree.forget(interp);
+        }
+        Ok(match last? {
+            Some(Outcome::Halted(Halt::Return(data))) => Some(data),
+            None
+            | Some(
+                Outcome::Halted(_)
+                | Outcome::AssertionFailed
+                | Outcome::Unsupported { .. }
+                | Outcome::JumpLimit
+                | Outcome::Rejected(_)
+                | Outcome::AssumedAway
+                | Outcome::Diverged(_)
+                | Outcome::Fork(_),
+            ) => None,
+        })
     }
 }
 

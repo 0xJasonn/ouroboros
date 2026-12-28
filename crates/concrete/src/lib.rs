@@ -387,6 +387,8 @@ pub trait Recorder {
     /// in a branch as `SUB` and a `JUMPI` on the difference. `at` is the code and pc of the
     /// comparison, or of the call for a forge-std assertion's, `None` in initcode.
     fn compare(&mut self, at: Option<(Address, u32)>, kind: Cmp, a: U256, b: U256);
+    /// The operands of a `MOD`, the dividend first, where [`Recorder::COMPARE`] is set.
+    fn remainder(&mut self, _: U256, _: U256) {}
     /// Whether [`Recorder::step`] is called. It runs every frame in the careful loop, so it
     /// is for reruns, never a campaign.
     const STEP: bool = false;
@@ -531,6 +533,9 @@ pub struct Trace {
     pub inputs: Vec<Vec<u8>>,
     /// The operands of the first [`MAX_COMPARES`] comparisons and subtractions, in order.
     pub compares: Vec<(U256, U256)>,
+    /// The operands of the first [`MAX_REMAINDERS`] `MOD`s, in order: how a harness's
+    /// `x % n` clamps what it is passed.
+    pub remainders: Vec<(U256, U256)>,
     /// The first [`MAX_CONDITIONS`] comparisons outside initcode, with where they ran: what
     /// [`Coverage::comparisons`] scores by its distance to the outcome no call has had. A
     /// `SUB` is one only as the condition of the next `JUMPI` (solc's `a == b` in a branch),
@@ -554,6 +559,9 @@ pub const MAX_INPUT_BYTES: usize = 1024;
 
 /// The most comparisons a [`Trace`] keeps: a loop's bound check would fill any more.
 pub const MAX_COMPARES: usize = 64;
+
+/// The most `MOD`s a [`Trace`] keeps: a harness clamps its arguments first.
+pub const MAX_REMAINDERS: usize = 16;
 
 /// The most [`Condition`]s a [`Trace`] keeps: past the decoding's bound checks, enough for a
 /// call's own comparisons and those of the calls it makes.
@@ -579,6 +587,7 @@ impl Trace {
         self.pairs.clear();
         self.inputs.clear();
         self.compares.clear();
+        self.remainders.clear();
         self.conditions.clear();
         self.sub = None;
         self.reads.clear();
@@ -643,6 +652,11 @@ impl Recorder for Trace {
             old,
             new,
         });
+    }
+    fn remainder(&mut self, a: U256, b: U256) {
+        if self.remainders.len() < MAX_REMAINDERS {
+            self.remainders.push((a, b));
+        }
     }
     fn compare(&mut self, at: Option<(Address, u32)>, kind: Cmp, a: U256, b: U256) {
         if self.compares.len() < MAX_COMPARES {

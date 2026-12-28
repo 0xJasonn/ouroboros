@@ -20,7 +20,7 @@
 
 use std::fmt::Write as _;
 
-use alloy_primitives::{Address, U256, hex};
+use alloy_primitives::{Address, I256, U256, hex};
 use ouroboros_evm::forge_env::{SENDER, StartBlock};
 
 use crate::replay::{Call, Failure};
@@ -52,6 +52,13 @@ pub enum Ending {
     /// The property by this name, which `check` calls after the calls, fails as the repro's
     /// failure says: it isn't `true`, or doesn't revert.
     Property { name: String, check: Call },
+    /// The objective by this name, which `check` calls after the calls, returns `value`: the
+    /// repro fails while it returns that much.
+    Objective {
+        name: String,
+        check: Call,
+        value: I256,
+    },
 }
 
 impl Repro {
@@ -244,6 +251,20 @@ pub fn forge_test(
                 );
             }
         }
+        Ending::Objective { name, check, value } => {
+            out.push_str(&repro.send(checked, check, "ok, out"));
+            out.push_str(BUBBLE);
+            // The least `int256` has no literal.
+            let least = if *value == I256::MIN {
+                String::from("type(int256).min")
+            } else {
+                value.to_string()
+            };
+            let _ = writeln!(
+                out,
+                "        require(abi.decode(out, (int256)) < {least}, \"{name} returns {value} or more\");"
+            );
+        }
         Ending::Target => {}
     }
     let _ = writeln!(out, "    }}");
@@ -373,6 +394,39 @@ mod tests {
         }
         let nested = target_end(Failure::NestedPanic(U256::from(0x11u8)));
         assert!(nested.contains("caught Panic(17)"), "{nested}");
+    }
+
+    /// An objective's repro fails while it still returns the value found.
+    #[test]
+    fn an_objectives_repro_requires_less_than_the_value_found() {
+        let test = |value| {
+            let repro = Repro {
+                start: StartBlock::FORGE,
+                balances: Vec::new(),
+                calls: Vec::new(),
+                single_pranks: Vec::new(),
+                set_up: false,
+                ending: Ending::Objective {
+                    name: String::from("optimize_x"),
+                    check: Call {
+                        sender: Address::with_last_byte(1),
+                        ..Call::test(vec![0xcd, 0x02])
+                    },
+                    value,
+                },
+                failure: Failure::Assertion,
+            };
+            forge_test("test/A.t.sol", "ATest", "optimize_x", "", &repro)
+        };
+        let negative = test(I256::try_from(-5).unwrap());
+        for line in [
+            "REPRO_VM.startPrank(0x0000000000000000000000000000000000000001);",
+            "(ok, out) = address(this).call(hex\"cd02\");",
+            "require(abi.decode(out, (int256)) < -5, \"optimize_x returns -5 or more\");",
+        ] {
+            assert!(negative.contains(line), "{line}\n{negative}");
+        }
+        assert!(test(I256::MIN).contains("abi.decode(out, (int256)) < type(int256).min,"));
     }
 
     #[test]

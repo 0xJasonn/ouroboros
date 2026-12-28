@@ -556,7 +556,7 @@ fn data(chunks: &[(U256, usize)]) -> Vec<u8> {
 }
 
 /// The largest value of `scalar`, as a leaf: all its bits set.
-fn mask(scalar: Scalar) -> U256 {
+pub fn mask(scalar: Scalar) -> U256 {
     scalar.width().mask()
 }
 
@@ -937,13 +937,15 @@ pub fn set_leaf(args: &[ArgValue<U256>], leaf: usize, value: U256) -> Vec<ArgVal
         .collect()
 }
 
-/// The type of each leaf of `args`, numbered as [`leaf_words`] numbers them: `None` for a
-/// chunk of `bytes`.
-pub fn leaf_types(args: &[ArgValue<U256>]) -> Vec<Option<Scalar>> {
-    fn collect(value: &ArgValue<U256>, out: &mut Vec<Option<Scalar>>) {
+/// Each leaf of `args`, numbered as [`leaf_words`] numbers them, with its scalar type: `None` for
+/// a chunk of `bytes`.
+pub fn leaves(args: &[ArgValue<U256>]) -> Vec<(Option<Scalar>, U256)> {
+    fn collect(value: &ArgValue<U256>, out: &mut Vec<(Option<Scalar>, U256)>) {
         match value {
-            ArgValue::Scalar(scalar, _) => out.push(Some(*scalar)),
-            ArgValue::Bytes { chunks, .. } => out.extend(chunks.iter().map(|_| None)),
+            ArgValue::Scalar(scalar, leaf) => out.push((Some(*scalar), *leaf)),
+            ArgValue::Bytes { chunks: parts, .. } => {
+                out.extend(parts.iter().map(|&(leaf, _)| (None, leaf)));
+            }
             ArgValue::Array { items, .. } | ArgValue::Tuple(items) => {
                 for item in items {
                     collect(item, out);

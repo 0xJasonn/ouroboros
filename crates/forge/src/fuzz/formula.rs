@@ -292,8 +292,7 @@ pub(super) fn aimed(
     (world, block): (&World, &Block),
     most: U256,
 ) -> Vec<Step> {
-    let leaves = step.leaves();
-    let types = input::leaf_types(&step.args);
+    let (types, leaves): (Vec<_>, Vec<_>) = input::leaves(&step.args).into_iter().unzip();
     let at = At {
         world,
         block,

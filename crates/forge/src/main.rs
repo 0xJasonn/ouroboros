@@ -981,7 +981,10 @@ fn build(root: &PathBuf) -> Result<(), String> {
 /// in the calls made; the summary line counts both.
 fn passed(verdict: &Verdict) -> bool {
     match verdict {
-        Verdict::Pass { .. } | Verdict::Bounded { .. } | Verdict::NoFailure { .. } => true,
+        Verdict::Pass { .. }
+        | Verdict::Bounded { .. }
+        | Verdict::NoFailure { .. }
+        | Verdict::Max { .. } => true,
         Verdict::Fail { .. }
         | Verdict::ReplayMismatch { .. }
         | Verdict::Unknown { .. }
@@ -1175,16 +1178,18 @@ fn run() -> Result<bool, String> {
         let chimera = chimera.as_ref().filter(|_| {
             artifact.name == tester && chimera::is_tester(artifact, args.fuzz.is_some())
         });
+        let runs = if args.fuzz.is_some() {
+            fuzz::fuzzes(artifact, &options)
+        } else {
+            runner::runs_tests(artifact, &options)
+        };
         if chimera.is_none()
-            && (!runner::runs_tests(artifact, &options)
+            && (!runs
                 || args
                     .contract
                     .as_ref()
                     .is_some_and(|name| *name != artifact.name))
         {
-            continue;
-        }
-        if args.fuzz.is_some() && chimera.is_none() && !fuzz::fuzzes(artifact, &options) {
             continue;
         }
         ran = true;
@@ -1445,6 +1450,33 @@ fn result_line(result: &runner::TestResult) -> String {
     if let Verdict::Fail { counterexample } = &result.verdict {
         lines.push(format!("[{label}] {}", result.signature));
         lines.extend(counterexample_lines(counterexample));
+    } else if let Verdict::Max { value, inputs, .. } = &result.verdict
+        && let Some((_, called)) = inputs.last().filter(|(name, _)| name == "then")
+    {
+        lines.push(format!("[{label}] {} {detail}", result.signature));
+        let calls = inputs.len() - 1;
+        lines.push(if calls == 0 {
+            String::from("  No calls: setUp() leaves the largest value found.")
+        } else {
+            format!("  Call sequence ({}):", progress::calls(calls))
+        });
+        // The same call many times over is one line.
+        let mut at = 1;
+        for same in inputs
+            .get(..calls)
+            .unwrap_or_default()
+            .chunk_by(|a, b| a.1 == b.1)
+        {
+            let Some((_, call)) = same.first() else {
+                continue;
+            };
+            lines.push(match same.len() {
+                1 => format!("    {at}) {call}"),
+                times => format!("    {at}-{}) {call}, {times} times", at + times - 1),
+            });
+            at += same.len();
+        }
+        lines.push(format!("  then {called} returns {value}"));
     } else if let Verdict::ReplayMismatch {
         counterexample,
         reason,

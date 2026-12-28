@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use alloy_primitives::{Address, B256, U256, address};
+use alloy_primitives::{Address, B256, I256, U256, address};
 use ouroboros_concrete::input;
 use ouroboros_evm::abi::{ArgValue, Scalar};
 use ouroboros_evm::forge_env::{LIBRARY_DEPLOYER, SENDER, TEST_CONTRACT};
@@ -178,7 +178,8 @@ fn the_fuzzer_breaks_invariants_from_setup_and_after_calls_and_keeps_the_rest() 
 /// REPLAY MISMATCH, and an error only where the setup or a cheat stops the concrete side.
 #[test]
 fn every_fixture_failure_the_fuzzer_finds_replays() {
-    let (mut fails, mut held, mut errors, mut mismatches) = (0, 0, Vec::new(), Vec::new());
+    let (mut fails, mut held, mut raised) = (0, 0, 0);
+    let (mut errors, mut mismatches) = (Vec::new(), Vec::new());
     for fixture in ["basic", "cancun", "chimera"] {
         let (root, index) = build_fixture(fixture, &format!("fuzz_all_{fixture}"));
         let mut options = Options::default();
@@ -196,6 +197,9 @@ fn every_fixture_failure_the_fuzzer_finds_replays() {
                         );
                     }
                     Verdict::NoFailure { .. } => held += 1,
+                    // An objective's value, which a fresh deployment returned again, or that it
+                    // never returns one.
+                    Verdict::Max { .. } | Verdict::RevertAll => raised += 1,
                     Verdict::Error(error) => {
                         errors.push(format!("{}.{invariant}: {error}", artifact.name));
                     }
@@ -212,15 +216,14 @@ fn every_fixture_failure_the_fuzzer_finds_replays() {
                     | Verdict::Unknown { .. }
                     | Verdict::Stuck(_)
                     | Verdict::Bounded { .. }
-                    | Verdict::RevertAll
                     | Verdict::Vacuous) => panic!("{invariant}: the fuzzer gave {other:?}"),
                 }
             }
         }
     }
-    eprintln!("{fails} fail, {held} hold, errors {errors:#?}");
+    eprintln!("{fails} fail, {held} hold, {raised} raised, errors {errors:#?}");
     assert!(mismatches.is_empty(), "{mismatches:#?}");
-    assert!(fails > 0 && held > 0);
+    assert!(fails > 0 && held > 0 && raised > 0);
 }
 
 /// Calls in a chain that isn't kept leave the tree: the tree a chain starts on holds what the
@@ -468,6 +471,270 @@ fn a_counterexample_is_shrunk_to_what_its_failure_needs() {
     assert!(unshrunk);
 }
 
+/// The value and calls of each objective of the fixture's `contract` with `settings`, by
+/// name. It panics on a check that isn't an objective's largest value.
+fn largest(
+    index: &ouroboros_forge::artifacts::Index,
+    options: &Options,
+    contract: &str,
+    settings: Settings,
+) -> BTreeMap<String, (I256, Vec<String>)> {
+    let artifact = index
+        .artifacts()
+        .iter()
+        .find(|artifact| artifact.name == contract)
+        .unwrap();
+    fuzz::run(artifact, index, options, settings)
+        .results
+        .into_iter()
+        .map(|result| {
+            let Verdict::Max {
+                value,
+                inputs,
+                open: Some(open),
+            } = result.verdict
+            else {
+                panic!("{}: {:?}", result.signature, result.verdict);
+            };
+            assert!(open.starts_with("a search of "), "{open}");
+            let ((end, _), before) = inputs.split_last().unwrap();
+            assert_eq!(end, "then");
+            // The repro makes the calls shown and ends on the value.
+            let repro = result.repro.unwrap();
+            assert_eq!(repro.calls.len(), before.len());
+            assert!(
+                matches!(repro.ending, Ending::Objective { value: ends, .. } if ends == value),
+                "{:?}",
+                repro.ending
+            );
+            let calls = before.iter().map(|(_, call)| call.clone()).collect();
+            (result.signature, (value, calls))
+        })
+        .collect()
+}
+
+fn ether(amount: u64) -> I256 {
+    I256::try_from(amount).unwrap() * I256::try_from(1_000_000_000_000_000_000_u64).unwrap()
+}
+
+/// An objective's campaign climbs from a sequence it finds to its best amounts and repeats:
+/// the bug of Alkemi Earn, whose attack loses until its last call, to nearly all the lender
+/// holds, reading a value the objective itself unwinds.
+#[test]
+fn an_objective_is_climbed_to_the_attacks_best_amounts_and_repeats() {
+    let (root, index) = build_fixture("basic", "fuzz_objective_lender");
+    let mut options = Options::default();
+    ouroboros_forge::settings::load(&root, &mut options).unwrap();
+    let mut values = Vec::new();
+    for seed in 1..=4 {
+        let settings = Settings {
+            seed,
+            calls: 20_000,
+            ..SETTINGS
+        };
+        let found = largest(&index, &options, "LenderTest", settings);
+        let (value, calls) = &found["optimize_profit()"];
+        assert!(!calls.is_empty(), "seed {seed}: {value}");
+        assert!(*value <= ether(80), "seed {seed}: {value}");
+        values.push(*value);
+    }
+    // About one seed in fourteen ends at a sequence it can't improve.
+    let good = values.iter().filter(|&&value| value > ether(30)).count();
+    assert!(good >= 3, "{values:?}");
+    assert!(values.iter().any(|&value| value > ether(79)), "{values:?}");
+}
+
+/// A value that dips before it rises is found and its round repeated; one that grows with
+/// every call stops at the longest sequence, which the verdict says.
+#[test]
+fn an_objective_dips_before_it_rises_and_grows_by_repeats() {
+    let (root, index) = build_fixture("basic", "fuzz_objective_repeats");
+    let mut options = Options::default();
+    ouroboros_forge::settings::load(&root, &mut options).unwrap();
+    let settings = Settings {
+        calls: 20_000,
+        ..SETTINGS
+    };
+    let found = largest(&index, &options, "LadderTest", settings);
+    let (worth, calls) = &found["invariant_worth()"];
+    let rounds = calls.len() / 3;
+    assert!(rounds > 10, "{worth} after {} calls", calls.len());
+    assert_eq!(calls.len() % 3, 0);
+    assert_eq!(*worth, I256::try_from(5000 + 27 * rounds).unwrap());
+    let found = largest(&index, &options, "DripperTest", settings);
+    let (taken, calls) = &found["optimize_taken()"];
+    assert_eq!(*taken, I256::try_from(calls.len()).unwrap());
+    assert!((50..=200).contains(&calls.len()), "{taken}");
+}
+
+/// With the symbolic worker, a climb that has stopped asks the engine for a call's inputs,
+/// through the calls after it: a payment behind two equations over two arguments, which
+/// the search alone doesn't find.
+#[test]
+fn a_climb_that_has_stopped_is_solved_further() {
+    let (root, index) = build_fixture("basic", "fuzz_objective_lock");
+    let mut options = Options::default();
+    ouroboros_forge::settings::load(&root, &mut options).unwrap();
+    let delays = Options {
+        delays: Some(chimera::Delays {
+            time: 604_800,
+            blocks: 100,
+            link: chimera::DelayLink::Independent,
+        }),
+        ..options.clone()
+    };
+    let paid = |test, options: &Options, symbolic_worker| {
+        let settings = Settings {
+            calls: 5000,
+            symbolic_worker,
+            ..SETTINGS
+        };
+        largest(&index, options, test, settings)["optimize_paid()"].clone()
+    };
+    // The second's pair is an argument and the value sent, and its next call waits.
+    for (test, options) in [("LockTest", &options), ("TimedLockTest", &delays)] {
+        assert_eq!(paid(test, options, false).0, I256::ONE, "{test}");
+        let (value, calls) = paid(test, options, true);
+        assert_eq!(value, I256::try_from(1000).unwrap(), "{test}");
+        assert_eq!(calls.len(), 2, "{calls:?}");
+    }
+}
+
+/// Two tied amounts, each clamped by `bound`, rise together to within a thousandth of the
+/// best. About one seed in six stops on a lower slope, so most seeds must get there, not
+/// each.
+#[test]
+fn tied_and_clamped_amounts_are_climbed_together() {
+    let (root, index) = build_fixture("basic", "fuzz_objective_ridge");
+    let mut options = Options::default();
+    ouroboros_forge::settings::load(&root, &mut options).unwrap();
+    let most: I256 = "700000000000000000000000".parse().unwrap();
+    let gains: Vec<I256> = (1..=9)
+        .map(|seed| {
+            let settings = Settings {
+                seed,
+                calls: 5000,
+                ..SETTINGS
+            };
+            largest(&index, &options, "RidgeTest", settings)["optimize_gain()"].0
+        })
+        .collect();
+    assert!(gains.iter().all(|&gain| gain <= most), "{gains:?}");
+    let near = most - most / I256::try_from(1000).unwrap();
+    let reached = gains.iter().filter(|&&gain| gain > near).count();
+    assert!(reached >= 5, "{gains:?}");
+}
+
+/// Each objective has a campaign of its own beside the invariants': one that a handler's
+/// failed assertion doesn't end, one that `setUp()` leaves largest, one that never returns.
+#[test]
+fn objectives_run_beside_invariants_and_never_fail() {
+    let (root, index) = build_fixture("basic", "fuzz_objectives");
+    let mut options = Options::default();
+    ouroboros_forge::settings::load(&root, &mut options).unwrap();
+    let found = verdicts(&index, &options, "ObjectivesTest");
+    assert!(
+        matches!(found["invariant_holds()"], Verdict::Fail { .. }),
+        "{found:?}"
+    );
+    assert_eq!(found["optimize_reverts()"], Verdict::RevertAll);
+    let Verdict::Max { value, inputs, .. } = &found["optimize_count()"] else {
+        panic!("{found:?}");
+    };
+    assert_eq!((value.to_string().as_str(), inputs.len()), ("5", 1));
+    let Verdict::Max { value, inputs, .. } = &found["optimize_lowest()"] else {
+        panic!("{found:?}");
+    };
+    // The third `lower` asserts, and is undone.
+    assert_eq!((value.to_string().as_str(), inputs.len()), ("-3", 3));
+}
+
+/// A run repeats from its seed, and with several workers one reports the best of them all.
+#[test]
+fn an_objectives_campaign_repeats_from_its_seed_and_runs_on_several_workers() {
+    let (root, index) = build_fixture("basic", "fuzz_objective_workers");
+    let mut options = Options::default();
+    ouroboros_forge::settings::load(&root, &mut options).unwrap();
+    let settings = Settings {
+        calls: 3000,
+        ..SETTINGS
+    };
+    let one = largest(&index, &options, "RidgeTest", settings);
+    assert_eq!(one, largest(&index, &options, "RidgeTest", settings));
+    let parallel = Settings {
+        jobs: 3,
+        ..settings
+    };
+    let found = largest(&index, &options, "LadderTest", parallel);
+    assert!(found["invariant_worth()"].0 > I256::try_from(5000).unwrap());
+}
+
+/// A counterexample whose calls any sender can make sends them all from one.
+#[test]
+fn a_counterexamples_calls_come_from_one_sender_where_they_can() {
+    let (root, index) = build_fixture("basic", "fuzz_shrink_senders");
+    let mut options = Options::default();
+    ouroboros_forge::settings::load(&root, &mut options).unwrap();
+    let artifact = index
+        .artifacts()
+        .iter()
+        .find(|artifact| artifact.name == "ShrinkSendersTest")
+        .unwrap();
+    for seed in 1..=8 {
+        let results = fuzz::run(artifact, &index, &options, Settings { seed, ..SETTINGS }).results;
+        let [result] = results.as_slice() else {
+            panic!("{results:?}");
+        };
+        let steps = calls(&result.verdict);
+        let senders: BTreeSet<&str> = steps
+            .iter()
+            .filter_map(|step| step.split_once(" sender=").map(|(_, rest)| rest))
+            .map(|rest| rest.split(' ').next().unwrap_or(rest))
+            .collect();
+        assert_eq!(steps.len(), 2, "seed {seed}: {steps:?}");
+        assert_eq!(senders.len(), 1, "seed {seed}: {steps:?}");
+    }
+}
+
+/// A counterexample's argument, value and wait are each lowered to the least that still
+/// fails, not to the first half that no longer does: `pass(1001, -1001)`, 5000 wei, an hour.
+#[test]
+fn a_counterexamples_numbers_are_lowered_to_their_thresholds() {
+    let (root, index) = build_fixture("basic", "fuzz_shrink_thresholds");
+    let mut options = Options::default();
+    ouroboros_forge::settings::load(&root, &mut options).unwrap();
+    options.delays = Some(chimera::Delays {
+        time: 604_800,
+        blocks: 60_480,
+        link: chimera::DelayLink::Independent,
+    });
+    let artifact = index
+        .artifacts()
+        .iter()
+        .find(|artifact| artifact.name == "ShrinkThresholdsTest")
+        .unwrap();
+    let mut found = 0;
+    for seed in 1..=4 {
+        let results = fuzz::run(artifact, &index, &options, Settings { seed, ..SETTINGS }).results;
+        let [result] = results.as_slice() else {
+            panic!("{results:?}");
+        };
+        if !matches!(result.verdict, Verdict::Fail { .. }) {
+            continue;
+        }
+        found += 1;
+        let [only] = calls(&result.verdict)[..] else {
+            panic!("seed {seed}: {:?}", result.verdict);
+        };
+        assert!(
+            only.starts_with("Gate.pass(1001, -1001) sender=")
+                && only.ends_with(" value=5000 time=+3600"),
+            "seed {seed}: {only}"
+        );
+    }
+    assert!(found > 0);
+}
+
 /// A target call that fails an `assert` or a `vm.assert*`, its own or one it catches in a
 /// call below, fails every invariant, as in forge: the counterexample ends at that call, `poke(x)` with `x % 4 == 3`, worded as the symbolic
 /// engine words it. A `require` there is a revert, which holds.
@@ -638,6 +905,7 @@ fn a_chimera_testers_functions_fail_on_their_own_calls() {
                     | Verdict::Bounded { .. }
                     | Verdict::RevertAll
                     | Verdict::Vacuous
+                    | Verdict::Max { .. }
                     | Verdict::Error(_)),
                     _,
                 ) => panic!("{signature}: {other:?}"),
@@ -737,6 +1005,7 @@ fn a_number_literal_is_drawn_as_an_argument() {
                 | Verdict::Bounded { .. }
                 | Verdict::RevertAll
                 | Verdict::Vacuous
+                | Verdict::Max { .. }
                 | Verdict::Error(_)) => panic!("seed {seed}: {other:?}"),
             }
         })
@@ -785,6 +1054,7 @@ fn a_returned_or_emitted_integer_is_drawn_as_an_argument() {
                     | Verdict::Bounded { .. }
                     | Verdict::RevertAll
                     | Verdict::Vacuous
+                    | Verdict::Max { .. }
                     | Verdict::Error(_)) => panic!("{contract} seed {seed}: {other:?}"),
                 }
             })
@@ -828,6 +1098,7 @@ fn seeds_breaking(
                 | Verdict::Bounded { .. }
                 | Verdict::RevertAll
                 | Verdict::Vacuous
+                | Verdict::Max { .. }
                 | Verdict::Error(_)) => panic!("{contract} seed {seed}: {other:?}"),
             }
         })
@@ -927,6 +1198,7 @@ fn a_word_of_the_targets_storage_is_drawn_as_an_argument() {
                 | Verdict::Bounded { .. }
                 | Verdict::RevertAll
                 | Verdict::Vacuous
+                | Verdict::Max { .. }
                 | Verdict::Error(_)) => panic!("seed {seed}: {other:?}"),
             }
         })
@@ -970,6 +1242,7 @@ fn a_word_an_argument_was_compared_with_is_drawn_for_it() {
                 | Verdict::Bounded { .. }
                 | Verdict::RevertAll
                 | Verdict::Vacuous
+                | Verdict::Max { .. }
                 | Verdict::Error(_)) => panic!("seed {seed}: {other:?}"),
             }
         })
@@ -1153,6 +1426,39 @@ fn a_hashed_string_literal_is_drawn_as_an_argument() {
             );
         }
     }
+}
+
+/// Echidna's optimization mode on the `chimera` fixture's `OptimizeTester`: the functions
+/// with its prefix that take nothing and return an `int256` are maximized, and nothing else
+/// is checked.
+#[test]
+fn echidnas_optimization_mode_maximizes_its_prefixs_functions() {
+    let (root, index) = build_fixture("chimera", "fuzz_chimera_optimization");
+    let mut chimera = chimera::echidna_config("testMode: optimization\n").unwrap();
+    "OptimizeTester".clone_into(&mut chimera.fuzzed);
+    let mut options = Options::default();
+    ouroboros_forge::settings::load(&root, &mut options).unwrap();
+    let options = Options {
+        panic_codes: chimera.panic_codes.clone(),
+        chimera: Some(chimera),
+        config: ouroboros_evm::Config {
+            isolate: false,
+            ..options.config
+        },
+        ..options
+    };
+    let settings = Settings {
+        calls: 3000,
+        ..SETTINGS
+    };
+    let found = largest(&index, &options, "OptimizeTester", settings);
+    assert_eq!(found.keys().collect::<Vec<_>>(), ["echidna_gain()"]);
+    let (gain, calls) = &found["echidna_gain()"];
+    assert_eq!(gain.to_string(), "5000");
+    let [only] = &calls[..] else {
+        panic!("{calls:?}");
+    };
+    assert!(only.starts_with("OptimizeTester.trade(5000) "), "{only}");
 }
 
 /// Echidna's property mode on the `chimera` fixture's `PropertyTester`: a property fails
@@ -1747,6 +2053,7 @@ fn seeds_failing(fixture: &str, name: &str, calls_each: u64) -> Vec<Vec<String>>
                 | Verdict::Bounded { .. }
                 | Verdict::RevertAll
                 | Verdict::Vacuous
+                | Verdict::Max { .. }
                 | Verdict::Error(_)) => panic!("seed {seed}: {other:?}"),
             }
         })
@@ -1873,6 +2180,7 @@ fn keys_the_campaign_enables_open_markets_with_more_than_one_ratio() {
             | Verdict::Bounded { .. }
             | Verdict::RevertAll
             | Verdict::Vacuous
+            | Verdict::Max { .. }
             | Verdict::Error(_)) => panic!("seed {seed}: {other:?}"),
         }
     }

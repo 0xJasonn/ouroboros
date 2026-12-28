@@ -3341,6 +3341,7 @@ fn invariants_follow_forge() {
             | Verdict::RevertAll
             | Verdict::Vacuous
             | Verdict::Error(_)
+            | Verdict::Max { .. }
             | Verdict::NoFailure { .. } => panic!("{contract} {signature}: {verdict:?}"),
         };
         (limits, states.to_vec())
@@ -4775,6 +4776,16 @@ fn fuzz_cli(name: &str, dir: &str, args: &[&str]) -> (Option<i32>, String, Strin
     )
 }
 
+/// A contract whose only tests are objectives is fuzzed.
+#[test]
+fn fuzz_maximizes_the_objective_of_a_contract_that_has_no_invariant() {
+    let args = "--contract RidgeTest --calls 300 --seed 1";
+    let args: Vec<&str> = args.split(' ').collect();
+    let (code, stdout, stderr) = fuzz_cli("basic", "fuzz_cli_objective", &args);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert!(stdout.contains("[MAX] optimize_gain()"), "{stdout}{stderr}");
+}
+
 #[test]
 fn fuzz_prints_a_failures_calls_and_a_holding_invariants_calls_and_seed() {
     let deep = ["--calls", "300", "--seed", "7", "--contract", "InvDeepTest"];
@@ -5198,6 +5209,47 @@ contract DeployedTester {
     ] {
         assert!(stdout.contains(line), "{line}: {stdout}");
     }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// The repro of an objective's largest value fails in forge while the objective returns that much,
+/// called by the sender the campaign called it from.
+#[test]
+fn forge_replays_a_repro_of_an_objectives_largest_value() {
+    let fixture = Path::new(FORGE).join("tests/fixtures/chimera");
+    let root = tmp_dir().join("fuzz_cli_chimera_objective_repro");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    for file in ["foundry.toml", "src/OptimizeTester.sol"] {
+        std::fs::copy(fixture.join(file), root.join(file)).unwrap();
+    }
+    std::fs::write(
+        root.join("echidna.yaml"),
+        "testMode: optimization\nprefix: echidna_\n",
+    )
+    .unwrap();
+    let args = "--contract OptimizeTester --no-status --calls 5000 --seed 1";
+    let output = binary()
+        .arg("fuzz")
+        .args(args.split(' '))
+        .arg("--root")
+        .arg(&root)
+        .arg("--repro")
+        .arg(root.join("test/repro"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("[MAX] echidna_gain()"), "{output:?}");
+    let output = Command::new("forge")
+        .args(["test", "--match-path", "test/repro/*"])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("[FAIL: echidna_gain returns 5000 or more] test_echidna_gain()"),
+        "{stdout}"
+    );
     std::fs::remove_dir_all(&root).unwrap();
 }
 
@@ -7499,6 +7551,7 @@ fn calls_from_the_test_run_as_transactions_of_their_own_as_in_forge() {
             | Verdict::Bounded { .. }
             | Verdict::Vacuous
             | Verdict::Error(_)
+            | Verdict::Max { .. }
             | Verdict::NoFailure { .. }) => panic!("{test}: {other:?}"),
         };
         assert_eq!(got, expected, "{test}");
@@ -9486,6 +9539,7 @@ fn profit_holds_where_only_privileged_actors_gain_or_no_one_does() {
             | Verdict::RevertAll
             | Verdict::Vacuous
             | Verdict::Error(_)
+            | Verdict::Max { .. }
             | Verdict::NoFailure { .. } => false,
         };
         assert!(holds, "{contract}: {results:?}");
@@ -9516,6 +9570,7 @@ fn profit_is_made_without_the_chain_moving_on() {
         | Verdict::RevertAll
         | Verdict::Vacuous
         | Verdict::Error(_)
+        | Verdict::Max { .. }
         | Verdict::NoFailure { .. } => false,
     };
     assert!(holds, "{timelock:?}");

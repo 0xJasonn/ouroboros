@@ -902,7 +902,7 @@ fn reached(goal: &Goal, paths: &[Path], from: usize) -> Option<usize> {
     clippy::expect_used,
     reason = "each variable is replaced by a constant of its own width"
 )]
-fn fix(
+pub(super) fn fix(
     pool: &mut ExprPool,
     mut call: abi::Call,
     fixed: &[usize],
@@ -1217,7 +1217,7 @@ fn one_of(pool: &mut ExprPool, var: ExprId, senders: &[Address]) -> ExprId {
 }
 
 /// The bitvector `id`'s value under `model`, zero for one it leaves out.
-fn bv(pool: &ExprPool, model: &Model, id: ExprId) -> U256 {
+pub(super) fn bv(pool: &ExprPool, model: &Model, id: ExprId) -> U256 {
     match eval(pool, model, id) {
         Value::Bv { value, width: _ } => value,
         Value::Bool(_) | Value::Array(_) => U256::ZERO,

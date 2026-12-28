@@ -35,7 +35,8 @@ use std::collections::{BTreeSet, VecDeque};
 use alloy_primitives::U256;
 use fixedbitset::FixedBitSet;
 use ouroboros_expr::{
-    BinOp, Evaluator, ExprId, ExprPool, FunId, Model, Node, Sort, Value, Values, VarId, Width,
+    BinOp, Evaluator, ExprId, ExprPool, FunId, Interpretation, Model, Node, Sort, Value, Values,
+    VarId, Width,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -1193,6 +1194,31 @@ fn odd_inverse(k: U256) -> Option<U256> {
 /// How many nodes [`sweep`] may evaluate in all, a few milliseconds' work.
 const SWEEP_NODES: usize = 1 << 22;
 
+/// How many nodes one application of a precompile or of a function on secp256k1 counts as in
+/// [`SWEEP_NODES`]: recovering a signer takes about 100 microseconds, some thousands of times
+/// what a word operation does. Counted as one node, `permit`'s `ecrecover` made a sweep take
+/// seconds.
+const CURVE_NODES: usize = 1 << 12;
+
+/// What evaluating `nodes` once counts as in [`SWEEP_NODES`].
+fn evaluation_cost(pool: &ExprPool, nodes: &[ExprId]) -> usize {
+    let curves = nodes.iter().filter(|&&id| {
+        matches!(pool.node(id), &Node::Apply { fun, args: _ }
+        if match pool.fun(fun).interpretation {
+            Some(
+                Interpretation::VmAddr
+                | Interpretation::SignV
+                | Interpretation::SignR
+                | Interpretation::SignS
+                | Interpretation::EcRecover
+                | Interpretation::Precompile { address: _, part: _ },
+            ) => true,
+            Some(Interpretation::Keccak) | None => false,
+        })
+    });
+    nodes.len().max(1) + curves.count() * CURVE_NODES
+}
+
 /// A model that satisfies every conjunct, found by moving one variable at a time, the
 /// others at `witness`'s values, to the points where some conjunct's truth changes.
 ///
@@ -1281,6 +1307,7 @@ pub(crate) fn sweep(pool: &ExprPool, conjuncts: &[ExprId], witness: &Model) -> O
         readers,
         model: witness.clone(),
         values: Values::new(),
+        cost: 0,
         left: SWEEP_NODES,
     };
     for var in vars {
@@ -1288,6 +1315,7 @@ pub(crate) fn sweep(pool: &ExprPool, conjuncts: &[ExprId], witness: &Model) -> O
             continue;
         };
         let mask = width.mask();
+        probe.cost = evaluation_cost(pool, probe.readers.of(var));
         let before = probe.model.var(var).cloned();
         let mut points: Vec<U256> = constants
             .iter()
@@ -1490,14 +1518,16 @@ struct Probe<'a> {
     readers: Readers<'a>,
     model: Model,
     values: Values,
+    /// What each new value of the variable being moved costs, of `left`.
+    cost: usize,
     left: usize,
 }
 
 impl Probe<'_> {
     /// Sets `var` to `value`, forgetting what read it; `None` once the budget is spent.
     fn set(&mut self, var: VarId, width: Width, value: U256) -> Option<()> {
+        self.left = self.left.checked_sub(self.cost)?;
         let changed = self.readers.of(var);
-        self.left = self.left.checked_sub(changed.len().max(1))?;
         self.model
             .assign(self.pool, var, Value::Bv { value, width })
             .ok()?;
@@ -1720,6 +1750,22 @@ mod tests {
             let divisor = matches!(found, Some(Singular::Divisor(d)) if d == y);
             assert_eq!(divisor, singular, "{op:?}: {found:?}");
         }
+    }
+
+    /// A sweep's budget counts a signature recovery as the thousands of nodes it takes as long
+    /// as, and a hash as one.
+    #[test]
+    fn a_signature_recovery_costs_a_sweep_thousands_of_nodes() {
+        let mut pool = ExprPool::new();
+        let [digest, r, s] =
+            ["digest", "r", "s"].map(|name| pool.var(name, Sort::BitVec(Width::WORD)).unwrap());
+        let v = pool.word(U256::from(27u8));
+        let signer = pool.ecrecover(digest, v, r, s).unwrap();
+        let sum = pool.bin(BinOp::Add, digest, r).unwrap();
+        assert_eq!(evaluation_cost(&pool, &[digest, sum]), 2);
+        assert_eq!(evaluation_cost(&pool, &[]), 1);
+        let nodes = pool.reachable_all(&[signer]);
+        assert_eq!(evaluation_cost(&pool, &nodes), nodes.len() + CURVE_NODES);
     }
 
     #[test]

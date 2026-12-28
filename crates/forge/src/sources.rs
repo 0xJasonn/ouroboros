@@ -69,7 +69,16 @@ pub fn read(
             Ok(text) if keccak256(text.as_bytes()) == hash => {
                 texts.insert(path.clone(), text);
             }
-            Ok(_) | Err(_) => changed.push(path.clone()),
+            // forge compiles a file with Windows line ends as one with Unix ones.
+            Ok(text) => {
+                let text = text.replace("\r\n", "\n");
+                if keccak256(text.as_bytes()) == hash {
+                    texts.insert(path.clone(), text);
+                } else {
+                    changed.push(path.clone());
+                }
+            }
+            Err(_) => changed.push(path.clone()),
         }
     }
     if !changed.is_empty() {

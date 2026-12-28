@@ -5119,6 +5119,99 @@ fn forge_replays_a_repro_whose_handler_pranks() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// A source with Windows line ends, which forge compiles with Unix ones, is the text the
+/// build compiled, so its project runs.
+#[test]
+fn fuzz_runs_a_project_with_windows_line_ends() {
+    let fixture = Path::new(FORGE).join("tests/fixtures/chimera");
+    let root = tmp_dir().join("fuzz_cli_chimera_windows");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::copy(fixture.join("foundry.toml"), root.join("foundry.toml")).unwrap();
+    let source = std::fs::read_to_string(fixture.join("src/PropertyTester.sol")).unwrap();
+    assert!(!source.contains('\r'), "the fixture has Unix line ends");
+    std::fs::write(
+        root.join("src/PropertyTester.sol"),
+        source.replace('\n', "\r\n"),
+    )
+    .unwrap();
+    std::fs::write(root.join("echidna.yaml"), "testMode: property\n").unwrap();
+    let output = fuzz_briefly(&root, "PropertyTester");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(stdout.contains("[FAIL] echidna_not_1234()"), "{stdout}");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A `deployContracts` name two contracts have is an error that says so, not a tester
+/// deployed without the contract.
+#[test]
+fn fuzz_says_which_deploy_contracts_name_is_ambiguous() {
+    let fixture = Path::new(FORGE).join("tests/fixtures/chimera");
+    let root = tmp_dir().join("fuzz_cli_chimera_ambiguous");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::copy(fixture.join("foundry.toml"), root.join("foundry.toml")).unwrap();
+    let library = "pragma solidity ^0.8.13;
+
+library Twice {
+    function two() external pure returns (uint256) {
+        return 2;
+    }
+}
+";
+    for file in ["One.sol", "Two.sol"] {
+        std::fs::write(root.join("src").join(file), library).unwrap();
+    }
+    std::fs::write(
+        root.join("src/AmbiguousTester.sol"),
+        "pragma solidity ^0.8.13;
+
+import {Twice} from \"./One.sol\";
+import {Twice as Other} from \"./Two.sol\";
+
+contract AmbiguousTester {
+    function check(uint256 x) public pure {
+        assert(x != Twice.two() + Other.two());
+    }
+}
+",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("echidna.yaml"),
+        "testMode: assertion
+cryticArgs: [\"--compile-libraries=(Twice,0x1000)\"]
+deployContracts: [[\"0x1000\", \"Twice\"]]
+",
+    )
+    .unwrap();
+    let output = fuzz_briefly(&root, "AmbiguousTester");
+    let shown = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.status.success(), "{shown}");
+    assert!(
+        shown.contains("`deployContracts`: `Twice` names more than one contract"),
+        "{shown}"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// `ouroboros fuzz` on `contract` of the project at `root`, for a few thousand calls.
+fn fuzz_briefly(root: &Path, contract: &str) -> std::process::Output {
+    binary()
+        .arg("fuzz")
+        .args(["--no-status", "--calls", "5000", "--seed", "1"])
+        .args(["--contract", contract])
+        .arg("--root")
+        .arg(root)
+        .output()
+        .unwrap()
+}
+
 /// Echidna's `--compile-autolink`: crytic-compile places each library a contract needs from
 /// 0xa070 on in the order of their names, and a tester with only properties has nothing to
 /// call, so its properties are checked on the deployed state alone.

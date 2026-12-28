@@ -2445,7 +2445,8 @@ fn judge_target(
             &options.env,
             calls,
         );
-        super::configure_replay(&mut inputs, context.artifact, context.index, options);
+        super::configure_replay(&mut inputs, context.artifact, context.index, options)
+            .map_err(replay::Disagreement::Setup)?;
         super::replay(options, inputs, super::failure(pool, model, &failed.check))
     };
     Ok(if by_witness {
@@ -2515,7 +2516,8 @@ fn judge_check(
             &options.env,
             calls,
         );
-        super::configure_replay(&mut inputs, context.artifact, context.index, options);
+        super::configure_replay(&mut inputs, context.artifact, context.index, options)
+            .map_err(replay::Disagreement::Setup)?;
         super::replay(options, inputs, super::failure(pool, model, &failed.check))
     };
     Ok(if by_witness {
@@ -4029,7 +4031,8 @@ fn judge_gain(
             &options.env,
             calls,
         );
-        super::configure_replay(&mut inputs, context.artifact, context.index, options);
+        super::configure_replay(&mut inputs, context.artifact, context.index, options)
+            .map_err(replay::Disagreement::Setup)?;
         let traced = (options.verbosity >= 2).then(|| inputs.clone());
         let gained = replay::replay_profit(inputs, attackers)?;
         replayed.set(Some(gained));

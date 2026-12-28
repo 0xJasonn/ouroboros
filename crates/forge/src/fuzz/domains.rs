@@ -68,7 +68,7 @@ pub fn with_probe<T>(
 ) -> Result<T, String> {
     let options = runner::test_options(artifact, options, "setUp()")?;
     let mut inputs = runner::bare_inputs(artifact, index, &options.env);
-    runner::configure_replay(&mut inputs, artifact, index, &options);
+    runner::configure_replay(&mut inputs, artifact, index, &options)?;
     let mut interp = replay::start(&inputs, Trace::default());
     replay::deploy(&mut interp, &inputs).map_err(|error| error.to_string())?;
     let mut preimages = Preimages::default();

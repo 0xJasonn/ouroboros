@@ -2416,25 +2416,25 @@ fn confirm(
     ))];
     let env = &options.env;
     let mut inputs = replay_inputs(pool, model, path, test.artifact, test.index, env, calls);
-    configure_replay(&mut inputs, test.artifact, test.index, options);
+    configure_replay(&mut inputs, test.artifact, test.index, options)
+        .map_err(replay::Disagreement::Setup)?;
     replay(options, inputs, failure(pool, model, check))
 }
 
 /// Gives `inputs` what the run's `options` set up the test contract with: the balances, the
 /// Chimera world with its `deployContracts` and its tester linked by name, and the
-/// interpreter's settings. `set_up` built the same code from the same inputs, so linking
-/// can't fail here; if it did, the replay would report the deployment's failure.
+/// interpreter's settings. `Err` says why the code to deploy can't be linked.
 pub(crate) fn configure_replay(
     inputs: &mut replay::Inputs<'_>,
     artifact: &Artifact,
     index: &Index,
     options: &Options,
-) {
+) -> Result<(), String> {
     inputs.balances = balances(artifact, options);
     inputs.chimera = options.chimera.is_some();
     if let Some(chimera) = &options.chimera {
-        inputs.initcode = initcode(artifact, options).unwrap_or_default();
-        inputs.installs = chimera_installs(index, chimera).unwrap_or_default();
+        inputs.initcode = initcode(artifact, options)?;
+        inputs.installs = chimera_installs(index, chimera)?;
         inputs.deployer = chimera.deployer;
         inputs.start = chimera.start;
     }
@@ -2443,6 +2443,7 @@ pub(crate) fn configure_replay(
     inputs.code_size_limit = options.config.code_size_limit;
     inputs.memory_limit = options.config.memory_limit.get();
     inputs.fork.clone_from(&options.fork);
+    Ok(())
 }
 
 /// The replay of `calls` after the test contract's deployment and `setUp()`, with what

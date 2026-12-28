@@ -3927,8 +3927,10 @@ fn the_corpus_holds_each_chain_starts_sequence_and_changes_no_call() {
     let off = all();
     runner::corpus::enable();
     assert_eq!(all(), off);
+    // Enough calls that each worker makes some, however late its thread starts.
     let two = Settings {
         jobs: 2,
+        calls: 20_000,
         ..SETTINGS
     };
     fuzz::run(artifact("InvRevertingInvariantTest"), &index, &options, two);

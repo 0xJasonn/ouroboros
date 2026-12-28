@@ -120,6 +120,42 @@ contract EarlyBatchInvariantTest {
     }
 }
 
+contract Switch {
+    bool public on;
+
+    function set(bool to) external {
+        on = to;
+    }
+}
+
+contract HuntSmallFailureTest {
+    Switch target = new Switch();
+
+    /// FAIL after one call, which has two paths.
+    function invariant_off() public view {
+        assert(!target.on());
+    }
+
+    /// Holds, but the other's failure ended the search before its second call.
+    function invariant_there() public view {
+        assert(address(target) != address(0));
+    }
+}
+
+contract HuntOneFailureTest {
+    ManyPaths paths = new ManyPaths();
+
+    /// FAIL after one call.
+    function invariant_not_broken() public view {
+        assert(!paths.broken());
+    }
+
+    /// Holds at every depth, but none past the other's failure is searched.
+    function invariant_bounded() public view {
+        assert(paths.total() < type(uint128).max);
+    }
+}
+
 /// `crowd` has more paths than any search ends, and only the call after `arm` breaks it.
 contract PastTheCrowd {
     uint256 public total;

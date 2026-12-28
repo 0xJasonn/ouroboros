@@ -125,7 +125,8 @@ into a forge test.
 
 Narrow the run first: `--contract`, `--match-test`. Then look at what the slow test does:
 `--timings FILE` records each check test's time, and `--diagnose DIR` records where an
-invariant search spends it. For invariants, `--early-exit` stops at the first failure. A
+invariant search spends it. For invariants, `--early-exit` stops at the first failure, as
+`--hunt` does without the flag. A
 lower `--solver-timeout` trades `UNKNOWN`s for speed.
 
 ## Compared with other tools

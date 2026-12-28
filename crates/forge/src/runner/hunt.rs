@@ -290,6 +290,9 @@ impl Round {
             },
             invariant_depth: options.invariant_depth.saturating_add(self.deeper),
             early_exit: true,
+            // Else an answer would wait for the end of the depth, which a call whose paths
+            // don't run out reaches only as the round ends.
+            early_exit_fastest: true,
             solver: options.solver.with_time_limit_at_most_ms(self.query),
             ..options
         }

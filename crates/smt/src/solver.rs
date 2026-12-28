@@ -591,6 +591,13 @@ impl Solver {
         }
     }
 
+    /// As [`Self::wait_any`], for `time` at most.
+    pub fn wait_any_for(&self, tickets: &[&Ticket], time: Duration) {
+        if let Some(workers) = &self.workers {
+            workers.wait_any_for(tickets, time);
+        }
+    }
+
     /// Has the workers keep a [`RaceRecord`] of every race from now on, for
     /// [`Self::take_race_log`]. Without workers there are no races to record.
     pub fn log_races(&self) {
@@ -1193,6 +1200,28 @@ mod tests {
             matches!(&result, Err(SolverError::Solver(message)) if message.ends_with("panicked: a bug")),
             "{result:?}"
         );
+    }
+
+    #[test]
+    fn a_wait_ends_with_its_time_or_the_answer() {
+        let mut pool = ExprPool::new();
+        let x = pool.var("x", Sort::BitVec(Width::WORD)).unwrap();
+        let zero = pool.word(U256::ZERO);
+        let query = pool.eq(x, zero).unwrap();
+        let script = crate::print(&pool, query).unwrap();
+        let slow = Workers::solving(2, |_, _, _, _| {
+            std::thread::sleep(Duration::from_secs(1));
+            Err(SolverError::Solver(String::from("slow")))
+        });
+        let solver = Solver {
+            workers: Some(Arc::new(slow)),
+            ..Solver::default()
+        };
+        let ticket = solver.prefetch(&pool, &script).unwrap();
+        solver.wait_any_for(&[&ticket], Duration::from_millis(10));
+        assert!(solver.pending(&ticket) && !solver.answered(&ticket));
+        solver.wait_any_for(&[&ticket], Duration::from_secs(60));
+        assert!(solver.answered(&ticket));
     }
 
     #[test]

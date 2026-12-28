@@ -10589,6 +10589,52 @@ fn a_hunt_finds_failures_and_proves_nothing() {
 }
 
 #[test]
+fn one_failure_ends_a_hunts_round_for_every_invariant() {
+    let mut options = Options {
+        hunt: Some(Duration::from_secs(15)),
+        hunt_workers: 1,
+        invariant_depth: 3,
+        ..Options::default()
+    };
+    options.config.loop_bound = None;
+    let contract = "HuntOneFailureTest";
+    let results = run_fixture_with("basic", contract, contract, &options);
+    for result in &results {
+        let fails = result.signature == "invariant_not_broken()";
+        assert_eq!(
+            matches!(result.verdict, Verdict::Fail { .. }),
+            fails,
+            "{results:?}"
+        );
+        // No state is two calls deep.
+        assert!(
+            result.states.iter().skip(2).all(|&states| states == 0),
+            "{results:?}"
+        );
+        assert_eq!(result.first_to_finish, fails, "{results:?}");
+    }
+}
+
+#[test]
+fn an_invariant_another_ones_failure_cut_short_says_so() {
+    let mut options = Options {
+        hunt: Some(Duration::from_secs(15)),
+        hunt_workers: 1,
+        invariant_depth: 3,
+        ..Options::default()
+    };
+    options.config.loop_bound = None;
+    let contract = "HuntSmallFailureTest";
+    let results = run_fixture_with("basic", contract, contract, &options);
+    let found = verdict(&results, "invariant_off()");
+    assert!(matches!(found, Verdict::Fail { .. }), "{results:?}");
+    let Verdict::NotFound { rounds: 1, left } = verdict(&results, "invariant_there()") else {
+        panic!("{results:?}");
+    };
+    assert_eq!(left, "left paths or states out");
+}
+
+#[test]
 fn a_hunt_out_of_time_found_nothing() {
     for contract in ["HuntInvariantTest", "HuntCheckTest"] {
         for result in hunt(contract, 0) {

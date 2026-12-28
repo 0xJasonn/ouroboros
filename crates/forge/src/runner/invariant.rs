@@ -49,7 +49,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::hash::BuildHasher as _;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use alloy_json_abi::{Function, StateMutability};
 use alloy_primitives::{Address, B256, U256, U512};
@@ -467,9 +467,14 @@ struct Ledger {
 
 /// How many paths of one target call end before `--early-exit` first checks the invariants on
 /// the states they leave, with the call still being explored; each later check waits for
-/// twice as many. A call that can reach everything may never be explored whole, while a
-/// smaller one has all its states merged and checked at once, as without the flag.
+/// twice as many, or in a hunt for as many again. A call that can reach everything may never be
+/// explored whole, while a smaller one has all its states merged and checked at once, as
+/// without the flag.
 const FIRST_BATCH: usize = 512;
+
+/// How long a hunt's round waits for its queries before it looks whether it is over: it isn't
+/// woken when another worker finds a failure.
+const ROUND_POLL: Duration = Duration::from_millis(50);
 
 /// `balanceOf(address)`.
 const BALANCE_OF: [u8; 4] = [0x70, 0xa0, 0x82, 0x31];
@@ -1834,7 +1839,14 @@ fn extend(
                             return false;
                         }
                         let ended = paths.iter().skip(taken).cloned().collect();
-                        (taken, due) = (paths.len(), due.saturating_mul(2));
+                        taken = paths.len();
+                        // The search of a hunt's call seldom ends on its own, so what it found
+                        // just past one check would wait for as long again.
+                        due = if options.round.is_some() {
+                            taken + FIRST_BATCH
+                        } else {
+                            due.saturating_mul(2)
+                        };
                         let on = (at, &start, &step);
                         stopped = absorb(pool, context, search, ended, on, defer, &mut tally)
                             .and_then(|()| Ok(!batch(pool, search)?));
@@ -3216,7 +3228,7 @@ pub(super) fn run_invariants(
             Some(level) => (level + 1, None),
         };
         last = Some(level);
-        if level > max_depth || !checks.iter().flatten().any(|check| check.needs(level)) {
+        if level > max_depth || !needed(&checks, level) {
             break;
         }
         let level_started = Instant::now();
@@ -3244,7 +3256,7 @@ pub(super) fn run_invariants(
                     };
                     judge_answered(pool, &context, after_invariant, level, lists, false)?;
                 }
-                Ok(checks.iter().flatten().any(|check| check.needs(level)))
+                Ok(needed(&checks, level))
             };
             // A level that can't be built leaves an ERROR only to the invariants that
             // need it: the others' searches are complete, or ended in a confirmed failure.
@@ -3260,8 +3272,8 @@ pub(super) fn run_invariants(
                 Ok(true) => {}
                 Ok(false) => {
                     partial = Some(level);
-                    // A hunt's round that ended here has failing paths of its own to judge.
-                    if explored_options.round.is_some() {
+                    // A hunt's round out of time here has failing paths of its own to judge.
+                    if explored_options.round.is_some() && needed(&checks, level) {
                         judge_deferred(
                             pool,
                             &context,
@@ -3330,6 +3342,14 @@ pub(super) fn run_invariants(
         context.options.solver.discard_prefetched();
     }
     diagnose::cost_end();
+    let failed = checks
+        .iter()
+        .flatten()
+        .any(|check| check.failed_at.is_some());
+    if explored_options.round.is_some() && failed {
+        // The round ended there, so the others were searched no deeper.
+        search.limits.push((0, Limit::Hunt));
+    }
     let mut results = Vec::new();
     for check in checks {
         let Checked {
@@ -3540,6 +3560,14 @@ impl Checked<'_> {
     }
 }
 
+/// Whether the search goes on to `level` for some invariant. One failure ends a hunt, so none
+/// needs its round after that.
+fn needed(checks: &[Result<Checked<'_>, (String, String)>], level: usize) -> bool {
+    let checks = || checks.iter().flatten();
+    let ended = checks().any(|check| check.options.round.is_some() && check.failed_at.is_some());
+    !ended && checks().any(|check| check.needs(level))
+}
+
 /// Checks the states kept at `level` that each invariant still checked there hasn't been
 /// checked on yet, and afterInvariant on the states exactly `level` calls reach that it
 /// hasn't run on (`after` holds what it found, `after_done` the levels and nodes it ran
@@ -3562,6 +3590,9 @@ fn check_level(
     checks: &mut [Result<Checked<'_>, (String, String)>],
     (after, after_done): (&mut Tally, &mut BTreeSet<(usize, usize)>),
 ) -> Result<(), SolverError> {
+    if !needed(checks, level) {
+        return Ok(());
+    }
     let wanted = |check: &Checked<'_>| check.needs(level) && (!early || check.options.early_exit);
     // A target call that failed fails every invariant that runs this deep.
     close_failed(checks, level, &search.findings);
@@ -3687,7 +3718,7 @@ fn judge_deferred(
         judge_answered(pool, context, after_invariant, level, lists, true)?;
     }
     for failed in std::mem::take(&mut search.deferred) {
-        if !checks.iter().flatten().any(|check| check.needs(level)) {
+        if !needed(checks, level) {
             return Ok(());
         }
         if let Some(judged) = judge_target(pool, context, search, &failed, false)? {
@@ -3697,7 +3728,7 @@ fn judge_deferred(
     }
     if let Some(function) = after_invariant {
         for failed in std::mem::take(&mut after.deferred) {
-            if !checks.iter().flatten().any(|check| check.needs(level)) {
+            if !needed(checks, level) {
                 return Ok(());
             }
             let checked = (function, context.options);
@@ -3706,6 +3737,9 @@ fn judge_deferred(
             }
             close_after_failed(checks, level, &after.findings);
         }
+    }
+    if !needed(checks, level) {
+        return Ok(());
     }
     for check in checks.iter_mut().flatten() {
         for failed in std::mem::take(&mut check.tally.deferred) {
@@ -3781,7 +3815,7 @@ fn judge_answered(
         let shared = shared_fastest(checks, level);
         if shared {
             for failed in take_answered(solver, &mut search.deferred, block) {
-                if !checks.iter().flatten().any(|check| check.needs(level)) {
+                if !needed(checks, level) {
                     break;
                 }
                 if let Some(judged) = judge_target(pool, context, search, &failed, false)? {
@@ -3791,7 +3825,7 @@ fn judge_answered(
             }
             if let Some(function) = after_invariant {
                 for failed in take_answered(solver, &mut after.deferred, block) {
-                    if !checks.iter().flatten().any(|check| check.needs(level)) {
+                    if !needed(checks, level) {
                         break;
                     }
                     let checked = (function, context.options);
@@ -3803,7 +3837,7 @@ fn judge_answered(
                     close_after_failed(checks, level, &after.findings);
                 }
             }
-            if !checks.iter().flatten().any(|check| check.needs(level)) {
+            if !needed(checks, level) {
                 search.deferred.clear();
                 after.deferred.clear();
             }
@@ -3832,7 +3866,7 @@ fn judge_answered(
                 check.tally.deferred.clear();
             }
         }
-        if !block {
+        if !block || !needed(checks, level) {
             return Ok(());
         }
         // Each one left has a worker on it.
@@ -3862,7 +3896,15 @@ fn judge_answered(
         if left.is_empty() {
             return Ok(());
         }
-        solver.wait_any(&left);
+        let Some(round) = &context.options.round else {
+            solver.wait_any(&left);
+            continue;
+        };
+        // Those left are then judged as out of time, which no answer changes.
+        if round.too_late() {
+            return Ok(());
+        }
+        solver.wait_any_for(&left, ROUND_POLL);
     }
 }
 

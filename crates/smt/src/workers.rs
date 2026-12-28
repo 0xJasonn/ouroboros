@@ -511,6 +511,15 @@ impl Workers {
         }
     }
 
+    /// As [`Self::wait_any`], for `time` at most.
+    pub(crate) fn wait_any_for(&self, tickets: &[&Ticket], time: Duration) {
+        let queue = lock(&self.shared.queue);
+        let waiting = |queue: &mut Queue| {
+            (tickets.iter()).all(|ticket| !answered(queue, ticket) && pending(queue, ticket))
+        };
+        drop(self.shared.changed.wait_timeout_while(queue, time, waiting));
+    }
+
     /// Gives up `ticket` without asking for its answer. Its race is dropped, and its runs
     /// stopped, once no other prefetch holds it and no consumer waits on it.
     /// A race whose chained query went out releases one ticket of that too.

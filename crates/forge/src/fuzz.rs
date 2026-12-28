@@ -2143,26 +2143,34 @@ fn confirm(
         progress::calls(steps.len())
     ));
     let ending = match &end {
-        End::Invariant { check, name } => {
-            let name = name.trim_end_matches("()").to_owned();
-            match failure {
-                Failure::Untrue | Failure::Unreverted => Ending::Property {
-                    name,
-                    sender: check.sender,
-                },
-                Failure::Assertion
-                | Failure::Panic(_)
-                | Failure::NestedPanic(_)
-                | Failure::DsTest
-                | Failure::Unmet => Ending::Invariant(name),
-            }
-        }
+        End::Invariant { check, name } => match failure {
+            Failure::Untrue | Failure::Unreverted => Ending::Property {
+                name: name.trim_end_matches("()").to_owned(),
+                check: check.clone(),
+            },
+            Failure::Assertion
+            | Failure::Panic(_)
+            | Failure::NestedPanic(_)
+            | Failure::DsTest
+            | Failure::Unmet => Ending::Invariant {
+                check: check.clone(),
+            },
+        },
         End::Target => Ending::Target,
     };
+    // They replayed to the failure before, so they run again; if not, the repro takes no call
+    // to prank for one call.
+    let single_pranks = replay::single_pranks(&replay::Inputs {
+        calls: calls_of(&steps, &end),
+        ..context.inputs.clone()
+    })
+    .unwrap_or_default();
     let repro = Repro {
         start: context.inputs.start,
+        set_up: context.inputs.set_up.is_some(),
         balances: context.inputs.balances.clone(),
         calls: steps.iter().map(|step| step.call.clone()).collect(),
+        single_pranks,
         ending,
         failure,
     };

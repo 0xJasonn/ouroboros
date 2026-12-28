@@ -1,22 +1,27 @@
-//! A confirmed counterexample written as a forge test (`fuzzer-tasks.md` 3.3), as Recon's
-//! `CryticToFoundry` repros are: a contract that inherits the test contract, so forge
-//! deploys it where the test contract was and runs the same `setUp()`, then a test that
+//! A confirmed counterexample written as a forge test (`fuzzer-tasks.md` 3.3): a test that
 //! makes the counterexample's calls and ends as it does. `forge test` failing that test is
 //! the bug reproduced outside ouroboros.
 //!
-//! What the replay gives an account before `setUp()` the repro's constructor gives: it runs
-//! after the test contract's own constructor and before forge calls `setUp()`. Each call
-//! moves the clock and block on by its wait (`vm.warp`, `vm.roll`), then is sent from its
-//! sender with its value and calldata. The sender is set with `vm.startPrank` and cleared after
-//! the call, not with `vm.prank`: forge refuses a handler's own `vm.startPrank` under a single
-//! `vm.prank`, which the fuzzers, setting the sender directly, never see. A caught failing
+//! The test runs on the test contract itself, its own bytecode at its own address, since
+//! addresses it derives from bytecode, its own included, depend on both. forge deploys the
+//! repro where the test contract was, so the test empties its own account and has forge's
+//! sender create the test contract there, in the counterexample's first block. It goes on
+//! running, as the EVM reads a running contract's code only when the call starts. Then come
+//! what the replay gives accounts and `setUp()`. The sender makes both calls through code put
+//! at its address and taken away after, not a prank, so either can prank as it likes.
+//!
+//! Each call moves the clock and block on by its wait (`vm.warp`, `vm.roll`), then is sent
+//! from its sender with its value and calldata. The sender is set with `vm.startPrank` and
+//! cleared after the call, or with `vm.prank` for a call that itself makes a `vm.prank` first:
+//! forge refuses either under the other, which the fuzzers, setting the sender directly, never
+//! see. A call that makes both can't run in forge under any prank. A caught failing
 //! panic in a call below a target's makes forge's run fail but no test, so such a repro only
 //! marks the call.
 
 use std::fmt::Write as _;
 
 use alloy_primitives::{Address, U256, hex};
-use ouroboros_evm::forge_env::{CHEATCODES, StartBlock};
+use ouroboros_evm::forge_env::{SENDER, StartBlock};
 
 use crate::replay::{Call, Failure};
 
@@ -24,10 +29,15 @@ use crate::replay::{Call, Failure};
 /// how it ends.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Repro {
-    /// The block the tester was deployed in, which the repro moves to before `setUp()`.
+    /// The block the test contract was deployed in.
     pub start: StartBlock,
+    /// Whether the test contract has a `setUp()`.
+    pub set_up: bool,
     pub balances: Vec<(Address, U256)>,
     pub calls: Vec<Call>,
+    /// By call, with the ending's check after them, whether it makes a `vm.prank` before any
+    /// `vm.startPrank` ([`crate::replay::single_pranks`]).
+    pub single_pranks: Vec<bool>,
     pub ending: Ending,
     pub failure: Failure,
 }
@@ -35,13 +45,101 @@ pub struct Repro {
 /// How a counterexample ends.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ending {
-    /// The invariant by this name is called after the calls, and fails.
-    Invariant(String),
+    /// An invariant, which `check` calls after the calls, fails.
+    Invariant { check: Call },
     /// The last call is the target call that fails.
     Target,
-    /// The property by this name, called from `sender` after the calls, fails as the
-    /// repro's failure says: it isn't `true`, or doesn't revert.
-    Property { name: String, sender: Address },
+    /// The property by this name, which `check` calls after the calls, fails as the repro's
+    /// failure says: it isn't `true`, or doesn't revert.
+    Property { name: String, check: Call },
+}
+
+impl Repro {
+    /// The lines that wait and send `call`, the counterexample's at `index`, under the kind of
+    /// prank it makes itself, with what it returns bound to `results`.
+    fn send(&self, index: usize, call: &Call, results: &str) -> String {
+        let mut out = String::new();
+        let (time, blocks) = call.delay;
+        if !time.is_zero() {
+            let _ = writeln!(out, "        REPRO_VM.warp(block.timestamp + {time});");
+        }
+        if !blocks.is_zero() {
+            let _ = writeln!(out, "        REPRO_VM.roll(block.number + {blocks});");
+        }
+        let single = self.single_pranks.get(index).copied().unwrap_or(false);
+        let prank = if single { "prank" } else { "startPrank" };
+        let sender = call.sender.to_checksum(None);
+        let _ = writeln!(out, "        REPRO_VM.{prank}({sender});");
+        // The test contract is at the repro's address.
+        let to = call
+            .to
+            .map_or_else(|| String::from("address(this)"), |to| to.to_checksum(None));
+        let value = if call.value.is_zero() {
+            String::new()
+        } else {
+            format!("{{value: {}}}", call.value)
+        };
+        let _ = writeln!(
+            out,
+            "        ({results}) = {to}.call{value}(hex\"{}\");",
+            hex::encode(&call.calldata)
+        );
+        if !single {
+            let _ = writeln!(out, "        REPRO_VM.stopPrank();");
+        }
+        out
+    }
+}
+
+/// The cheatcodes, in a repro.
+const VM: &str = "ReproVm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D)";
+
+/// Reverts the test as the check it called last did.
+const BUBBLE: &str = "        if (!ok) {
+            assembly {
+                revert(add(out, 32), mload(out))
+            }
+        }
+";
+
+/// The contract put at forge's sender while it creates the test contract and calls its
+/// `setUp()`. It does both in one call, as forge may run each call a test makes as a
+/// transaction of its own, which raises the test's nonce and so moves what the test contract
+/// creates next.
+fn sender_contract(contract: &str, repro: &Repro) -> String {
+    let mut out = String::from(
+        "/// Put at forge's sender, creates the test contract in its caller's place and sets it up.\n",
+    );
+    let _ = writeln!(
+        out,
+        "contract ReproSender {{
+    function deploy() external {{
+        ReproVm vm = {VM};
+        vm.etch(msg.sender, \"\");
+        vm.setNonceUnsafe(msg.sender, 0);
+        bytes memory code = type({contract}).creationCode;
+        address made;
+        assembly {{
+            made := create(0, add(code, 32), mload(code))
+        }}
+        require(made == msg.sender, \"{contract} isn't deployed\");"
+    );
+    for (account, balance) in &repro.balances {
+        let _ = writeln!(
+            out,
+            "        vm.deal({}, {balance});",
+            account.to_checksum(None)
+        );
+    }
+    if repro.set_up {
+        let _ = writeln!(
+            out,
+            "        (bool ok,) = made.call(abi.encodeWithSignature(\"setUp()\"));
+        require(ok, \"setUp() succeeds\");"
+        );
+    }
+    out.push_str("    }\n}\n");
+    out
 }
 
 /// The forge test that makes `repro`'s calls on the contract `contract` of the source file
@@ -68,6 +166,9 @@ pub fn forge_test(
     let _ = writeln!(out, "interface ReproVm {{");
     for cheat in [
         "deal(address, uint256)",
+        "etch(address, bytes calldata)",
+        "setNonceUnsafe(address, uint64)",
+        "prank(address)",
         "startPrank(address)",
         "stopPrank()",
         "warp(uint256)",
@@ -77,58 +178,31 @@ pub fn forge_test(
     }
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
-    let _ = writeln!(out, "contract {name} is {contract} {{");
-    let _ = writeln!(
-        out,
-        "    ReproVm internal constant REPRO_VM = ReproVm({});",
-        CHEATCODES.to_checksum(None)
-    );
+    out.push_str(&sender_contract(contract, repro));
     let _ = writeln!(out);
-    let _ = writeln!(out, "    constructor() {{");
+    let _ = writeln!(out, "contract {name} {{");
+    let _ = writeln!(out, "    ReproVm internal constant REPRO_VM = {VM};");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "    function test_{function}() public {{");
+    let _ = writeln!(out, "        bool ok;");
+    if repro.ending != Ending::Target {
+        let _ = writeln!(out, "        bytes memory out;");
+    }
     if repro.start != StartBlock::FORGE {
         let _ = writeln!(out, "        REPRO_VM.warp({});", repro.start.timestamp);
         let _ = writeln!(out, "        REPRO_VM.roll({});", repro.start.number);
     }
-    for (account, balance) in &repro.balances {
-        let _ = writeln!(
-            out,
-            "        REPRO_VM.deal({}, {balance});",
-            account.to_checksum(None)
-        );
-    }
-    let _ = writeln!(out, "    }}");
-    let _ = writeln!(out);
-    let _ = writeln!(out, "    function test_{function}() public {{");
-    let _ = writeln!(out, "        bool ok;");
+    let sender = SENDER.to_checksum(None);
+    let _ = writeln!(
+        out,
+        "        REPRO_VM.etch({sender}, type(ReproSender).runtimeCode);
+        REPRO_VM.setNonceUnsafe({sender}, 1);
+        ReproSender({sender}).deploy();
+        REPRO_VM.etch({sender}, \"\");"
+    );
     let last = repro.calls.len().saturating_sub(1);
     for (index, call) in repro.calls.iter().enumerate() {
-        let (time, blocks) = call.delay;
-        if !time.is_zero() {
-            let _ = writeln!(out, "        REPRO_VM.warp(block.timestamp + {time});");
-        }
-        if !blocks.is_zero() {
-            let _ = writeln!(out, "        REPRO_VM.roll(block.number + {blocks});");
-        }
-        // The repro is deployed where the test contract was, so its address stands.
-        let to = call
-            .to
-            .map_or_else(|| String::from("address(this)"), |to| to.to_checksum(None));
-        let value = if call.value.is_zero() {
-            String::new()
-        } else {
-            format!("{{value: {}}}", call.value)
-        };
-        let _ = writeln!(
-            out,
-            "        REPRO_VM.startPrank({});",
-            call.sender.to_checksum(None)
-        );
-        let _ = writeln!(
-            out,
-            "        (ok,) = {to}.call{value}(hex\"{}\");",
-            hex::encode(&call.calldata)
-        );
-        let _ = writeln!(out, "        REPRO_VM.stopPrank();");
+        out.push_str(&repro.send(index, call, "ok,"));
         let failing = index == last && repro.ending == Ending::Target;
         let line = match (failing, repro.failure) {
             (true, Failure::NestedPanic(code)) => format!(
@@ -152,25 +226,23 @@ pub fn forge_test(
         };
         let _ = writeln!(out, "{line}");
     }
+    let checked = repro.calls.len();
     match &repro.ending {
-        Ending::Invariant(invariant) => {
-            let _ = writeln!(out, "        {invariant}();");
+        Ending::Invariant { check } => {
+            out.push_str(&repro.send(checked, check, "ok, out"));
+            out.push_str(BUBBLE);
         }
-        Ending::Property { name, sender } => {
-            let _ = writeln!(
-                out,
-                "        REPRO_VM.startPrank({});",
-                sender.to_checksum(None)
-            );
-            let line = if repro.failure == Failure::Unreverted {
-                format!(
-                    "        try this.{name}() {{ revert(\"{name} doesn't revert\"); }} catch {{}}"
-                )
+        Ending::Property { name, check } => {
+            out.push_str(&repro.send(checked, check, "ok, out"));
+            if repro.failure == Failure::Unreverted {
+                let _ = writeln!(out, "        require(!ok, \"{name} doesn't revert\");");
             } else {
-                format!("        require(this.{name}(), \"{name} isn't true\");")
-            };
-            let _ = writeln!(out, "{line}");
-            let _ = writeln!(out, "        REPRO_VM.stopPrank();");
+                out.push_str(BUBBLE);
+                let _ = writeln!(
+                    out,
+                    "        require(abi.decode(out, (bool)), \"{name} isn't true\");"
+                );
+            }
         }
         Ending::Target => {}
     }
@@ -192,6 +264,7 @@ mod tests {
     use super::*;
 
     use alloy_primitives::address;
+    use ouroboros_evm::forge_env::CHEATCODES;
 
     #[test]
     fn calls_wait_send_from_their_sender_and_end_as_the_counterexample_does() {
@@ -205,11 +278,23 @@ mod tests {
             calldata: vec![0xab, 0x01],
             reverts,
         };
+        let check = Call {
+            sender: SENDER,
+            value: U256::ZERO,
+            delay: (U256::ZERO, U256::ZERO),
+            to: None,
+            calldata: vec![0xcd, 0x02],
+            reverts: false,
+        };
         let repro = Repro {
-            start: StartBlock::FORGE,
+            start: StartBlock::ECHIDNA,
             balances: vec![(sender, U256::from(7u8))],
             calls: vec![call((5, 0), 0, true), call((0, 2), 3, false)],
-            ending: Ending::Invariant(String::from("invariant_x")),
+            single_pranks: vec![false, true, false],
+            set_up: true,
+            ending: Ending::Invariant {
+                check: check.clone(),
+            },
             failure: Failure::Panic(U256::from(1u8)),
         };
         let test = forge_test(
@@ -222,8 +307,10 @@ mod tests {
         for line in [
             "pragma solidity ^0.8.20;",
             "import {ATest} from \"test/A.t.sol\";",
-            "contract Repro_ATest_invariant_x is ATest {",
-            "        REPRO_VM.deal(0x0000000000000000000000000000000000010000, 7);",
+            "contract Repro_ATest_invariant_x {",
+            "        REPRO_VM.warp(1524785992);",
+            "        bytes memory code = type(ATest).creationCode;",
+            "        vm.deal(0x0000000000000000000000000000000000010000, 7);",
             "    function test_invariant_x() public {",
             "        REPRO_VM.warp(block.timestamp + 5);",
             "        REPRO_VM.startPrank(0x0000000000000000000000000000000000010000);",
@@ -231,12 +318,22 @@ mod tests {
             "        REPRO_VM.stopPrank();",
             "        require(!ok, \"call 0 reverts\");",
             "        REPRO_VM.roll(block.number + 2);",
+            "        REPRO_VM.prank(0x0000000000000000000000000000000000010000);",
             "        (ok,) = 0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f.call{value: 3}(hex\"ab01\");",
             "        require(ok, \"call 1 succeeds\");",
-            "        invariant_x();",
+            "        (ok, out) = address(this).call(hex\"cd02\");",
         ] {
             assert!(test.lines().any(|found| found == line), "{line}\n{test}");
         }
+        assert_eq!(VM, format!("ReproVm({})", CHEATCODES.to_checksum(None)));
+        // The single prank ends with its call; the first call's and the check's are stopped.
+        assert_eq!(test.matches("REPRO_VM.stopPrank();").count(), 2, "{test}");
+        // The block is set before the test contract is created, the balances after, then
+        // `setUp()` runs.
+        let at = |text: &str| test.find(text).unwrap_or_else(|| panic!("{text}\n{test}"));
+        assert!(at("REPRO_VM.warp(1524785992)") < at(").deploy();"));
+        assert!(at(":= create(") < at("vm.deal(0x"));
+        assert!(at("vm.deal(0x") < at("\"setUp()\""));
         assert!(!test.contains("block.number + 0") && !test.contains("block.timestamp + 0"));
         // Ending as a target call: its last call must fail, or is marked when no test can.
         let target_end = |failure| {
@@ -252,7 +349,28 @@ mod tests {
             failing.contains("require(ok, \"call 1 fails\");"),
             "{failing}"
         );
-        assert!(!failing.contains("invariant_x();"), "{failing}");
+        assert!(!failing.contains("cd02"), "{failing}");
+        // A property ends the test unless it is `true`, or reverts.
+        for (failure, ending) in [
+            (
+                Failure::Untrue,
+                "require(abi.decode(out, (bool)), \"x isn't true\");",
+            ),
+            (Failure::Unreverted, "require(!ok, \"x doesn't revert\");"),
+        ] {
+            let property = Repro {
+                set_up: false,
+                ending: Ending::Property {
+                    name: String::from("x"),
+                    check: check.clone(),
+                },
+                failure,
+                ..repro.clone()
+            };
+            let property = forge_test("test/A.t.sol", "ATest", "x", "", &property);
+            assert!(property.contains(ending), "{property}");
+            assert!(!property.contains("setUp()\""), "{property}");
+        }
         let nested = target_end(Failure::NestedPanic(U256::from(0x11u8)));
         assert!(nested.contains("caught Panic(17)"), "{nested}");
     }

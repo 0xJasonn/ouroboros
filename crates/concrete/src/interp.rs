@@ -119,6 +119,9 @@ pub struct Interp<'a, R> {
     /// the replay's sign that gas, which the symbolic engine doesn't charge,
     /// changed what ran. A precompile that runs out of gas isn't one: the engine models it.
     pub out_of_gas: Option<Address>,
+    /// Whether the first prank made since this was last cleared lasts until `stopPrank`, as
+    /// `startPrank`'s does; `None` if none was.
+    pub first_prank_persistent: Option<bool>,
     /// Whether a revert to a state snapshot found ds-test's `failed` flag set, which fails
     /// the test though the revert clears the flag. No later revert or transaction unsets it.
     pub snapshot_failure: bool,
@@ -683,6 +686,7 @@ impl<'a, R> Interp<'a, R> {
             gas_used,
             nested_panics,
             out_of_gas,
+            first_prank_persistent,
             snapshot_failure,
             gas_refunded,
             empty,
@@ -716,6 +720,7 @@ impl<'a, R> Interp<'a, R> {
             gas_used,
             nested_panics,
             out_of_gas,
+            first_prank_persistent,
             snapshot_failure,
             gas_refunded,
             empty,
@@ -787,6 +792,7 @@ impl<R: Recorder> Interp<'_, R> {
             arbitrary_values: Generated::new(),
             nested_panics: Vec::new(),
             out_of_gas: None,
+            first_prank_persistent: None,
             snapshot_failure: false,
             suspended: None,
             hook_reverted: None,
@@ -969,6 +975,7 @@ impl<R: Recorder> Interp<'_, R> {
                     delegate,
                     used: false,
                 };
+                self.first_prank_persistent.get_or_insert(persistent);
                 self.carried.pranks.insert(depth, prank);
                 done
             }

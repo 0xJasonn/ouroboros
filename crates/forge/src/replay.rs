@@ -337,6 +337,22 @@ impl<'a> Replayer<'a> {
     }
 }
 
+/// For each of `inputs`' calls, whether the first prank it makes is a `vm.prank`, for one call
+/// alone: forge refuses one under another's `vm.startPrank`, and the reverse.
+pub fn single_pranks(inputs: &Inputs<'_>) -> Result<Vec<bool>, Disagreement> {
+    let mut interp = start(inputs, ());
+    deploy(&mut interp, inputs)?;
+    inputs
+        .calls
+        .iter()
+        .map(|call| {
+            interp.first_prank_persistent = None;
+            run_call(&mut interp, call)?;
+            Ok(interp.first_prank_persistent == Some(false))
+        })
+        .collect()
+}
+
 /// Runs `calls` in `interp`, calling `ran` after each transaction, and judges whether the
 /// last fails as `failure` says, each before it having ended as its path did.
 fn sequence<'a, R: Recorder>(

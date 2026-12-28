@@ -5058,8 +5058,9 @@ fn fuzz_runs_a_chimera_tester_in_property_mode_and_forge_fails_its_repros() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
-/// A repro sends each call from its sender with `vm.startPrank`, so a handler that pranks
-/// itself still runs in forge, which refuses `vm.startPrank` under a single `vm.prank`.
+/// A repro sends each call from its sender under the kind of prank its handler makes, so one
+/// that calls `vm.startPrank` and one that calls `vm.prank` both run in forge, which refuses
+/// either under the other.
 #[test]
 fn forge_replays_a_repro_whose_handler_pranks() {
     let fixture = Path::new(FORGE).join("tests/fixtures/chimera");
@@ -5116,6 +5117,82 @@ fn forge_replays_a_repro_whose_handler_pranks() {
         failed.starts_with("[FAIL: call ") && failed.contains(" fails] "),
         "{stdout}"
     );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A repro runs the tester's own bytecode at its own address, created in the first block, so a
+/// tester that depends on its bytecode, its deployment's time and its deployer fails in forge
+/// as it does here. One with an `invariant` function that takes arguments, which forge refuses
+/// in a test contract, has a repro that runs too.
+#[test]
+fn forge_replays_a_repro_of_a_tester_that_depends_on_its_deployment() {
+    let fixture = Path::new(FORGE).join("tests/fixtures/chimera");
+    let root = tmp_dir().join("fuzz_cli_chimera_deployment_repro");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::copy(fixture.join("foundry.toml"), root.join("foundry.toml")).unwrap();
+    std::fs::write(
+        root.join("src/DeployedTester.sol"),
+        "// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.13;
+
+contract Child {}
+
+contract DeployedTester {
+    uint256 internal immutable deployedAt = block.timestamp;
+    address internal immutable deployer = msg.sender;
+    Child internal immutable child = new Child();
+
+    function check(uint8 seen) public view {
+        assert(
+            seen != uint8(uint256(address(this).codehash)) || deployedAt != 1524785992
+                || deployer != 0x1804c8AB1F12E6bbf3894d4083f33e07309d1f38
+                || address(child) != 0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f
+        );
+    }
+
+    function invariant_takes(uint256 value) public pure {
+        assert(value < 1000);
+    }
+}
+",
+    )
+    .unwrap();
+    std::fs::write(root.join("echidna.yaml"), "testMode: assertion\n").unwrap();
+    let output = binary()
+        .arg("fuzz")
+        .args([
+            "--no-status",
+            "--calls",
+            "20000",
+            "--seed",
+            "1",
+            "--contract",
+            "DeployedTester",
+        ])
+        .arg("--root")
+        .arg(&root)
+        .arg("--repro")
+        .arg(root.join("test/repro"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    for line in ["[FAIL] check(uint8)", "[FAIL] invariant_takes(uint256)"] {
+        assert!(stdout.contains(line), "{line}: {stdout}");
+    }
+    let output = Command::new("forge")
+        .args(["test", "--match-path", "test/repro/*"])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in [
+        "[FAIL: call 0 fails] test_check()",
+        "[FAIL: call 0 fails] test_invariant_takes()",
+    ] {
+        assert!(stdout.contains(line), "{line}: {stdout}");
+    }
     std::fs::remove_dir_all(&root).unwrap();
 }
 

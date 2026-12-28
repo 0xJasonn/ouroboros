@@ -276,9 +276,10 @@ Chimera mode, the settings file's `testLimit`, `shrinkLimit` and `seed` stand in
 not given. With `--symbolic-worker` or `--domains`, a run doesn't repeat exactly from its
 seed.
 
-A `--repro` file is a contract that inherits the test contract, so forge deploys it where
-the test contract was and runs the same `setUp()`. It then makes the counterexample's calls,
-with their senders, values, waits and calldata, and ends as the counterexample did:
+A `--repro` file's test creates the test contract in its own place, so the contract has the
+address, bytecode, deployer and first block it had in the run, and calls its `setUp()`. It
+then makes the counterexample's calls, with their senders, values, waits and calldata, and
+ends as the counterexample did:
 
 ```sh
 ouroboros fuzz --repro test/repro

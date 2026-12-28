@@ -20,9 +20,9 @@ use ouroboros_evm::forge_env::{CHEATCODES as VM, SVM};
 use ouroboros_evm::{
     Account, Calldata, CalldataChoice, CalldataTarget, Config, Created, Env, Exploration, Halt,
     Hardfork, Host, InitialStorage, Input, Outcome, Path, Program, State, StuckReason, To, TxInput,
-    explore_tx,
+    explore_tx, explore_tx_until,
 };
-use ouroboros_expr::{ExprId, ExprPool, Model, Sort, Value, eval};
+use ouroboros_expr::{ExprId, ExprPool, Model, Sort, Value, Width, eval};
 
 const TEST: Address = address!("0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496");
 const CALLEE: Address = address!("0x00000000000000000000000000000000000000c0");
@@ -1217,8 +1217,8 @@ impl Host for Choices {
             .into_iter()
             .zip(0u8..)
             .map(|(signature, byte)| CalldataChoice {
-                signature: signature.to_owned(),
-                bytes: vec![ouroboros_evm::Byte::Concrete(byte)],
+                signature: signature.into(),
+                bytes: vec![ouroboros_evm::Byte::Concrete(byte)].into(),
                 condition: None,
             })
             .collect())
@@ -1230,7 +1230,7 @@ fn picked(path: &Path) -> Vec<&str> {
         .created()
         .iter()
         .map(|created| match created {
-            Created::Calldata { signature, .. } => signature.as_str(),
+            Created::Calldata { signature, .. } => &**signature,
             Created::Var(_)
             | Created::Bytes { .. }
             | Created::Storage { .. }
@@ -1259,6 +1259,225 @@ fn create_calldata_follows_each_choice_in_order() {
             "{path:?}"
         );
     }
+}
+
+/// Offers one call with a new variable each time it is asked, and counts the times.
+#[derive(Default)]
+struct Counting(std::cell::Cell<usize>);
+
+impl Host for Counting {
+    fn artifact(&self, _id: &str) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn calldata(
+        &self,
+        pool: &mut ExprPool,
+        _target: &CalldataTarget,
+        _include_view: bool,
+        prefix: &str,
+    ) -> Result<Vec<CalldataChoice>, String> {
+        self.0.set(self.0.get() + 1);
+        let byte = pool.fresh_var(prefix, Sort::BitVec(Width::BYTE));
+        Ok(vec![CalldataChoice {
+            signature: "a()".into(),
+            bytes: vec![ouroboros_evm::Byte::Symbolic(byte)].into(),
+            condition: None,
+        }])
+    }
+}
+
+#[test]
+fn paths_share_the_calls_offered_and_one_paths_calls_differ() {
+    // Two paths meet the first cheat, and each then calls it again.
+    let mut code = splits_around_create_calldata(0);
+    code.truncate(code.len() - Asm::default().ret(1).len());
+    let mut asm = Asm(code);
+    asm.call(SVM, &abi("createCalldata(string)", &[string("X")]));
+    let host = Counting::default();
+    let (_, exploration) = run_with(&asm.ret(1), &host);
+    assert_eq!(exploration.paths.len(), 2);
+    assert_eq!(host.0.get(), 2, "one offer for each call's place on a path");
+    let calls = |path: &Path| -> Vec<Created> { path.state.created().to_vec() };
+    let made: Vec<Vec<Created>> = exploration.paths.iter().map(calls).collect();
+    assert_eq!(made.first(), made.last());
+    let [_, first, second] = made.first().unwrap().as_slice() else {
+        panic!("{made:?}");
+    };
+    assert_ne!(first, second);
+}
+
+/// The next transaction after one that reverted names its calls from the start again, while the
+/// constraints of the reverted one stay: it must not meet its variables.
+#[test]
+fn a_call_after_a_reverted_transaction_is_offered_anew() {
+    let mut code = Asm::default();
+    code.call(SVM, &abi("createCalldata(string)", &[string("X")]))
+        .push(&[0])
+        .push(&[0])
+        .op(0xfd);
+    let host = Counting::default();
+    let mut pool = ExprPool::new();
+    let env = Env {
+        address: TEST,
+        accounts: BTreeMap::new(),
+        ..Env::default()
+    };
+    let start = State::new(&mut pool, &Program::decode(&code.0), &env);
+    let tx = TxInput::new(&env);
+    let mut run = |state: &State| {
+        let exploration = explore_tx(&mut pool, state, &tx, &Config::default(), &host);
+        let [path] = exploration.paths.as_slice() else {
+            panic!("{exploration:?}");
+        };
+        assert!(
+            matches!(path.outcome, Outcome::Halted(Halt::Revert(_))),
+            "{path:?}"
+        );
+        path.state.clone()
+    };
+    let first = run(&start);
+    let second = run(&first.clone().reverted_to(&start));
+    assert_eq!(second.created().len(), 1);
+    assert_ne!(first.created(), second.created());
+}
+
+#[test]
+fn paths_share_the_inputs_they_make_and_one_paths_inputs_differ() {
+    // Two paths make the same two values, the split before them.
+    let mut asm = Asm(splits_around_create_calldata(0));
+    asm.0.truncate(asm.0.len() - Asm::default().ret(1).len());
+    for _ in 0..2 {
+        asm.call(SVM, &abi("createUint256(string)", &[string("x")]));
+    }
+    asm.call(
+        SVM,
+        &abi("createBytes(uint256,string)", &[word(3), string("x")]),
+    );
+    let (_, exploration) = run_with(&asm.ret(1), &Counting::default());
+    let [a, b] = exploration.paths.as_slice() else {
+        panic!("{exploration:?}");
+    };
+    assert_eq!(a.state.created(), b.state.created());
+    let [
+        ..,
+        Created::Var(first),
+        Created::Var(second),
+        Created::Bytes { array, .. },
+    ] = a.state.created()
+    else {
+        panic!("{:?}", a.state.created());
+    };
+    assert_ne!(first, second);
+    assert_ne!(first, array);
+}
+
+#[test]
+fn paths_share_the_calls_execute_from_here_offers() {
+    let mut code = splits_around_create_calldata(0);
+    code.truncate(code.len() - Asm::default().ret(1).len());
+    let mut asm = Asm(code);
+    asm.call(SVM, &abi("executeFromHere()", &[]));
+    let host = Counting::default();
+    let config = Config {
+        reentry_depth: 1,
+        ..Config::default()
+    };
+    run_in(&asm.ret(1), &host, &[], &config);
+    // One for `createCalldata`, whose second time is from inside the callback, and one for the
+    // callback itself.
+    assert_eq!(host.0.get(), 3);
+}
+
+/// Splits on `x`'s top bit, calls `createCalldata`, then splits on `forks` more bits of `x`.
+fn splits_around_create_calldata(forks: u8) -> Vec<u8> {
+    let mut code = Asm::default();
+    code.call(SVM, &abi("createUint256(string)", &[string("x")]))
+        .save(0x40);
+    let split = |code: &mut Asm, bit: u8| {
+        let after = u16::try_from(code.0.len() + 13).unwrap();
+        // PUSH1 1, x >> bit, AND, PUSH2 after, JUMPI, JUMPDEST
+        code.push(&[1])
+            .push(&[0x40])
+            .op(0x51)
+            .push(&[bit])
+            .op(0x1c)
+            .op(0x16)
+            .push_u16(after)
+            .op(0x57)
+            .op(0x5b);
+        assert_eq!(code.0.len(), usize::from(after) + 1);
+    };
+    split(&mut code, 255);
+    code.call(SVM, &abi("createCalldata(string)", &[string("X")]));
+    for bit in 0..forks {
+        split(&mut code, bit);
+    }
+    code.ret(1)
+}
+
+/// Each path's function and the sides of its forks, in the order they ended. `stop` builds
+/// `extra` expressions each time it is asked.
+fn picks_and_sides(code: &[u8], extra: usize) -> Vec<(String, Vec<ExprId>)> {
+    let env = Env {
+        address: TEST,
+        accounts: BTreeMap::new(),
+        ..Env::default()
+    };
+    let config = Config {
+        merge_diamonds: false,
+        ..Config::default()
+    };
+    let mut pool = ExprPool::new();
+    let state = State::new(&mut pool, &Program::decode(code), &env);
+    let exploration = explore_tx_until(
+        &mut pool,
+        &state,
+        &TxInput::new(&env),
+        &config,
+        &Choices,
+        &mut |pool, _| {
+            for _ in 0..extra {
+                pool.fresh_var("stop", Sort::Bool);
+            }
+            false
+        },
+    );
+    (exploration.paths.iter())
+        .map(|path| {
+            let [_, function] = picked(path)[..] else {
+                panic!("{path:?}");
+            };
+            (function.to_owned(), path.state.constraints().to_vec())
+        })
+        .collect()
+}
+
+#[test]
+fn functions_taking_turns_lose_no_path() {
+    let paths = picks_and_sides(&splits_around_create_calldata(11), 0);
+    // Both sides of the split before the call, each function, both sides of each after it.
+    assert_eq!(paths.len(), 2 * 3 * (1 << 11));
+    let distinct: std::collections::BTreeSet<_> = paths.iter().collect();
+    assert_eq!(distinct.len(), paths.len());
+    let functions: Vec<&str> = paths
+        .iter()
+        .map(|(function, _)| function.as_str())
+        .collect();
+    let turns = functions.chunk_by(|a, b| a == b).count();
+    assert!(turns > 3, "{turns} turns");
+}
+
+/// How much `stop` builds depends on when the solvers answer.
+#[test]
+fn what_stop_builds_changes_no_turn() {
+    let code = splits_around_create_calldata(11);
+    let functions = |extra| -> Vec<String> {
+        (picks_and_sides(&code, extra).into_iter())
+            .map(|(function, _)| function)
+            .collect()
+    };
+    assert_eq!(functions(0), functions(3));
 }
 
 #[test]
@@ -1326,8 +1545,8 @@ impl Host for Handler {
             return Err(format!("asked for {target:?}"));
         }
         Ok(vec![CalldataChoice {
-            signature: String::from("hit()"),
-            bytes: vec![ouroboros_evm::Byte::Concrete(0xaa)],
+            signature: "hit()".into(),
+            bytes: vec![ouroboros_evm::Byte::Concrete(0xaa)].into(),
             condition: None,
         }])
     }
@@ -1374,11 +1593,160 @@ fn execute_from_here_returns_at_once_at_the_call_depth_limit() {
             else {
                 panic!("one unbounded reentry, got {:?}", path.state.created());
             };
-            call.as_ref().map(|(signature, _)| signature.as_str())
+            call.as_ref().map(|(signature, _)| &**signature)
         })
         .collect();
     // The path that chose hit() records no call, since none could start.
     assert_eq!(reentries, [None, None]);
+}
+
+/// Offers `executeFromHere` three functions, the second under a condition that never holds.
+struct Handlers;
+
+impl Host for Handlers {
+    fn artifact(&self, _id: &str) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn calldata(
+        &self,
+        pool: &mut ExprPool,
+        _target: &CalldataTarget,
+        _include_view: bool,
+        _prefix: &str,
+    ) -> Result<Vec<CalldataChoice>, String> {
+        let never = pool.bool_const(false);
+        Ok([("a()", None), ("b()", Some(never)), ("c()", None)]
+            .into_iter()
+            .zip(0u8..)
+            .map(|((signature, condition), byte)| CalldataChoice {
+                signature: signature.into(),
+                bytes: vec![ouroboros_evm::Byte::Concrete(byte)].into(),
+                condition,
+            })
+            .collect())
+    }
+}
+
+/// Calls `executeFromHere`, whose call back to the code stops at once.
+fn reentering() -> Vec<u8> {
+    let mut body = Asm::default();
+    let body = body.call(SVM, &abi("executeFromHere()", &[])).ret(1);
+    // CALLER ADDRESS EQ, then JUMPI past the body, to JUMPDEST STOP.
+    let mut code = Asm::default();
+    code.op(0x33).op(0x30).op(0x14);
+    let tail = u16::try_from(code.0.len() + 4 + body.len()).unwrap();
+    code.push(&tail.to_be_bytes()).op(0x57);
+    code.0.extend(body);
+    code.op(0x5b).op(0x00);
+    code.0
+}
+
+#[test]
+fn execute_from_here_runs_each_call_offered_and_then_none() {
+    let (_, exploration) = run_with(&reentering(), &Handlers);
+    let calls: Vec<Option<(&str, &[ouroboros_evm::Byte])>> = exploration
+        .paths
+        .iter()
+        .map(|path| {
+            assert!(
+                matches!(path.outcome, Outcome::Halted(Halt::Return(_))),
+                "{path:?}"
+            );
+            let [
+                Created::Reentry {
+                    call,
+                    bounded: false,
+                },
+            ] = path.state.created()
+            else {
+                panic!("one unbounded reentry, got {:?}", path.state.created());
+            };
+            call.as_ref()
+                .map(|(signature, bytes)| (&**signature, &**bytes))
+        })
+        .collect();
+    let byte = |byte| [ouroboros_evm::Byte::Concrete(byte)];
+    assert_eq!(
+        calls,
+        [
+            Some(("a()", byte(0).as_slice())),
+            Some(("c()", byte(2).as_slice())),
+            None
+        ]
+    );
+}
+
+/// Offers several calls of one function, one under a condition, and one of another.
+struct Overloads;
+
+impl Host for Overloads {
+    fn artifact(&self, _id: &str) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn calldata(
+        &self,
+        pool: &mut ExprPool,
+        _target: &CalldataTarget,
+        _include_view: bool,
+        _prefix: &str,
+    ) -> Result<Vec<CalldataChoice>, String> {
+        let open = pool.fresh_var("open", Sort::Bool);
+        let calls = [
+            ("a()", None),
+            ("a()", None),
+            ("a()", Some(open)),
+            ("a()", None),
+            ("a()", None),
+            ("b()", None),
+        ];
+        Ok((calls.into_iter().zip(0u8..))
+            .map(|((signature, condition), byte)| CalldataChoice {
+                signature: signature.into(),
+                bytes: vec![ouroboros_evm::Byte::Concrete(byte)].into(),
+                condition,
+            })
+            .collect())
+    }
+}
+
+#[test]
+fn paths_of_one_pick_wait_as_if_each_were_its_own() {
+    // The calls in the order their paths ended, and how many paths were left waiting.
+    let run = |hunt| {
+        let config = Config {
+            hunt,
+            ..Config::default()
+        };
+        let (_, exploration) = run_in(&reentering(), &Overloads, &[], &config);
+        let calls: Vec<Option<ouroboros_evm::Byte>> = (exploration.paths.iter())
+            .map(|path| match path.state.created() {
+                [Created::Reentry { call, bounded: _ }] => call.as_ref().map(|(_, bytes)| bytes[0]),
+                other => panic!("one reentry, got {other:?}"),
+            })
+            .collect();
+        (calls, exploration.dropped)
+    };
+    let calls = |bytes: &[Option<u8>]| -> Vec<Option<ouroboros_evm::Byte>> {
+        (bytes.iter())
+            .map(|byte| byte.map(ouroboros_evm::Byte::Concrete))
+            .collect()
+    };
+    let offered = [Some(0), Some(1), Some(2), Some(3), Some(4), Some(5), None];
+    assert_eq!(run(None), (calls(&offered), 0));
+    // By turns the newest, the oldest and the one where fewest were started.
+    let hunted = [Some(0), None, Some(5), Some(1), Some(4), Some(3), Some(2)];
+    assert_eq!(run(Some(u64::MAX)), (calls(&hunted), 0));
+    let mut cut = Vec::new();
+    for most in 3..20 {
+        let (ended, dropped) = run(Some(most));
+        assert_eq!(ended, calls(&hunted)[..ended.len()], "{most} steps");
+        assert_eq!(ended.len() + dropped, hunted.len(), "{most} steps");
+        cut.push(dropped);
+    }
+    cut.dedup();
+    assert_eq!(cut, [5, 4, 3, 2, 1, 0]);
 }
 
 #[test]

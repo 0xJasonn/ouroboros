@@ -76,6 +76,46 @@ contract SignaturesTest is Cheats {
         assert(ecrecover(digest, 55 - v, r, bytes32(N - uint256(s))) == vm.addr(key));
     }
 
+    /// Holds, assuming what the verdict names: nobody signed for this address, so a signature for it is a forgery.
+    function check_no_signature_is_forged(bytes32 digest, uint8 v, bytes32 r, bytes32 s)
+        public
+        pure
+    {
+        assert(ecrecover(digest, v, r, s) != address(0xbeefbeef));
+    }
+
+    /// FAIL: key 7 signed, so its own signature recovers to it from free values.
+    function check_a_signature_can_be_used_again(
+        bytes32 signed,
+        bytes32 digest,
+        uint8 v,
+        bytes32 r,
+        bytes32 s
+    ) public pure {
+        (uint8 v7, bytes32 r7, bytes32 s7) = vm.sign(7, signed);
+        vm.assume(digest == signed && v == v7 && r == r7 && s == s7);
+        assert(ecrecover(digest, v, r, s) != vm.addr(7));
+    }
+
+    /// Never PASS: a signature the run saw recover to an address can be used again.
+    function check_a_concrete_signature_can_be_used_again(uint8 v, bytes32 r, bytes32 s)
+        public
+        pure
+    {
+        (uint8 v7, bytes32 r7, bytes32 s7) = vm.sign(7, keccak256("digest"));
+        address signer = ecrecover(keccak256("digest"), v7, r7, s7);
+        assert(ecrecover(keccak256("digest"), v, r, s) != signer);
+    }
+
+    /// Never PASS: nothing recovered this signature, but the run has it.
+    function check_a_signature_nobody_checked_can_be_used(uint8 v, bytes32 r, bytes32 s)
+        public
+        pure
+    {
+        vm.sign(7, keccak256("unchecked"));
+        assert(ecrecover(keccak256("unchecked"), v, r, s) != vm.addr(7));
+    }
+
     /// `v ^ 1` is 26 or 29, which the precompile rejects.
     function check_flipping_v_by_xor_recovers_nothing(uint256 key, bytes32 digest) public pure {
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(key, digest);

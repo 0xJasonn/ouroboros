@@ -106,7 +106,12 @@ impl ExprPool {
             Node::Slt(a, b) => self.slt(mapped(a), mapped(b))?,
             Node::BvNot(a) => self.bv_not(mapped(a))?,
             Node::Clz(a) => self.clz(mapped(a))?,
-            Node::Bin(op, a, b) => self.bin(op, mapped(a), mapped(b))?,
+            // The address of the account a create makes is one for every salt, so it is one here
+            // too: a plain word in its place could be any account's address.
+            Node::Bin(op, a, b) => match self.created_from(id).map(&mapped) {
+                Some(hash) if self.is_symbolic_hash(hash) => self.created_address(hash)?,
+                Some(_) | None => self.bin(op, mapped(a), mapped(b))?,
+            },
             Node::AddMod(a, b, n) => self.addmod(mapped(a), mapped(b), mapped(n))?,
             Node::MulMod(a, b, n) => self.mulmod(mapped(a), mapped(b), mapped(n))?,
             Node::MulHigh(a, b) => self.mul_high(mapped(a), mapped(b))?,

@@ -1,0 +1,12 @@
+# A project on Shanghai, before `MCOPY`: solc copies `bytes` with a loop, in the shape its
+# optimizer gives most deployed contracts.
+[profile.default]
+# The tests' expected states and gas follow the bytecode, which changes with each solc
+# release: unpinned, forge would build with the newest installed.
+solc_version = "0.8.37"
+src = "test"
+test = "test"
+out = "out"
+libs = []
+evm_version = "shanghai"
+optimizer = true

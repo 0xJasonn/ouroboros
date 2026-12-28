@@ -305,6 +305,7 @@ impl Machine {
             callvalue: Word::Concrete(U256::ZERO),
             calldata: CallInput::from_bytes(calldata),
             is_static: false,
+            most_gas: None,
         };
         self.suspended = Some(Rc::new(Suspended {
             expected_revert: self.expected_revert.take(),

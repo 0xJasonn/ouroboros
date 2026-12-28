@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use alloy_primitives::{Address, B256, Bytes, U256, address, hex};
+use alloy_primitives::{Address, B256, Bytes, U256, address, hex, keccak256};
 use ouroboros_evm::forge_env::SVM;
 use ouroboros_evm::{
     Byte, Calldata, Config, Env, Halt, Host, InitialStorage, Input, MemSize, Outcome, Program,
@@ -31,6 +31,13 @@ const WHALE: Address = address!("0x00000000000000000000000000000000000000cc");
 /// there.
 const VAULT_CODE: &[u8] = &hex!("366040146013576000355460005260206000f35b6020356000355500");
 
+/// A contract only the fork has, with a whitelist.
+const GATE: Address = address!("0x00000000000000000000000000000000000000dd");
+
+/// Returns `mapping(address => bool)` slot 2 at the address left-aligned in
+/// `calldata[0..32]`.
+const GATE_CODE: &[u8] = &hex!("5f3560601c5f52600260205260405f20545f5260205ff3");
+
 struct ForkHost(Arc<Fork>);
 
 impl Host for ForkHost {
@@ -47,9 +54,21 @@ impl Host for ForkHost {
     }
 }
 
+/// Slot 2's entry of a mapping at `account`.
+fn entry(account: Address) -> U256 {
+    let input = [account.into_word(), B256::with_last_byte(2)].concat();
+    U256::from_be_bytes(keccak256(input).0)
+}
+
 /// A fork with the vault, its slots 0 (7), 1 (9) and 2 (0), and the whale; slot 3 isn't on
 /// it, so fetching it fails.
 fn fork() -> Arc<Fork> {
+    fork_with(None)
+}
+
+/// [`fork`] with the gate too, whose whitelist holds `listed` for the vault and 0 for the
+/// other accounts.
+fn fork_with(listed: Option<u8>) -> Arc<Fork> {
     let block = BlockEnv {
         chain_id: 1,
         number: 100,
@@ -69,11 +88,20 @@ fn fork() -> Arc<Fork> {
         nonce: 4,
         ..Remote::default()
     };
+    let gate = Remote {
+        code: Bytes::from_static(GATE_CODE),
+        nonce: 1,
+        ..Remote::default()
+    };
     let slots = [(0u8, 7u8), (1, 9), (2, 0)].map(|(k, v)| ((VAULT, U256::from(k)), U256::from(v)));
+    let whitelist = listed.into_iter().flat_map(|listed| {
+        [(LOCAL, 0), (VAULT, listed), (GATE, 0)]
+            .map(|(account, flag)| ((GATE, entry(account)), U256::from(flag)))
+    });
     Arc::new(Fork::offline(
         block,
-        [(VAULT, vault), (WHALE, whale)],
-        slots,
+        [(VAULT, vault), (WHALE, whale), (GATE, gate)],
+        slots.into_iter().chain(whitelist),
     ))
 }
 
@@ -85,10 +113,15 @@ fn mstore(offset: u8, value: u8) -> Vec<u8> {
 /// A call to the vault with the first `size` bytes of memory as calldata, its 32-byte
 /// answer written over memory's first word.
 fn call_vault(size: u8) -> Vec<u8> {
+    call(VAULT, size)
+}
+
+/// [`call_vault`] to `callee`.
+fn call(callee: Address, size: u8) -> Vec<u8> {
     let mut code = vec![
         0x60, 0x20, 0x60, 0x00, 0x60, size, 0x60, 0x00, 0x60, 0x00, 0x73,
     ];
-    code.extend_from_slice(VAULT.as_slice());
+    code.extend_from_slice(callee.as_slice());
     // GAS CALL POP
     code.extend_from_slice(&[0x5a, 0xf1, 0x50]);
     code
@@ -102,6 +135,10 @@ fn run(code: &[u8], calldata: Calldata) -> Vec<Outcome> {
 }
 
 fn run_in(pool: &mut ExprPool, code: &[u8], calldata: Calldata) -> Vec<Outcome> {
+    run_on(pool, fork(), code, calldata)
+}
+
+fn run_on(pool: &mut ExprPool, fork: Arc<Fork>, code: &[u8], calldata: Calldata) -> Vec<Outcome> {
     let env = Env {
         address: LOCAL,
         caller: Input::Concrete(address!("0x00000000000000000000000000000000000000ca")),
@@ -113,7 +150,7 @@ fn run_in(pool: &mut ExprPool, code: &[u8], calldata: Calldata) -> Vec<Outcome> 
         ..Env::default()
     };
     let state = State::new(pool, &Program::decode(code), &env);
-    let host = ForkHost(fork());
+    let host = ForkHost(fork);
     let exploration = explore_tx(pool, &state, &TxInput::new(&env), &Config::default(), &host);
     exploration
         .paths
@@ -197,6 +234,50 @@ fn a_symbolic_key_over_a_fork_account_reads_its_unfetched_slots() {
         "{outcomes:?}"
     );
     assert!(outcomes.iter().any(reads_unfetched), "{outcomes:?}");
+}
+
+/// Whether a path of a caller with symbolic calldata gets past the gate as the vault, on a
+/// fork whose whitelist holds `listed` for it, and that no path is stuck.
+fn vault_passes(listed: Option<u8>) -> bool {
+    // PUSH20 VAULT EXTCODESIZE POP makes the path know the vault; then the gate is asked
+    // about the address in the calldata: PUSH0 CALLDATALOAD PUSH0 MSTORE.
+    let mut code = vec![0x73];
+    code.extend_from_slice(VAULT.as_slice());
+    code.extend_from_slice(&[0x3b, 0x50, 0x5f, 0x35, 0x5f, 0x52]);
+    code.extend_from_slice(&call(GATE, 32));
+    // INVALID if the answer isn't zero and the address is the vault's: PUSH0 MLOAD ISZERO
+    // ISZERO, PUSH0 CALLDATALOAD PUSH1 96 SHR PUSH20 VAULT EQ, AND, JUMPI over a STOP.
+    code.extend_from_slice(&[0x5f, 0x51, 0x15, 0x15, 0x5f, 0x35, 0x60, 0x60, 0x1c, 0x73]);
+    code.extend_from_slice(VAULT.as_slice());
+    let target = u8::try_from(code.len() + 6).unwrap();
+    code.extend_from_slice(&[0x14, 0x16, 0x60, target, 0x57, 0x00, 0x5b, 0xfe]);
+    let outcomes = run_on(
+        &mut ExprPool::new(),
+        fork_with(listed),
+        &code,
+        Calldata::Symbolic {
+            max_size: MemSize::new(32),
+        },
+    );
+    assert!(
+        outcomes.iter().all(|o| !matches!(o, Outcome::Stuck(_))),
+        "{outcomes:?}"
+    );
+    outcomes
+        .iter()
+        .any(|o| !matches!(o, Outcome::Halted(Halt::Stop)))
+}
+
+#[test]
+fn a_known_accounts_flag_is_the_chains_at_a_symbolic_key() {
+    assert!(!vault_passes(Some(0)));
+    assert!(vault_passes(Some(1)));
+}
+
+#[test]
+fn a_flag_that_cant_be_fetched_or_a_larger_value_stays_unknown() {
+    assert!(vault_passes(None));
+    assert!(vault_passes(Some(2)));
 }
 
 #[test]

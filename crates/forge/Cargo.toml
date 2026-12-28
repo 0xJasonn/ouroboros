@@ -59,6 +59,8 @@ ureq = "3.6.0"
 # allocator and peaked 23% lower (A/B, 2026-11-07). The crate doesn't build for MSVC, so Unix only.
 [target.'cfg(unix)'.dependencies]
 tikv-jemallocator = "0.8.0"
+# Its own counts of what a thread holds, by which a hunt's round ends before the memory does.
+tikv-jemalloc-ctl = "0.8.0"
 
 [dev-dependencies]
 # The fixture tests replay every counterexample on evm2, the interpreter forge runs, beside the

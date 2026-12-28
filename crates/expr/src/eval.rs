@@ -178,6 +178,16 @@ impl Model {
         self.vars.remove(&var);
     }
 
+    /// Drops `fun`'s entry at `args`, so the model gives it no value there.
+    pub fn undefine(&mut self, fun: FunId, args: &[Value]) {
+        if let Some(table) = self.funs.get_mut(&fun) {
+            table.remove(args);
+            if table.is_empty() {
+                self.funs.remove(&fun);
+            }
+        }
+    }
+
     /// `fun`'s value at `args`, if this model gives it one.
     pub fn entry(&self, fun: FunId, args: &[Value]) -> Option<&Value> {
         self.funs.get(&fun)?.get(args)

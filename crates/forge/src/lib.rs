@@ -11,6 +11,7 @@ pub mod etherscan;
 pub mod fuzz;
 pub mod harness;
 pub mod layout;
+pub mod memory;
 pub mod missed;
 pub mod natspec;
 pub mod progress;

@@ -330,6 +330,8 @@ struct Args {
     build: bool,
     /// `--loop` and `--solver-timeout`, when given.
     options: Overrides,
+    /// `--hunt`.
+    hunt: Option<Duration>,
     solver_threads: Option<usize>,
     solver_memory: SolverMemory,
     /// Raced against Bitwuzla.
@@ -496,6 +498,9 @@ struct RunArgs {
     /// Take whichever failure the solvers confirm first; it may differ between runs.
     #[arg(long, help_heading = "Invariants")]
     early_exit_fastest: bool,
+    /// Search for a failure this many seconds, leaving paths out: proves nothing [default: 600].
+    #[arg(long, value_name = "S", num_args = 0..=1, default_missing_value = "600", value_parser = clap::value_parser!(u64).range(1..), help_heading = "Invariants")]
+    hunt: Option<u64>,
     /// Keep apart the states one call leaves that hold the same expressions.
     #[arg(long, help_heading = "Invariants")]
     no_merge_siblings: bool,
@@ -944,6 +949,7 @@ impl RunArgs {
             match_test: self.match_test,
             build: !self.no_build,
             options,
+            hunt: self.hunt.map(Duration::from_secs),
             solver_threads: self.solver_threads,
             solver_memory: self.solver_memory.unwrap_or(SolverMemory::Default),
             solver_race: self
@@ -970,19 +976,8 @@ impl RunArgs {
     }
 }
 
-/// The machine's memory in MB, from Linux's `/proc/meminfo`.
-fn machine_memory_mb() -> Option<u64> {
-    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let kb: u64 = info
-        .lines()
-        .find_map(|line| line.strip_prefix("MemTotal:"))?
-        .trim()
-        .strip_suffix("kB")?
-        .trim()
-        .parse()
-        .ok()?;
-    Some(kb / 1024)
-}
+/// How many searches a hunt runs at once at most, each with solvers and memory of its own.
+const HUNT_WORKERS: usize = 4;
 
 /// Half the machine's memory shared among `threads` processes, since each one's address
 /// space is capped at twice its limit.
@@ -1016,12 +1011,14 @@ fn build(root: &PathBuf) -> Result<(), String> {
 
 /// Whether the run still exits 0 after `verdict`. A BOUNDED test holds within the limits
 /// it lists, which the user chose not to count as a failure, and a fuzzed NO_FAILURE only
-/// in the calls made; the summary line counts both.
+/// in the calls made, as a hunt's NOT_FOUND does in the paths it followed; the summary line
+/// counts all three.
 fn passed(verdict: &Verdict) -> bool {
     match verdict {
         Verdict::Pass { .. }
         | Verdict::Bounded { .. }
         | Verdict::NoFailure { .. }
+        | Verdict::NotFound { .. }
         | Verdict::Max { .. }
         | Verdict::Rounding { .. } => true,
         Verdict::Fail { .. }
@@ -1034,27 +1031,28 @@ fn passed(verdict: &Verdict) -> bool {
     }
 }
 
-/// The last line when any result was BOUNDED or NO_FAILURE, so that an exit of 0 shows
+/// The last line when any result was BOUNDED, NO_FAILURE or NOT_FOUND, so that an exit of 0 shows
 /// what it rests on.
 fn summary(verdicts: &[Verdict]) -> Option<String> {
     let count =
         |kind: fn(&Verdict) -> bool| verdicts.iter().filter(|verdict| kind(verdict)).count();
     let bounded = count(|verdict| matches!(verdict, Verdict::Bounded { .. }));
     let fuzzed = count(|verdict| matches!(verdict, Verdict::NoFailure { .. }));
+    let hunted = count(|verdict| matches!(verdict, Verdict::NotFound { .. }));
     let total = verdicts.len();
-    match (bounded, fuzzed) {
-        (0, 0) => None,
-        (bounded, 0) => Some(format!(
-            "{bounded} of {total} results BOUNDED: each holds only within the limits it lists"
-        )),
-        (0, fuzzed) => Some(format!(
-            "{fuzzed} of {total} results NO_FAILURE: fuzzed, not proved"
-        )),
-        (bounded, fuzzed) => Some(format!(
-            "{bounded} of {total} results BOUNDED, each holding only within the limits it \
-             lists, and {fuzzed} NO_FAILURE: fuzzed, not proved"
-        )),
-    }
+    let parts: Vec<String> = [
+        (
+            bounded,
+            "BOUNDED: each holds only within the limits it lists",
+        ),
+        (fuzzed, "NO_FAILURE: fuzzed, not proved"),
+        (hunted, "NOT_FOUND: hunted, not proved"),
+    ]
+    .into_iter()
+    .filter(|&(count, _)| count > 0)
+    .map(|(count, means)| format!("{count} of {total} results {means}"))
+    .collect();
+    (!parts.is_empty()).then(|| parts.join("; "))
 }
 
 fn run() -> Result<bool, String> {
@@ -1098,8 +1096,9 @@ fn run() -> Result<bool, String> {
             .map_or(1, |cpus| cpus.get().saturating_sub(1))
             .max(1)
     });
+    let machine_mb = ouroboros_forge::memory::machine_mb();
     let memory = match args.solver_memory {
-        SolverMemory::Default => Some(default_solver_memory_mb(machine_memory_mb(), threads)),
+        SolverMemory::Default => Some(default_solver_memory_mb(machine_mb, threads)),
         SolverMemory::Unlimited => None,
         SolverMemory::Mb(mb) => Some(mb),
     };
@@ -1114,8 +1113,14 @@ fn run() -> Result<bool, String> {
         .iter()
         .map(|&kind| (kind, PathBuf::from(kind.program())))
         .collect();
+    let hunt_workers = std::thread::available_parallelism()
+        .map_or(1, |cpus| (cpus.get() / 2).clamp(1, HUNT_WORKERS));
     let defaults = Options::default();
     let options = Options {
+        hunt: args.hunt,
+        hunt_workers,
+        // The half the solvers don't have.
+        hunt_memory: machine_mb.map_or(u64::MAX, |mb| (mb << 20) / 2),
         solver: defaults
             .solver
             .with_memory_limit_mb(memory)
@@ -1878,6 +1883,17 @@ mod tests {
         assert_eq!(
             summary(&verdicts).as_deref(),
             Some("2 of 5 results BOUNDED: each holds only within the limits it lists")
+        );
+        let hunted = Verdict::NotFound {
+            rounds: 3,
+            left: String::new(),
+        };
+        assert_eq!(
+            summary(&[hunted, bounded(vec![Limit::Depth(2)])]).as_deref(),
+            Some(
+                "1 of 2 results BOUNDED: each holds only within the limits it lists; \
+                 1 of 2 results NOT_FOUND: hunted, not proved"
+            )
         );
     }
 }

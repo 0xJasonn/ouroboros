@@ -1104,7 +1104,7 @@ impl World {
     }
 
     /// Whether an account is at `address`: one that exists empty counts, which only tells
-    /// before EIP-161, and one a transaction's end deleted doesn't ([`World::gone`]).
+    /// before EIP-161, and one a transaction's end deleted doesn't (`World::gone`).
     pub fn exists(&self, address: Address) -> bool {
         self.find(address)
             .is_some_and(|id| !self.gone.contains(&id))

@@ -38,5 +38,5 @@ pub use pool::{
     ACCOUNT_ID_PREFIX, ExprPool, FunDecl, HASH_FLOOR, Interpretation, PoolId, Positions, Signing,
     SortError,
 };
-pub use slots::slot_inputs;
+pub use slots::{selector_key, slot_inputs};
 pub use sort::{Sort, Width};

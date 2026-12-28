@@ -100,6 +100,35 @@ pub enum Interpretation {
     },
 }
 
+/// Whose signatures a run has seen, any of which it may use again, and whether a query
+/// assumed that nobody else signed.
+#[derive(Clone, Debug, Default)]
+pub struct Signers {
+    known: FxHashSet<U256>,
+    /// Whether a symbolic key signed, whose address may be any.
+    any: bool,
+    assumed: bool,
+}
+
+impl Signers {
+    /// Whether the run has a signature that may recover to `address`: one a known key
+    /// made, whatever it signed, or a concrete one it recovered the address from.
+    pub fn may_be(&self, address: U256) -> bool {
+        self.any || self.known.contains(&address)
+    }
+
+    /// Records that a query took the signature of an address nobody signed for as a
+    /// forgery.
+    pub fn assume(&mut self) {
+        self.assumed = true;
+    }
+
+    /// Whether [`Signers::assume`] was called.
+    pub fn assumed(&self) -> bool {
+        self.assumed
+    }
+}
+
 /// Result of a local simplification rule.
 #[derive(Clone, Copy)]
 enum Folded {
@@ -185,7 +214,7 @@ pub struct ExprPool {
     arguments: FxHashSet<ExprId>,
     /// The inputs of the hashes [`ExprPool::keccak_bytes`] computed, the empty input's,
     /// and those of the slot numbers below [`KNOWN_SLOTS`], which solc folds into
-    /// literals for dynamic arrays. Ordered, so a hash plus an offset finds its hash.
+    /// literals for dynamic arrays, and of [`PROXY_SLOTS`]. Ordered, so a hash plus an offset finds its hash.
     preimages: BTreeMap<U256, Vec<u8>>,
     /// Each hash in `preimages` by its low 160 bits, the address a contract derives from
     /// it, which is all that may reach a query once `setUp` has stored it.
@@ -195,9 +224,12 @@ pub struct ExprPool {
     /// Each signature [`ExprPool::vm_sign`] computed from a concrete key and digest, by
     /// its `r`.
     signatures: FxHashMap<U256, Signing>,
+    signers: Signers,
+    /// The hashes [`ExprPool::guess_keccak`] alone computed.
+    guessed_hashes: FxHashSet<U256>,
     /// Each address [`ExprPool::created_address`] made, with its hash, in the order made.
     created: Vec<(ExprId, ExprId)>,
-    created_set: FxHashSet<ExprId>,
+    created_hash: FxHashMap<ExprId, ExprId>,
     /// What [`ExprPool::precompile`] computed from concrete bytes, by precompile, part and
     /// input, so final queries can give an application at an equal input the same value.
     precompiled: BTreeMap<(u16, precompile::Part, Vec<u8>), U256>,
@@ -207,6 +239,8 @@ pub struct ExprPool {
     /// The literals [`ExprPool::storage_key`] searches for folded slots, until a storage
     /// key needs it; empty once searched.
     slot_literals: Vec<U256>,
+    /// [`ExprPool::selector_keys`].
+    selector_keys: Vec<U256>,
 }
 
 /// A signature the pool computed, with what it signed.
@@ -268,19 +302,39 @@ impl Default for ExprPool {
             by_address: FxHashMap::default(),
             keys: FxHashMap::default(),
             signatures: FxHashMap::default(),
+            signers: Signers::default(),
+            guessed_hashes: FxHashSet::default(),
             created: Vec::new(),
-            created_set: FxHashSet::default(),
+            created_hash: FxHashMap::default(),
             precompiled: BTreeMap::new(),
             chosen_preimages: false,
             slot_literals: Vec::new(),
+            selector_keys: Vec::new(),
         };
         for slot in 0..KNOWN_SLOTS {
             pool.keccak_bytes(&U256::from(slot).to_be_bytes::<32>());
+        }
+        for name in PROXY_SLOTS {
+            pool.keccak_bytes(name.as_bytes());
         }
         pool.keccak_bytes(&[]);
         pool
     }
 }
+
+/// The names whose hashes, or the numbers just below them, are where proxies keep their
+/// implementation and admin: OpenZeppelin's before EIP-1967 (USDC's), EIP-1967's and
+/// EIP-1822's. solc folds the hash, so a deployed proxy's code doesn't hold the name, and
+/// without it a write to a mapping's entry at a symbolic key might replace the implementation.
+const PROXY_SLOTS: [&str; 7] = [
+    "org.zeppelinos.proxy.implementation",
+    "org.zeppelinos.proxy.admin",
+    "eip1967.proxy.implementation",
+    "eip1967.proxy.admin",
+    "eip1967.proxy.beacon",
+    "eip1967.proxy.rollback",
+    "PROXIABLE",
+];
 
 /// The low 160 bits, an address's.
 fn address_mask() -> U256 {
@@ -1180,8 +1234,21 @@ impl ExprPool {
     /// input, or it can't tell a symbolic hash equal to it from one that isn't.
     pub fn keccak_bytes(&mut self, bytes: &[u8]) -> U256 {
         let hash = U256::from_be_bytes(alloy_primitives::keccak256(bytes).0);
+        self.guessed_hashes.remove(&hash);
         self.preimages.entry(hash).or_insert_with(|| bytes.to_vec());
         self.by_address.entry(hash & address_mask()).or_insert(hash);
+        hash
+    }
+
+    /// As [`ExprPool::keccak_bytes`], for an input the engine made up rather than the
+    /// program: [`ExprPool::keccaks_of_len`] leaves it out unless the program hashes it too,
+    /// or one round of guesses would be the next one's candidates.
+    pub fn guess_keccak(&mut self, bytes: &[u8]) -> U256 {
+        let hash = U256::from_be_bytes(alloy_primitives::keccak256(bytes).0);
+        if !self.preimages.contains_key(&hash) {
+            self.keccak_bytes(bytes);
+            self.guessed_hashes.insert(hash);
+        }
         hash
     }
 
@@ -1205,12 +1272,32 @@ impl ExprPool {
         self.preimages.get(&hash).map(Vec::as_slice)
     }
 
+    /// The known hashes of inputs of `len` bytes the program hashed, ascending.
+    pub fn keccaks_of_len(&self, len: usize) -> impl Iterator<Item = U256> {
+        self.preimages
+            .iter()
+            .filter(move |(hash, input)| input.len() == len && !self.guessed_hashes.contains(*hash))
+            .map(|(&hash, _)| hash)
+    }
+
     /// Searches `literals` for slots solc folded into constants ([`crate::slot_inputs`]) when
     /// [`ExprPool::storage_key`] first meets a key no known input hashes to, rather than now:
     /// the search hashes hundreds of thousands of candidates, and most tests never use such
     /// a key. Replaces literals given before that weren't searched.
     pub fn search_slots_later(&mut self, literals: Vec<U256>) {
+        self.selector_keys = literals
+            .iter()
+            .copied()
+            .filter_map(crate::selector_key)
+            .take(crate::slots::SELECTOR_KEYS)
+            .collect();
         self.slot_literals = literals;
+    }
+
+    /// The `bytes4` mapping keys among the literals [`ExprPool::search_slots_later`] was
+    /// last given: the selectors a program's sources and code name.
+    pub fn selector_keys(&self) -> &[U256] {
+        &self.selector_keys
     }
 
     /// A concrete storage key about to be read or written. If it may be a hash no known
@@ -1290,10 +1377,22 @@ impl ExprPool {
     pub fn created_address(&mut self, hash: ExprId) -> Result<ExprId, SortError> {
         let mask = self.word((U256::from(1u8) << 160usize) - U256::from(1u8));
         let address = self.bin(BinOp::And, hash, mask)?;
-        if self.const_value(address).is_none() && self.created_set.insert(address) {
+        if self.const_value(address).is_none() && self.created_hash.insert(address, hash).is_none()
+        {
             self.created.push((address, hash));
         }
         Ok(address)
+    }
+
+    /// The hash the created address `address` was made from, if it is one.
+    pub(crate) fn created_from(&self, address: ExprId) -> Option<ExprId> {
+        self.created_hash.get(&address).copied()
+    }
+
+    /// Whether `id` is a hash the pool couldn't compute.
+    pub(crate) fn is_symbolic_hash(&self, id: ExprId) -> bool {
+        matches!(*self.node(id), Node::Apply { fun, args: _ }
+            if self.fun(fun).interpretation == Some(Interpretation::Keccak))
     }
 
     /// Each address [`ExprPool::created_address`] made, with its hash.
@@ -1310,6 +1409,14 @@ impl ExprPool {
     /// private key: constants if both are, which the pool then remembers for
     /// [`ExprPool::signing`].
     pub fn vm_sign(&mut self, key: ExprId, digest: ExprId) -> Result<[ExprId; 3], SortError> {
+        match self.const_value(key).map(crypto::address) {
+            Some(Some(signer)) => {
+                self.signers.known.insert(signer);
+            }
+            // No key: nothing it gives is a signature.
+            Some(None) => {}
+            None => self.signers.any = true,
+        }
         if let (Some(key_value), Some(digest_value)) =
             (self.const_value(key), self.const_value(digest))
             && let Some(signed) = crypto::sign(key_value, digest_value)
@@ -1353,7 +1460,9 @@ impl ExprPool {
     ) -> Result<ExprId, SortError> {
         let values = [digest, v, r, s].map(|arg| self.const_value(arg));
         if let [Some(digest), Some(v), Some(r), Some(s)] = values {
-            return Ok(self.word(crypto::recover(digest, v, r, s)));
+            let signer = crypto::recover(digest, v, r, s);
+            self.signers.known.insert(signer);
+            return Ok(self.word(signer));
         }
         let [_, v_value, r_value, s_value] = values;
         let parity = |v: U256| v == U256::from(27u8) || v == U256::from(28u8);
@@ -1366,6 +1475,17 @@ impl ExprPool {
         }
         let fun = self.crypto_fun("ecrecover", 4, Width::ADDRESS, Interpretation::EcRecover)?;
         self.address_word(fun, &[digest, v, r, s])
+    }
+
+    /// Whose signatures the run has seen.
+    pub fn signers(&self) -> &Signers {
+        &self.signers
+    }
+
+    /// As [`ExprPool::signers`], to record an assumption, or to take one test's signers
+    /// back out before the next.
+    pub fn signers_mut(&mut self) -> &mut Signers {
+        &mut self.signers
     }
 
     pub fn apply(&mut self, fun: FunId, args: &[ExprId]) -> Result<ExprId, SortError> {
@@ -1633,8 +1753,9 @@ impl ExprPool {
         if let Some(same) = self.hashes_eq(a, b)? {
             return Ok(same);
         }
-        let created_constant =
-            |x: ExprId, y: ExprId| self.created_set.contains(&x) && self.const_value(y).is_some();
+        let created_constant = |x: ExprId, y: ExprId| {
+            self.created_hash.contains_key(&x) && self.const_value(y).is_some()
+        };
         if created_constant(a, b) || created_constant(b, a) {
             return Ok(self.bool_const(false));
         }
@@ -1695,6 +1816,11 @@ impl ExprPool {
     /// one, such as a selector, can be brute-forced and is left alone.
     pub fn allow_chosen_preimages(&mut self) {
         self.chosen_preimages = true;
+    }
+
+    /// Whether [`ExprPool::allow_chosen_preimages`] was called.
+    pub fn chosen_preimages(&self) -> bool {
+        self.chosen_preimages
     }
 
     /// `a == b` as the program tests it, with an EVM `EQ` or `ISZERO`: [`ExprPool::eq`],
@@ -3480,7 +3606,7 @@ impl ExprPool {
                     // A created address is no constant, as for `eq`.
                     let apart = match (target, self.const_value(*stored)) {
                         (Some(target), Some(stored)) => target != stored,
-                        (None, Some(_)) => self.created_set.contains(&index),
+                        (None, Some(_)) => self.created_hash.contains_key(&index),
                         (Some(_) | None, None) => false,
                     };
                     if apart {

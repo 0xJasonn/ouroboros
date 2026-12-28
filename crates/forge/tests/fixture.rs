@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use alloy_primitives::{Address, U256, address};
 use ouroboros_evm::forge_env::StartBlock;
@@ -2147,6 +2148,19 @@ fn signatures_follow_forge_and_the_precompile() {
             verdict(&results, test)
         );
     }
+    let forged = "check_no_signature_is_forged(bytes32,uint8,bytes32,bytes32)";
+    let Verdict::Bounded { limits, .. } = verdict(&results, forged) else {
+        panic!("{results:?}");
+    };
+    assert_eq!(limits, &[Limit::Forgery]);
+    let unchecked = "check_a_signature_nobody_checked_can_be_used(uint8,bytes32,bytes32)";
+    assert!(
+        !matches!(
+            verdict(&results, unchecked),
+            Verdict::Pass { .. } | Verdict::Bounded { .. }
+        ),
+        "{results:?}"
+    );
     let fails = |test: &str| {
         let Verdict::Fail { counterexample } = verdict(&results, test) else {
             panic!("{test} fails, confirmed by evm2: {results:?}");
@@ -2168,6 +2182,12 @@ fn signatures_follow_forge_and_the_precompile() {
     assert!(key >= ouroboros_expr::crypto::SECP256K1_ORDER, "{key}");
     fails("check_flipping_v_by_xor_fails(uint256,bytes32)");
     fails("check_some_signature_is_invalid(bytes32,uint256,bytes32,bytes32)");
+    fails("check_a_signature_can_be_used_again(bytes32,bytes32,uint8,bytes32,bytes32)");
+    let again = verdict(
+        &results,
+        "check_a_concrete_signature_can_be_used_again(uint8,bytes32,bytes32)",
+    );
+    assert!(!matches!(again, Verdict::Pass { .. }), "{again:?}");
 }
 
 #[test]
@@ -3440,7 +3460,8 @@ fn invariants_follow_forge() {
             | Verdict::Max { .. }
             | Verdict::Rounding { .. }
             | Verdict::Error(_)
-            | Verdict::NoFailure { .. } => panic!("{contract} {signature}: {verdict:?}"),
+            | Verdict::NoFailure { .. }
+            | Verdict::NotFound { .. } => panic!("{contract} {signature}: {verdict:?}"),
         };
         (limits, states.to_vec())
     };
@@ -4327,7 +4348,7 @@ impl Watchdog {
     fn new(seconds: u64) -> Self {
         let (done, wait) = std::sync::mpsc::channel::<()>();
         std::thread::spawn(move || {
-            if wait.recv_timeout(std::time::Duration::from_secs(seconds))
+            if wait.recv_timeout(Duration::from_secs(seconds))
                 == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
             {
                 #[expect(clippy::print_stderr, reason = "abort says nothing about why")]
@@ -4377,7 +4398,8 @@ fn solving_ahead_changes_no_result() {
         // A refinement's query pins values from the model before it, so nothing could
         // have prefetched it: compared on a solver of its own, outside the lookups below.
         // UserProxyIdTest's CREATE2 address is refined the same way, OdosTest's
-        // precompile outputs, and PreimageTest's truncated hash. HashSizeTest's sizes ask
+        // precompile outputs, PreimageTest's truncated hash, and SignaturesTest's signatures
+        // used again. HashSizeTest's sizes ask
         // for a model of the path when they split, which nothing prefetches either.
         // SymbolicCreatorTest's sender may be forge's library deployer, an account with a
         // balance, and the address it creates at is refined too. StorageAliasTest's
@@ -4390,17 +4412,19 @@ fn solving_ahead_changes_no_result() {
             || artifact.name == "SymbolicCreatorTest"
             || artifact.name == "OdosTest"
             || artifact.name == "PreimageTest"
+            || artifact.name == "SignaturesTest"
             || artifact.name == "HashSizeTest"
         {
             assert_eq!(run(&with_threads(3)), run(&serial), "{}", artifact.name);
             continue;
         }
         assert_eq!(run(&ahead), run(&serial), "{}", artifact.name);
+        // Every query the judging asked about was one prefetched by the same builder: a miss
+        // would mean the two built different text, which loses the speedup but no result.
+        let lookups = ahead.solver.lookups();
+        assert_eq!(lookups.missed, 0, "{}: {lookups:?}", artifact.name);
     }
-    // Every query the judging asked about was one prefetched by the same builder: a miss
-    // would mean the two built different text, which loses the speedup but no result.
     let lookups = ahead.solver.lookups();
-    assert_eq!(lookups.missed, 0, "{lookups:?}");
     assert!(lookups.answered > 0, "{lookups:?}");
 }
 
@@ -6897,6 +6921,162 @@ fn a_symbolic_call_never_reenters_the_tests() {
 }
 
 #[test]
+fn an_invariant_target_cannot_reenter_the_tests() {
+    let results = run_fixture("basic", "HarnessReentryInvariantTest");
+    let Verdict::Bounded { limits, .. } = verdict(&results, "invariant_holds()") else {
+        panic!("{results:?}");
+    };
+    assert!(
+        limits
+            .iter()
+            .any(|limit| matches!(limit, Limit::HarnessReentry(_))),
+        "{limits:?}"
+    );
+}
+
+#[test]
+fn a_guess_left_for_last_takes_turns_with_a_search_that_goes_on() {
+    let mut options = Options::default();
+    options.config.path_limit = 4096;
+    options.config.loop_bound = None;
+    let results = run_fixture_with("basic", "LateGuessTest", "LateGuessTest", &options);
+    for test in [
+        "check_smuggled_bytes_are_reached()",
+        "check_another_value_of_a_large_operand(uint256,uint256)",
+    ] {
+        assert!(
+            matches!(verdict(&results, test), Verdict::Fail { .. }),
+            "{test}: {:?}",
+            verdict(&results, test)
+        );
+    }
+}
+
+#[test]
+fn a_function_whose_paths_go_on_leaves_the_others_their_turns() {
+    let mut options = Options::default();
+    options.config.path_limit = 8192;
+    options.config.loop_bound = None;
+    let contract = "FairFunctionsTest";
+    let results = run_fixture_with("basic", contract, contract, &options);
+    for test in [
+        "check_no_function_breaks_it()",
+        "check_no_raw_call_breaks_it()",
+    ] {
+        assert!(
+            matches!(verdict(&results, test), Verdict::Fail { .. }),
+            "{test}: {results:?}"
+        );
+    }
+}
+
+#[test]
+fn a_callee_has_no_more_gas_than_its_call_names() {
+    let results = run_fixture("basic", "NamedGasTest");
+    for (test, passes) in [
+        ("check_a_direct_transfer_leaves_little(uint64)", true),
+        ("check_a_transfer_leaves_little(uint64)", true),
+        ("check_a_symbolic_amount_bounds(uint32)", true),
+        ("check_the_least_gas_named_bounds()", true),
+        ("check_a_constructor_has_no_more()", true),
+        ("check_the_stipend_is_left(uint64)", false),
+        ("check_a_call_leaves_more(uint64)", false),
+        ("check_named_gas_is_not_all(uint64)", false),
+    ] {
+        let verdict = verdict(&results, test);
+        let expected = if passes {
+            matches!(verdict, Verdict::Pass { .. } | Verdict::Bounded { .. })
+        } else {
+            matches!(verdict, Verdict::Fail { .. })
+        };
+        assert!(expected, "{test}: {results:?}");
+    }
+}
+
+#[test]
+fn a_function_does_not_wait_for_what_other_contracts_calldata_took() {
+    let mut options = Options::default();
+    options.config.hunt = Some(300);
+    options.config.loop_bound = None;
+    let contract = "NarrowAfterWideTest";
+    let results = run_fixture_with("basic", contract, contract, &options);
+    let found = verdict(&results, "check_a_small_function_comes_early(uint256)");
+    assert!(matches!(found, Verdict::Fail { .. }), "{results:?}");
+}
+
+#[test]
+fn a_later_calls_functions_have_their_turns_too() {
+    let mut options = Options {
+        early_exit: true,
+        invariant_depth: 2,
+        ..Options::default()
+    };
+    options.config.path_limit = 8192;
+    options.config.loop_bound = None;
+    let contract = "FairSecondCallTest";
+    let results = run_fixture_with("basic", contract, contract, &options);
+    let found = verdict(&results, "invariant_not_broken()");
+    assert!(matches!(found, Verdict::Fail { .. }), "{results:?}");
+}
+
+#[test]
+fn a_cheats_selector_may_be_one_of_a_few() {
+    let results = run_fixture("basic", "SymbolicSelectorTest");
+    let test = "check_a_cheat_with_a_symbolic_selector_byte()";
+    assert!(
+        matches!(verdict(&results, test), Verdict::Pass { .. }),
+        "{results:?}"
+    );
+}
+
+#[test]
+fn early_exit_judges_a_call_before_all_its_paths_end() {
+    let mut options = Options {
+        early_exit: true,
+        ..Options::default()
+    };
+    options.config.loop_bound = None;
+    let contract = "EarlyBatchInvariantTest";
+    let results = run_fixture_with("basic", contract, contract, &options);
+    let [result] = results.as_slice() else {
+        panic!("{results:?}");
+    };
+    assert!(matches!(result.verdict, Verdict::Fail { .. }), "{result:?}");
+    // Its only target call stopped partway.
+    assert_eq!(result.partial_depth, Some(1), "{result:?}");
+}
+
+/// Before `MCOPY`, solc copies `bytes` with a loop, which the engine runs as one copy.
+#[test]
+fn solcs_copy_loop_copies_any_length_at_once() {
+    let index = build("shanghai", "copy_loop");
+    let artifact = index
+        .artifacts()
+        .iter()
+        .find(|artifact| artifact.name == "CopyLoopTest")
+        .unwrap();
+    let results =
+        run_contract(&mut ExprPool::new(), &index, artifact, &Options::default()).unwrap();
+    for test in [
+        "check_the_copy_has_every_byte(uint256,uint256)",
+        "check_nothing_past_the_copy_is_written(uint256)",
+    ] {
+        assert!(
+            matches!(verdict(&results, test), Verdict::Pass { .. }),
+            "{test}: {:?}",
+            verdict(&results, test)
+        );
+    }
+    assert!(
+        matches!(
+            verdict(&results, "check_a_byte_of_one_length(uint256)"),
+            Verdict::Fail { .. }
+        ),
+        "{results:?}"
+    );
+}
+
+#[test]
 fn a_hash_equals_a_constant_only_through_a_known_input() {
     let results = run_fixture("basic", "PreimageTest");
     assert!(
@@ -7653,7 +7833,8 @@ fn calls_from_the_test_run_as_transactions_of_their_own_as_in_forge() {
             | Verdict::Max { .. }
             | Verdict::Rounding { .. }
             | Verdict::Error(_)
-            | Verdict::NoFailure { .. }) => panic!("{test}: {other:?}"),
+            | Verdict::NoFailure { .. }
+            | Verdict::NotFound { .. }) => panic!("{test}: {other:?}"),
         };
         assert_eq!(got, expected, "{test}");
     }
@@ -8151,12 +8332,31 @@ fn named_call_gas_runs_precompiles_out_and_bounds_code() {
 
 #[test]
 fn deploy_code_reads_artifact_files() {
+    // Creation code of a contract that answers 42, in the shapes solc, Truffle and solc's
+    // combined JSON give it.
+    let code = "600a600c600039600a6000f3602a60005260206000f3";
+    let files = tmp_dir().join("DeployJsonTest/artifacts-files");
+    std::fs::create_dir_all(&files).unwrap();
+    for (name, json) in [
+        (
+            "Solc.json",
+            format!(r#"{{"abi":[],"evm":{{"bytecode":{{"object":"{code}"}}}}}}"#),
+        ),
+        (
+            "Truffle.json",
+            format!(r#"{{"abi":[],"bytecode":"0x{code}"}}"#),
+        ),
+        ("Combined.json", format!(r#"{{"bin":"{code}"}}"#)),
+    ] {
+        std::fs::write(files.join(name), json).unwrap();
+    }
     let results = run_fixture("basic", "DeployJsonTest");
     expect_verdicts(
         &results,
         &[
             ("check_a_relative_path(uint256)", true),
             ("check_a_plain_path()", true),
+            ("check_other_compilers_files()", true),
             ("check_the_wrong_code(uint256)", false),
         ],
     );
@@ -9723,7 +9923,8 @@ fn profit_holds_where_only_privileged_actors_gain_or_no_one_does() {
             | Verdict::Max { .. }
             | Verdict::Rounding { .. }
             | Verdict::Error(_)
-            | Verdict::NoFailure { .. } => false,
+            | Verdict::NoFailure { .. }
+            | Verdict::NotFound { .. } => false,
         };
         assert!(holds, "{contract}: {results:?}");
     }
@@ -9755,7 +9956,8 @@ fn profit_is_made_without_the_chain_moving_on() {
         | Verdict::Max { .. }
         | Verdict::Rounding { .. }
         | Verdict::Error(_)
-        | Verdict::NoFailure { .. } => false,
+        | Verdict::NoFailure { .. }
+        | Verdict::NotFound { .. } => false,
     };
     assert!(holds, "{timelock:?}");
     let double = run_fixture_with(
@@ -10577,4 +10779,181 @@ fn a_rounding_test_reports_its_largest_errors_each_way() {
         verdict(&results, "rounding_reverts(uint8)"),
         &Verdict::RevertAll
     );
+}
+
+fn hunt(contract: &str, seconds: u64) -> Vec<TestResult> {
+    let mut options = Options {
+        // Starts too shallow: the bug takes two calls.
+        hunt: Some(Duration::from_secs(seconds)),
+        // As a tag or `--invariant-depth` sets it, on top of the options.
+        command_line: Overrides {
+            invariant_depth: Some(1),
+            ..Overrides::default()
+        },
+        ..Options::default()
+    };
+    options.config.loop_bound = None;
+    run_fixture_with("basic", contract, contract, &options)
+}
+
+#[test]
+fn a_hunt_gets_past_a_call_whose_paths_do_not_run_out() {
+    let results = hunt("HuntInvariantTest", 15);
+    let found = verdict(&results, "invariant_not_broken()");
+    assert!(matches!(found, Verdict::Fail { .. }), "{results:?}");
+    let held = verdict(&results, "invariant_armed_once()");
+    assert!(matches!(held, Verdict::NotFound { .. }), "{results:?}");
+}
+
+#[test]
+fn a_hunt_finds_failures_and_proves_nothing() {
+    let results = hunt("HuntCheckTest", 15);
+    for (test, fails) in [
+        ("check_holds(uint8)", false),
+        ("check_reverts(uint8)", false),
+        ("check_fails(uint256)", true),
+    ] {
+        let verdict = verdict(&results, test);
+        assert_eq!(
+            matches!(verdict, Verdict::Fail { .. }),
+            fails,
+            "{results:?}"
+        );
+        assert_eq!(
+            matches!(verdict, Verdict::NotFound { .. }),
+            !fails,
+            "{results:?}"
+        );
+    }
+}
+
+#[test]
+fn one_failure_ends_a_hunts_round_for_every_invariant() {
+    let mut options = Options {
+        hunt: Some(Duration::from_secs(15)),
+        hunt_workers: 1,
+        invariant_depth: 3,
+        ..Options::default()
+    };
+    options.config.loop_bound = None;
+    let contract = "HuntOneFailureTest";
+    let results = run_fixture_with("basic", contract, contract, &options);
+    for result in &results {
+        let fails = result.signature == "invariant_not_broken()";
+        assert_eq!(
+            matches!(result.verdict, Verdict::Fail { .. }),
+            fails,
+            "{results:?}"
+        );
+        // No state is two calls deep.
+        assert!(
+            result.states.iter().skip(2).all(|&states| states == 0),
+            "{results:?}"
+        );
+        assert_eq!(result.first_to_finish, fails, "{results:?}");
+    }
+}
+
+#[test]
+fn an_invariant_another_ones_failure_cut_short_says_so() {
+    let mut options = Options {
+        hunt: Some(Duration::from_secs(15)),
+        hunt_workers: 1,
+        invariant_depth: 3,
+        ..Options::default()
+    };
+    options.config.loop_bound = None;
+    let contract = "HuntSmallFailureTest";
+    let results = run_fixture_with("basic", contract, contract, &options);
+    let found = verdict(&results, "invariant_off()");
+    assert!(matches!(found, Verdict::Fail { .. }), "{results:?}");
+    let Verdict::NotFound { rounds: 1, left } = verdict(&results, "invariant_there()") else {
+        panic!("{results:?}");
+    };
+    assert_eq!(left, "left paths or states out");
+}
+
+#[test]
+fn a_hunt_out_of_time_found_nothing() {
+    for contract in ["HuntInvariantTest", "HuntCheckTest"] {
+        for result in hunt(contract, 0) {
+            assert!(
+                matches!(result.verdict, Verdict::NotFound { .. }),
+                "{result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_hunt_puts_calls_inside_bytes_arguments() {
+    let test = "check_nobody_takes_it()";
+    let results = hunt("HuntNestedTest", 30);
+    let found = verdict(&results, test);
+    assert!(matches!(found, Verdict::Fail { .. }), "{results:?}");
+    let results = run_fixture("basic", "HuntNestedTest");
+    let bounded = verdict(&results, test);
+    assert!(matches!(bounded, Verdict::Bounded { .. }), "{results:?}");
+}
+
+#[test]
+fn a_hunt_follows_a_long_sequence_past_calls_that_lead_nowhere() {
+    let results = hunt("HuntSequenceTest", 60);
+    let found = verdict(&results, "invariant_nobody_leaps()");
+    assert!(matches!(found, Verdict::Fail { .. }), "{results:?}");
+}
+
+#[test]
+fn a_hunts_workers_find_what_one_does_and_no_more() {
+    let mut options = Options {
+        hunt: Some(Duration::from_secs(15)),
+        hunt_workers: 3,
+        command_line: Overrides {
+            invariant_depth: Some(1),
+            ..Overrides::default()
+        },
+        ..Options::default()
+    };
+    options.config.loop_bound = None;
+    let contract = "HuntInvariantTest";
+    let results = run_fixture_with("basic", contract, contract, &options);
+    let [_, _] = results.as_slice() else {
+        panic!("one result for each invariant: {results:?}");
+    };
+    let found = verdict(&results, "invariant_not_broken()");
+    assert!(matches!(found, Verdict::Fail { .. }), "{results:?}");
+    let held = verdict(&results, "invariant_armed_once()");
+    assert!(matches!(held, Verdict::NotFound { .. }), "{results:?}");
+}
+
+#[test]
+fn a_round_cut_short_judges_what_it_found() {
+    let mut options = Options {
+        hunt: Some(Duration::from_secs(10)),
+        hunt_memory: 1 << 20,
+        ..Options::default()
+    };
+    options.config.loop_bound = None;
+    let contract = "HuntCutShortTest";
+    let results = run_fixture_with("basic", contract, contract, &options);
+    let found = verdict(&results, "invariant_not_broken()");
+    assert!(matches!(found, Verdict::Fail { .. }), "{results:?}");
+}
+
+#[test]
+fn a_hunt_ends_with_its_time_when_no_round_may_hold_anything() {
+    let mut options = Options {
+        hunt: Some(Duration::from_secs(1)),
+        hunt_memory: 0,
+        ..Options::default()
+    };
+    options.config.loop_bound = None;
+    let contract = "HuntInvariantTest";
+    let results = run_fixture_with("basic", contract, contract, &options);
+    for result in &results {
+        assert!(
+            matches!(result.verdict, Verdict::NotFound { .. }),
+            "{results:?}"
+        );
+    }
 }

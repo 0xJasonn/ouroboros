@@ -1115,6 +1115,38 @@ fn keccak_takes_only_bytes() {
 }
 
 #[test]
+fn a_create2_address_stays_one_when_a_path_learns_part_of_its_salt() {
+    let mut pool = ExprPool::new();
+    let salt = pool.var("salt", WORD).unwrap();
+    let known = pool.var("known", WORD).unwrap();
+    let bytes = [salt, known].map(|word| pool.extract(7, 0, word).unwrap());
+    let hash = pool.keccak(&bytes).unwrap();
+    let address = pool.created_address(hash).unwrap();
+    let (key, zero) = (pool.word(w(0xbeef)), pool.word(U256::ZERO));
+    let mut image = |of: &[ExprId]| {
+        let vars = of.iter().map(|&var| {
+            let &Node::Var(var) = pool.node(var) else {
+                panic!("a variable")
+            };
+            (var, zero)
+        });
+        let vars = vars.collect();
+        pool.substitute(&[address], &vars).unwrap()[&address]
+    };
+    let (partly, whole) = (image(&[known]), image(&[known, salt]));
+    assert_ne!(partly, address);
+    let same = pool.eq(partly, key).unwrap();
+    assert_eq!(pool.bool_value(same), Some(false));
+    assert!(
+        pool.created_addresses()
+            .iter()
+            .any(|&(made, _)| made == partly)
+    );
+    // With all of it known the address is a constant, and may be compared as one.
+    assert!(pool.const_value(whole).is_some());
+}
+
+#[test]
 fn a_create2_address_reads_past_writes_at_constants() {
     let mut pool = ExprPool::new();
     let salt = pool.var("salt", WORD).unwrap();

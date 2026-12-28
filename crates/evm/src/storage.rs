@@ -252,6 +252,11 @@ impl Storage {
             .filter(|_| matches!(self.initial, Initial::Concrete(_)))
     }
 
+    /// Whether a symbolic key reads slots not fetched from the fork.
+    pub(crate) fn reads_unfetched(&self) -> bool {
+        self.unfetched().is_some()
+    }
+
     /// Records `value` as slot `key`'s value on the chain, before any write.
     pub(crate) fn seed(&mut self, key: U256, value: U256) {
         if let Initial::Concrete(initial) = &mut self.initial {

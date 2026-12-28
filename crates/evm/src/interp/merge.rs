@@ -3,9 +3,9 @@
 //! one disjunction of the rest, so it holds exactly the concrete states they do.
 //!
 //! The states must hold the same expressions, not the same up to renaming: the paths of one
-//! transaction share its input variables, so a model of the disjunction gives inputs that
-//! reach one of the paths, and a replay of those inputs follows it. Renaming one state's
-//! variables onto another's would break that link.
+//! transaction share its input variables and those of the calls a host offers, so a model of the
+//! disjunction gives inputs that reach one of the paths, and a replay of those inputs follows
+//! it. Renaming one state's variables onto another's would break that link.
 //!
 //! A state that is another with some of those variables fixed to constants merges too,
 //! into the other: under its own constraints the other's expressions take its values.

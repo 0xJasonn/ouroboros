@@ -87,6 +87,7 @@ impl SolverKind {
         self.args(Limits {
             time_ms,
             memory_mb: None,
+            strict: false,
         })
     }
 
@@ -196,6 +197,8 @@ pub struct Solver {
     rivals: Vec<(SolverKind, PathBuf)>,
     fastest: bool,
     time_limit_ms: Option<u64>,
+    /// Whether Bitwuzla too is stopped past its limit.
+    strict: bool,
     memory_limit_mb: Option<u64>,
     /// Shared by every clone, so a test's options with their own time limit use them too.
     workers: Option<Arc<Workers>>,
@@ -218,6 +221,7 @@ pub(crate) enum Answer {
 pub(crate) struct Limits {
     time_ms: Option<u64>,
     memory_mb: Option<u64>,
+    strict: bool,
 }
 
 /// A solver to run on a query.
@@ -258,6 +262,11 @@ impl Query {
         self.solvers
             .get(index)
             .map_or_else(String::new, |program| program.kind.unknown(self.limits))
+    }
+
+    /// Whether Bitwuzla too is stopped past its limit.
+    pub(crate) fn strict(&self) -> bool {
+        self.limits.strict
     }
 
     /// The time limit the solver at `index` is given, as it rounds it.
@@ -344,6 +353,7 @@ impl Solver {
             rivals: Vec::new(),
             fastest: false,
             time_limit_ms: None,
+            strict: false,
             memory_limit_mb: None,
             workers: None,
         }
@@ -357,6 +367,22 @@ impl Solver {
     #[must_use]
     pub fn with_time_limit_ms(mut self, ms: u64) -> Self {
         self.time_limit_ms = Some(ms);
+        self
+    }
+
+    /// The limit [`Self::with_time_limit_at_most_ms`] set, if it did.
+    pub fn strict_limit(&self) -> Option<Duration> {
+        let ms = self.time_limit_ms.filter(|_| self.strict)?;
+        Some(Duration::from_millis(ms))
+    }
+
+    /// The shorter of `ms` and the limit it has, with workers kept to for Bitwuzla as for its
+    /// rivals: Bitwuzla has run 26 s past a limit of 2 s. Whether a query is answered then
+    /// depends on how busy the machine is, so this is for a search that proves nothing.
+    #[must_use]
+    pub fn with_time_limit_at_most_ms(mut self, ms: u64) -> Self {
+        self.time_limit_ms = Some(self.time_limit_ms.map_or(ms, |limit| limit.min(ms)));
+        self.strict = true;
         self
     }
 
@@ -394,6 +420,15 @@ impl Solver {
     /// ([`Self::with_race_fastest`]).
     pub fn takes_first_model(&self) -> bool {
         self.fastest
+    }
+
+    /// This solver with workers of its own, one of `parts` equal parts of this one's but at
+    /// least two: with one, no worker stops a query past a strict limit.
+    #[must_use]
+    pub fn split(&self, parts: usize) -> Self {
+        let threads = self.workers.as_ref().map_or(1, |workers| workers.count());
+        self.clone()
+            .with_threads(threads.div_ceil(parts.max(1)).max(2))
     }
 
     /// At most `threads` solver processes at once, all on worker threads, which solve
@@ -465,6 +500,7 @@ impl Solver {
             limits: Limits {
                 time_ms: self.time_limit_ms,
                 memory_mb: self.memory_limit_mb,
+                strict: self.strict,
             },
             fastest: self.fastest,
             class: script.class(),
@@ -552,6 +588,13 @@ impl Solver {
     pub fn wait_any(&self, tickets: &[&Ticket]) {
         if let Some(workers) = &self.workers {
             workers.wait_any(tickets);
+        }
+    }
+
+    /// As [`Self::wait_any`], for `time` at most.
+    pub fn wait_any_for(&self, tickets: &[&Ticket], time: Duration) {
+        if let Some(workers) = &self.workers {
+            workers.wait_any_for(tickets, time);
         }
     }
 
@@ -1157,6 +1200,28 @@ mod tests {
             matches!(&result, Err(SolverError::Solver(message)) if message.ends_with("panicked: a bug")),
             "{result:?}"
         );
+    }
+
+    #[test]
+    fn a_wait_ends_with_its_time_or_the_answer() {
+        let mut pool = ExprPool::new();
+        let x = pool.var("x", Sort::BitVec(Width::WORD)).unwrap();
+        let zero = pool.word(U256::ZERO);
+        let query = pool.eq(x, zero).unwrap();
+        let script = crate::print(&pool, query).unwrap();
+        let slow = Workers::solving(2, |_, _, _, _| {
+            std::thread::sleep(Duration::from_secs(1));
+            Err(SolverError::Solver(String::from("slow")))
+        });
+        let solver = Solver {
+            workers: Some(Arc::new(slow)),
+            ..Solver::default()
+        };
+        let ticket = solver.prefetch(&pool, &script).unwrap();
+        solver.wait_any_for(&[&ticket], Duration::from_millis(10));
+        assert!(solver.pending(&ticket) && !solver.answered(&ticket));
+        solver.wait_any_for(&[&ticket], Duration::from_secs(60));
+        assert!(solver.answered(&ticket));
     }
 
     #[test]

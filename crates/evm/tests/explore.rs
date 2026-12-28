@@ -223,6 +223,57 @@ fn a_side_left_to_stage_2b_waits_behind_one_with_a_witness() {
     assert_eq!(in_order.branches.infeasible, 1, "{:?}", in_order.branches);
 }
 
+/// Behind eight forks, `x·x = 2` for a word of calldata each, is an `INVALID`, which the checker
+/// can't rule out with stage 2B off; the other sides loop over the rest of the calldata, which
+/// leaves a path waiting at each word. A hunt's paths without a witness take turns all the same,
+/// and one goes on past the next such fork: the hunt is at the `INVALID` within 60 steps, with
+/// paths still waiting.
+#[test]
+fn a_hunt_follows_a_path_without_a_witness_while_others_wait() {
+    let loop_at = 8 * 12 + 1;
+    let mut code = Vec::new();
+    for word in 0..8u8 {
+        // PUSH1 32·word CALLDATALOAD DUP1 MUL PUSH1 2 EQ ISZERO PUSH1 loop_at JUMPI
+        code.extend([
+            0x60,
+            32 * word,
+            0x35,
+            0x80,
+            0x02,
+            0x60,
+            0x02,
+            0x14,
+            0x15,
+            0x60,
+            loop_at,
+            0x57,
+        ]);
+    }
+    code.push(0xfe);
+    // JUMPDEST PUSH2 256, then: JUMPDEST DUP1 CALLDATALOAD PUSH1 on JUMPI STOP, and at on:
+    // JUMPDEST PUSH1 32 ADD PUSH1 back JUMP
+    code.extend([0x5b, 0x61, 0x01, 0x00]);
+    code.extend([0x5b, 0x80, 0x35, 0x60, loop_at + 11, 0x57, 0x00]);
+    code.extend([0x5b, 0x60, 0x20, 0x01, 0x60, loop_at + 4, 0x56]);
+    let config = Config {
+        branch_budget: Budget {
+            exact: false,
+            ..Budget::default()
+        },
+        hunt: Some(60),
+        hunt_unwitnessed: true,
+        loop_bound: None,
+        ..Config::default()
+    };
+    let exploration = explore_with(&mut ExprPool::new(), &code, &config);
+    assert!(exploration.dropped > 0);
+    assert!(
+        outcomes(&exploration).contains(&Outcome::Halted(Halt::InvalidOpcode(0xfe))),
+        "{:?}",
+        exploration.paths
+    );
+}
+
 #[test]
 fn a_side_the_checker_cant_decide_is_explored_without_a_witness() {
     // No square is 2 mod 2^256, but stage 1 can't prove that, and stage 2B is off.
@@ -351,6 +402,19 @@ fn the_path_limit_reports_the_sides_it_cuts() {
         outcomes(&exploration),
         [cut(1), cut(2), stop.clone(), cut(1), cut(2), stop]
     );
+}
+
+/// Stage 2B, which runs as the limit cuts the side that jumps, refutes it: the side that falls
+/// through is still followed.
+#[test]
+fn the_path_limit_keeps_the_side_beside_an_infeasible_one() {
+    let config = Config {
+        path_limit: 1,
+        ..Config::default()
+    };
+    let exploration = explore_with(&mut ExprPool::new(), &NO_SQUARE_IS_TWO, &config);
+    assert_eq!(outcomes(&exploration), [Outcome::Halted(Halt::Stop)]);
+    assert_eq!(exploration.branches.infeasible, 1);
 }
 
 #[test]

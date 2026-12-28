@@ -80,3 +80,40 @@ contract HarnessReentryTest is Cheats {
         assert(!tripped);
     }
 }
+
+/// Calls whatever it is told to, as a Safe or a timelock does. A selector is calldata enough,
+/// and too short for these contracts to call each other again.
+contract AnyCaller {
+    function go(address target, bytes4 selector) external {
+        require(target.code.length != 0);
+        (bool ok,) = target.call(abi.encodePacked(selector));
+        ok;
+    }
+}
+
+/// Runs another contract's code as its own, from an address it stored.
+contract Delegator {
+    address internal implementation;
+
+    function run(address target, bytes4 selector) external {
+        require(target.code.length != 0);
+        implementation = target;
+        (bool ok,) = implementation.delegatecall(abi.encodePacked(selector));
+        ok;
+    }
+}
+
+/// BOUNDED (HarnessReentry): targets that call or delegatecall a free address with a
+/// free selector can't enter the test's own tests, whose assertion would fail the invariant.
+contract HarnessReentryInvariantTest {
+    AnyCaller caller = new AnyCaller();
+    Delegator delegator = new Delegator();
+
+    function test_fails() public pure {
+        assert(false);
+    }
+
+    function invariant_holds() public view {
+        assert(address(caller).code.length != 0 && address(delegator).code.length != 0);
+    }
+}

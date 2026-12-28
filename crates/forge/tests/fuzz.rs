@@ -217,6 +217,7 @@ fn every_fixture_failure_the_fuzzer_finds_replays() {
                     | Verdict::Stuck(_)
                     | Verdict::Bounded { .. }
                     | Verdict::Vacuous
+                    | Verdict::NotFound { .. }
                     | Verdict::Rounding { .. }) => panic!("{invariant}: the fuzzer gave {other:?}"),
                 }
             }
@@ -906,6 +907,7 @@ fn a_chimera_testers_functions_fail_on_their_own_calls() {
                     | Verdict::Bounded { .. }
                     | Verdict::RevertAll
                     | Verdict::Vacuous
+                    | Verdict::NotFound { .. }
                     | Verdict::Max { .. }
                     | Verdict::Rounding { .. }
                     | Verdict::Error(_)),
@@ -1007,6 +1009,7 @@ fn a_number_literal_is_drawn_as_an_argument() {
                 | Verdict::Bounded { .. }
                 | Verdict::RevertAll
                 | Verdict::Vacuous
+                | Verdict::NotFound { .. }
                 | Verdict::Max { .. }
                 | Verdict::Rounding { .. }
                 | Verdict::Error(_)) => panic!("seed {seed}: {other:?}"),
@@ -1057,6 +1060,7 @@ fn a_returned_or_emitted_integer_is_drawn_as_an_argument() {
                     | Verdict::Bounded { .. }
                     | Verdict::RevertAll
                     | Verdict::Vacuous
+                    | Verdict::NotFound { .. }
                     | Verdict::Max { .. }
                     | Verdict::Rounding { .. }
                     | Verdict::Error(_)) => panic!("{contract} seed {seed}: {other:?}"),
@@ -1102,6 +1106,7 @@ fn seeds_breaking(
                 | Verdict::Bounded { .. }
                 | Verdict::RevertAll
                 | Verdict::Vacuous
+                | Verdict::NotFound { .. }
                 | Verdict::Max { .. }
                 | Verdict::Rounding { .. }
                 | Verdict::Error(_)) => panic!("{contract} seed {seed}: {other:?}"),
@@ -1203,6 +1208,7 @@ fn a_word_of_the_targets_storage_is_drawn_as_an_argument() {
                 | Verdict::Bounded { .. }
                 | Verdict::RevertAll
                 | Verdict::Vacuous
+                | Verdict::NotFound { .. }
                 | Verdict::Max { .. }
                 | Verdict::Rounding { .. }
                 | Verdict::Error(_)) => panic!("seed {seed}: {other:?}"),
@@ -1248,6 +1254,7 @@ fn a_word_an_argument_was_compared_with_is_drawn_for_it() {
                 | Verdict::Bounded { .. }
                 | Verdict::RevertAll
                 | Verdict::Vacuous
+                | Verdict::NotFound { .. }
                 | Verdict::Max { .. }
                 | Verdict::Rounding { .. }
                 | Verdict::Error(_)) => panic!("seed {seed}: {other:?}"),
@@ -2060,6 +2067,7 @@ fn seeds_failing(fixture: &str, name: &str, calls_each: u64) -> Vec<Vec<String>>
                 | Verdict::Bounded { .. }
                 | Verdict::RevertAll
                 | Verdict::Vacuous
+                | Verdict::NotFound { .. }
                 | Verdict::Max { .. }
                 | Verdict::Rounding { .. }
                 | Verdict::Error(_)) => panic!("seed {seed}: {other:?}"),
@@ -2188,6 +2196,7 @@ fn keys_the_campaign_enables_open_markets_with_more_than_one_ratio() {
             | Verdict::Bounded { .. }
             | Verdict::RevertAll
             | Verdict::Vacuous
+            | Verdict::NotFound { .. }
             | Verdict::Max { .. }
             | Verdict::Rounding { .. }
             | Verdict::Error(_)) => panic!("seed {seed}: {other:?}"),

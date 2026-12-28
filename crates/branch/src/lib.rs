@@ -60,7 +60,7 @@ use alloy_primitives::U256;
 use fixedbitset::FixedBitSet;
 use ouroboros_arith::Limits;
 use ouroboros_expr::{
-    BinOp, Evaluator, ExprId, ExprPool, FunId, Model, Node, Positions, Sort, Value,
+    BinOp, Evaluator, ExprId, ExprPool, FunId, Interpretation, Model, Node, Positions, Sort, Value,
 };
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use smallvec::{SmallVec, smallvec};
@@ -93,6 +93,8 @@ pub struct Budget {
     pub repairs: u32,
     /// Whether stage 2B, the in-house solver, runs.
     pub exact: bool,
+    /// Whether the constant sweep runs where nothing else decides.
+    pub sweeps: bool,
 }
 
 impl Default for Budget {
@@ -100,6 +102,7 @@ impl Default for Budget {
         Self {
             repairs: 64,
             exact: true,
+            sweeps: true,
         }
     }
 }
@@ -157,7 +160,7 @@ pub struct Stage2 {
     pub exact_unsat: u64,
     /// Stage 2B's models that hold: the side is feasible.
     pub exact_sat: u64,
-    /// Sides the constant sweep ([`repair::sweep`]) searched: those no stage before it
+    /// Sides the constant sweep (`repair::sweep`) searched: those no stage before it
     /// decided.
     pub sweeps: u64,
 }
@@ -200,6 +203,10 @@ pub fn check_counting(
         slice(pool, path, cond)
     }) {
         Early::Decided(answer) => answer,
+        Early::Large(query, sweeps) => {
+            let answer = Feasibility::Inconclusive;
+            or_swept(pool, answer, &query, witness, sweeps, stage2)
+        }
         Early::Left(query, bounds, sweeps) => {
             let answer = exact(pool, (&query, *bounds), path, witness, cond, stage2);
             or_swept(pool, answer, &query, witness, sweeps, stage2)
@@ -233,10 +240,23 @@ pub fn check_indexed(
     #[cfg(debug_assertions)]
     agrees_with_whole_path(pool, index, cond, checked);
     let path = index.images();
+    let hashed = index.applying();
+    // The checker itself follows a value through everything but a hash and a mask.
+    let valued = if masks(pool, checked) { path } else { &hashed };
+    if !valued.is_empty()
+        && (refuted_by_value(pool, valued, checked)
+            || refuted_by_elimination(pool, path, valued, checked))
+    {
+        return Feasibility::Infeasible;
+    }
     let answer = match decide(pool, path, witness, checked, budget, stage2, || {
         index.partition(pool, checked)
     }) {
         Early::Decided(answer) => answer,
+        Early::Large(query, sweeps) => {
+            let answer = Feasibility::Inconclusive;
+            or_swept(pool, answer, &query, witness, sweeps, stage2)
+        }
         Early::Left(query, bounds, sweeps) => {
             let (query, bounds) = match lawful(pool, &query) {
                 Some(query) => {
@@ -251,6 +271,157 @@ pub fn check_indexed(
     };
     snapshots::record(pool, path, witness, checked, &answer);
     answer
+}
+
+/// Whether one of `conjuncts` folds to false once the term
+/// `cond` equates with a constant is that constant. A mapping's slot is the hash of its key, so where a path has found the entry
+/// set, a key that isn't one of the entries makes the hash a constant that is none of
+/// theirs. Stage 2B spent its whole budget on the hash as a function it knows nothing of.
+fn refuted_by_value(pool: &mut ExprPool, conjuncts: &[ExprId], cond: ExprId) -> bool {
+    let Node::Eq(a, b) = *pool.node(cond) else {
+        return false;
+    };
+    let (term, constant) = match (pool.const_value(a), pool.const_value(b)) {
+        (Some(_), None) => (b, a),
+        (None, Some(_)) => (a, b),
+        (Some(_), Some(_)) | (None, None) => return false,
+    };
+    let mut terms = FxHashMap::from_iter([(term, constant)]);
+    terms.extend(masked_bits(pool, term, constant));
+    folds_to_false(pool, conjuncts, &terms)
+}
+
+/// Whether one of `conjuncts` folds to false once every value `path` says a term doesn't have is taken
+/// out of it, a hash equal to a known one read as its input being that hash's. A path
+/// that found a mapping's entry set has its key among the entries' keys, so ruling the last
+/// of them out ends it. Only where `cond` rules a value out: nothing else is new.
+fn refuted_by_elimination(
+    pool: &mut ExprPool,
+    path: &[ExprId],
+    conjuncts: &[ExprId],
+    cond: ExprId,
+) -> bool {
+    if !matches!(pool.node(cond), Node::Not(_)) {
+        return false;
+    }
+    let bool_false = pool.bool_const(false);
+    let mut terms = FxHashMap::default();
+    for &conjunct in path.iter().chain([&cond]) {
+        let Node::Not(equality) = *pool.node(conjunct) else {
+            continue;
+        };
+        let Node::Eq(a, b) = *pool.node(equality) else {
+            continue;
+        };
+        let (term, constant) = match (pool.const_value(a), pool.const_value(b)) {
+            (Some(_), None) => (b, a),
+            (None, Some(_)) => (a, b),
+            (Some(_), Some(_)) | (None, None) => continue,
+        };
+        terms.insert(equality, bool_false);
+        if let Some((low, value)) = masked_bits(pool, term, constant)
+            && let Ok(low) = pool.eq(low, value)
+        {
+            terms.insert(low, bool_false);
+        }
+    }
+    for id in pool.reachable_all(conjuncts) {
+        if let Some(input) = input_equality(pool, id) {
+            let input = terms.get(&input).copied().unwrap_or(input);
+            terms.insert(id, input);
+        }
+    }
+    folds_to_false(pool, conjuncts, &terms)
+}
+
+/// Where `id` equates a Keccak-256 hash with one whose input the pool knows, that the inputs
+/// are equal: hashes don't collide.
+fn input_equality(pool: &mut ExprPool, id: ExprId) -> Option<ExprId> {
+    let Node::Eq(a, b) = *pool.node(id) else {
+        return None;
+    };
+    let (hash, value) = match (pool.const_value(a), pool.const_value(b)) {
+        (Some(value), None) => (b, value),
+        (None, Some(value)) => (a, value),
+        (Some(_), Some(_)) | (None, None) => return None,
+    };
+    let Node::Apply { fun, args } = *pool.node(hash) else {
+        return None;
+    };
+    if !matches!(pool.fun(fun).interpretation, Some(Interpretation::Keccak)) {
+        return None;
+    }
+    let args = pool.args(args).to_vec();
+    let input = pool.keccak_preimage(value)?.to_vec();
+    // Words only: what a mapping hashes.
+    if input.len() != args.len() * 32 {
+        return None;
+    }
+    let mut all = pool.bool_const(true);
+    for (arg, word) in args.into_iter().zip(input.chunks(32)) {
+        let word = pool.word(U256::from_be_slice(word));
+        let equal = pool.eq(arg, word).ok()?;
+        all = pool.and(all, equal).ok()?;
+    }
+    Some(all)
+}
+
+/// Whether one of `conjuncts` is false with `terms` replaced.
+fn folds_to_false(
+    pool: &mut ExprPool,
+    conjuncts: &[ExprId],
+    terms: &FxHashMap<ExprId, ExprId>,
+) -> bool {
+    let Ok(image) = pool.replace(conjuncts, terms) else {
+        return false;
+    };
+    conjuncts
+        .iter()
+        .filter_map(|conjunct| image.get(conjunct))
+        .any(|&replaced| pool.bool_value(replaced) == Some(false))
+}
+
+/// Whether `cond` says a masked word equals something, or doesn't.
+fn masks(pool: &ExprPool, cond: ExprId) -> bool {
+    let equality = if let Node::Not(equality) = *pool.node(cond) {
+        equality
+    } else {
+        cond
+    };
+    let Node::Eq(a, b) = *pool.node(equality) else {
+        return false;
+    };
+    [a, b]
+        .iter()
+        .any(|&side| matches!(pool.node(side), Node::Bin(BinOp::And, _, _)))
+}
+
+/// Where `term` is a word masked to its low bits, as Solidity cleans an address, those bits
+/// taken as they are and what `constant` makes them: a masked word that went through memory
+/// is read back as its bytes, without the mask.
+fn masked_bits(pool: &mut ExprPool, term: ExprId, constant: ExprId) -> Option<(ExprId, ExprId)> {
+    let Node::Bin(BinOp::And, a, b) = *pool.node(term) else {
+        return None;
+    };
+    let (word, mask) = match (pool.const_value(a), pool.const_value(b)) {
+        (Some(mask), None) => (b, mask),
+        (None, Some(mask)) => (a, mask),
+        (Some(_), Some(_)) | (None, None) => return None,
+    };
+    let bits = mask.trailing_ones();
+    if bits == 0 || bits % 8 != 0 || mask.count_ones() != bits {
+        return None;
+    }
+    let bits = u16::try_from(bits).ok()?;
+    // Byte by byte, highest first, as a load joins them.
+    let mut low = pool.extract(bits - 1, bits - 8, word).ok()?;
+    for lo in (0..bits - 8).step_by(8).rev() {
+        let byte = pool.extract(lo + 7, lo, word).ok()?;
+        low = pool.concat(low, byte).ok()?;
+    }
+    let width = width_of(pool, term)?.bits();
+    let low = pool.zero_extend(width - bits, low).ok()?;
+    Some((low, constant))
 }
 
 /// `query` with the idioms of full-precision arithmetic replaced by what they compute
@@ -279,6 +450,9 @@ enum Early {
     /// Undecided: the query stage 2B takes, of at most [`EXACT_NODES`] nodes, its bounds, and
     /// whether [`or_swept`] may sweep it.
     Left(Vec<ExprId>, Box<Bounds>, bool),
+    /// Undecided, and not for stage 2B: more nodes than it takes, or no budget for it. What
+    /// is left is whether to sweep.
+    Large(Vec<ExprId>, bool),
 }
 
 /// Checks the index against substituting and slicing the whole path afresh.
@@ -381,10 +555,9 @@ fn decide(
         None
     };
     // A model of the query alone says nothing of `rest` where the witness breaks it.
-    let sweeps = rest_holds && budget.repairs > 0;
+    let sweeps = rest_holds && budget.sweeps && budget.repairs > 0;
     if !budget.exact || pool.reachable_all(&query).len() > EXACT_NODES {
-        let answer = Feasibility::Inconclusive;
-        return Early::Decided(or_swept(pool, answer, &query, witness, sweeps, stage2));
+        return Early::Large(query, sweeps);
     }
     let bounds = built.unwrap_or_else(|| match knowledge {
         Some(knowledge) => Bounds::from_knowledge(pool, Some(knowledge)),

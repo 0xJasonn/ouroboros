@@ -209,7 +209,7 @@ mod tests {
 
     use alloy_json_abi::JsonAbi;
     use alloy_primitives::{address, keccak256};
-    use ouroboros_concrete::{Account, Code, Write};
+    use ouroboros_concrete::{Account, Code, Pairs, Write};
     use ouroboros_evm::Hardfork;
 
     use crate::artifacts::{Artifact, Natspec};
@@ -357,7 +357,7 @@ mod tests {
             new: U256::from(new),
         };
         let trace = Trace {
-            pairs: vec![actor_pair, stranger_pair],
+            pairs: Pairs::from_iter([actor_pair, stranger_pair]),
             writes: vec![
                 write(U256::ZERO, 0, 5),
                 write(actor, 0, 1),

@@ -24,7 +24,7 @@
 use std::collections::BTreeMap;
 
 use alloy_primitives::{Address, U256};
-use ouroboros_concrete::{MAX_FIELD, Pair, Trace, World};
+use ouroboros_concrete::{Pair, Trace, World};
 use ouroboros_evm::abi::ArgValue;
 
 /// The most keys kept for one mapping, the newest.
@@ -52,11 +52,7 @@ impl Keys {
     /// trace's hashes in the written storage, the newest [`MAX_KEYS`] for a mapping.
     pub(crate) fn learn(&mut self, trace: &Trace) {
         for write in trace.writes.iter().filter(|write| !write.new.is_zero()) {
-            let Some(pair) = trace.pairs.iter().find(|pair| {
-                pair.address == write.address
-                    && pair.hash <= write.key
-                    && write.key - pair.hash < U256::from(MAX_FIELD)
-            }) else {
+            let Some(pair) = trace.pairs.of(write.address, write.key) else {
                 continue;
             };
             let keys = self
@@ -167,7 +163,7 @@ mod tests {
 
     use std::rc::Rc;
 
-    use ouroboros_concrete::{Account, Code, Write};
+    use ouroboros_concrete::{Account, Code, MAX_FIELD, Pairs, Write};
     use ouroboros_evm::Hardfork;
     use ouroboros_evm::abi::Scalar;
 
@@ -225,12 +221,12 @@ mod tests {
     fn writes_that_set_an_entry_teach_its_mappings_key() {
         let (outer, field, inner, past) = (word(1000), word(2000), word(5000), word(10_000));
         let trace = Trace {
-            pairs: vec![
+            pairs: Pairs::from_iter([
                 pair(at(1), outer, 7, word(3)),
                 pair(at(1), field, 6, word(3)),
                 pair(at(1), inner, 9, outer),
                 pair(at(1), past, 11, word(3)),
-            ],
+            ]),
             writes: vec![
                 write(at(1), outer, 1),
                 write(at(1), outer + word(2), 1),
@@ -257,7 +253,7 @@ mod tests {
             [outer, field + word(2)]
         );
         let cleared = Trace {
-            pairs: vec![pair(at(1), outer, 8, word(3))],
+            pairs: Pairs::from_iter([pair(at(1), outer, 8, word(3))]),
             writes: vec![write(at(1), outer, 0)],
             ..Trace::default()
         };
@@ -285,11 +281,11 @@ mod tests {
     fn mappings_at_one_slot_of_two_contracts_keep_their_own_keys() {
         let (first, second, foreign) = (word(1000), word(2000), word(3000));
         let trace = Trace {
-            pairs: vec![
+            pairs: Pairs::from_iter([
                 pair(at(1), first, 7, word(4)),
                 pair(at(2), second, 8, word(4)),
                 pair(at(2), foreign, 9, word(5)),
-            ],
+            ]),
             writes: vec![
                 write(at(1), first, 1),
                 write(at(2), second, 1),
@@ -343,10 +339,10 @@ mod tests {
     fn a_key_is_offered_only_where_the_state_holds_its_entry() {
         let (first, second) = (word(1000), word(2000));
         let trace = Trace {
-            pairs: vec![
+            pairs: Pairs::from_iter([
                 pair(at(1), first, 7, word(3)),
                 pair(at(1), second, 8, word(3)),
-            ],
+            ]),
             writes: vec![write(at(1), first, 1), write(at(1), second, 1)],
             ..Trace::default()
         };

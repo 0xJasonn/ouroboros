@@ -779,7 +779,7 @@ mod tests {
 
     use std::rc::Rc;
 
-    use ouroboros_concrete::{Account, Block, Cmp, Code, Config, Pair, Write};
+    use ouroboros_concrete::{Account, Block, Cmp, Code, Config, Pair, Pairs, Write};
     use ouroboros_evm::Hardfork;
     use ouroboros_evm::abi::Scalar;
     use ouroboros_expr::Width;
@@ -876,12 +876,12 @@ mod tests {
         let mut keys = Keys::default();
         for (key, entry) in [(7, 1000), (5, 1001)] {
             keys.learn(&Trace {
-                pairs: vec![Pair {
+                pairs: Pairs::from_iter([Pair {
                     address: at(9),
                     hash: word(entry),
                     key: word(key),
                     base: word(2),
-                }],
+                }]),
                 writes: vec![Write {
                     address: at(9),
                     key: word(entry),
@@ -1194,12 +1194,12 @@ mod tests {
         writers.learn(
             &step(&[7]),
             &Trace {
-                pairs: vec![Pair {
+                pairs: Pairs::from_iter([Pair {
                     address: at(9),
                     hash: entry,
                     key: word(7),
                     base: word(2),
-                }],
+                }]),
                 writes: vec![Write {
                     address: at(9),
                     key: entry,
@@ -1253,7 +1253,7 @@ mod tests {
             base: word(2),
         };
         let set = Trace {
-            pairs: vec![pair],
+            pairs: Pairs::from_iter([pair]),
             writes: vec![Write {
                 address: at(9),
                 key: entry,

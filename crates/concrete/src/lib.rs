@@ -18,6 +18,7 @@ pub mod input;
 mod interp;
 mod mock;
 mod origin;
+mod pairs;
 mod record;
 pub mod setup;
 mod storage;
@@ -36,6 +37,7 @@ pub use cover::{
 };
 pub use interp::{ArtifactCode, Carried, HostCheat, Interp};
 pub use origin::{Cmp, Cond, Node, Origins, Tag};
+pub use pairs::{Pair, Pairs};
 pub use storage::Generated;
 pub use tree::{State, Tree};
 pub use world::{Account, Delta, Shape, Storage, World};
@@ -458,16 +460,6 @@ pub struct Write {
     pub new: U256,
 }
 
-/// A 64-byte `KECCAK256`, as a mapping lookup makes one: whose storage it ran with, the hash,
-/// and its two words, the key and the slot (or outer hash) of the mapping.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Pair {
-    pub address: Address,
-    pub hash: U256,
-    pub key: U256,
-    pub base: U256,
-}
-
 /// Records everything, in order.
 #[derive(Clone, Debug, Default)]
 pub struct Record {
@@ -534,7 +526,7 @@ pub struct Trace {
     pub entered: Vec<Address>,
     pub writes: Vec<Write>,
     /// Each 64-byte `KECCAK256`, in order.
-    pub pairs: Vec<Pair>,
+    pub pairs: Pairs,
     /// The inputs of the first [`MAX_INPUTS`] other `KECCAK256`s of at most
     /// [`MAX_INPUT_BYTES`] bytes, in order: commitments and typed-data hashes, which the
     /// symbolic worker can then tell a symbolic hash equal to.

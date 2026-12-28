@@ -19,7 +19,7 @@ use std::ops::Range;
 
 use crate::conditions::Conditions;
 use crate::track::{self, Analysis, Detail, Flip, WalkEnd};
-use crate::{Pair, Trace, World};
+use crate::{Pairs, Trace, World};
 
 /// A path a frame ran: its code by index into [`Coverage::analyses`], the function
 /// ([`NO_FUNCTION`] for the dispatcher alone), where the piece starts, and its id.
@@ -120,16 +120,14 @@ fn hashed(key: U256) -> bool {
 }
 
 /// What `key` of `address` is, by the mapping lookups `pairs` the call made.
-fn stored(address: Address, key: U256, pairs: &[Pair]) -> Stored {
+fn stored(address: Address, key: U256, pairs: &Pairs) -> Stored {
     if !hashed(key) {
         return Stored::Slot(key);
     }
     let mut at = key;
     // Each step goes out one mapping, so there are at most as many as lookups.
     for _ in 0..pairs.len() {
-        let Some(pair) = pairs.iter().find(|pair| {
-            pair.address == address && pair.hash <= at && at - pair.hash < U256::from(MAX_FIELD)
-        }) else {
+        let Some(pair) = pairs.of(address, at) else {
             break;
         };
         if !hashed(pair.base) {

@@ -72,6 +72,9 @@
 //!     how many states that evicted from the tree.
 //!   - `directed-refresh`: each time a fuzz campaign lines up directed calls again: its
 //!     calls so far, the attempts lined up and the microseconds the refresh took.
+//!   - `compound`: a fuzz campaign's search for a block of calls whose gains compound: the
+//!     calls it took, and the calls of the best sequence it found and the value that ends at
+//!     (`0` and `-` for none).
 //!   - `domains-ask`, `domains-request`, `domains-found` and `domains-lookups`: a fuzz
 //!     campaign's input domains (`--domains`). As a request starts, written at once: callee
 //!     and request number. Each request as it ends: callee, request number, the milliseconds in all,

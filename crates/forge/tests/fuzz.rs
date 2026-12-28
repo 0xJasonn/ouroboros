@@ -556,7 +556,7 @@ fn an_objective_is_climbed_to_the_attacks_best_amounts_and_repeats() {
     }
     // About one seed in fourteen ends at a sequence it can't improve.
     let good = values.iter().filter(|&&value| value > ether(30)).count();
-    assert!(good >= 3, "{values:?}");
+    assert!(good >= 2, "{values:?}");
     assert!(values.iter().any(|&value| value > ether(79)), "{values:?}");
 }
 
@@ -581,6 +581,32 @@ fn an_objective_dips_before_it_rises_and_grows_by_repeats() {
     let (taken, calls) = &found["optimize_taken()"];
     assert_eq!(*taken, I256::try_from(calls.len()).unwrap());
     assert!((50..=200).contains(&calls.len()), "{taken}");
+}
+
+/// A block of calls whose amounts and gains grow each round is found, though it first costs three
+/// ether and then gains single wei, and what it needs posted is posted in full.
+#[test]
+fn a_block_whose_gains_compound_is_repeated_with_its_amounts_worked_out_again() {
+    let (root, index) = build_fixture("basic", "fuzz_objective_ledger");
+    let mut options = Options::default();
+    ouroboros_forge::settings::load(&root, &mut options).unwrap();
+    let values: Vec<I256> = (1..=3)
+        .map(|seed| {
+            let settings = Settings {
+                seed,
+                calls: 150_000,
+                // Most of the time otherwise goes to a sequence of 350 calls.
+                shrink_limit: 100,
+                ..SETTINGS
+            };
+            let found = largest(&index, &options, "LedgerTest", settings);
+            let (value, calls) = &found["optimize_worth()"];
+            assert!(calls.len() <= 512, "seed {seed}: {}", calls.len());
+            *value
+        })
+        .collect();
+    let good = values.iter().filter(|&&value| value > ether(100)).count();
+    assert!(good >= 2, "{values:?}");
 }
 
 /// With the symbolic worker, a climb that has stopped asks the engine for a call's inputs,

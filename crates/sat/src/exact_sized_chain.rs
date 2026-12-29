@@ -2,7 +2,7 @@ use std::iter::Chain;
 
 /// Force a [`Chain`] to implement [`ExactSizeIterator`]
 ///
-/// Helpful for calling [`crate::Solver::add_clause_unchecked`]
+/// Helpful for calling [`SolverInterface::add_clause_unchecked`](crate::SolverInterface::add_clause_unchecked)
 pub struct ExactSizedChain<I1, I2>(pub Chain<I1, I2>);
 
 impl<I1: Iterator, I2: Iterator<Item = I1::Item>> Iterator for ExactSizedChain<I1, I2> {

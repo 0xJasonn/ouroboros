@@ -78,10 +78,10 @@ pub trait Theory {
     /// Called when garbage collection is started to prepare for a sequence of calls to [`Self::on_realloc`]
     fn on_start_gc(&mut self) {}
 
-    /// Called when reallocing a [`CRef`]
+    /// Called when reallocing a [`ClauseRef`]
     fn on_realloc(&mut self, _old: ClauseRef, _new: ClauseRef) {}
 
-    /// Called in from [`Solver::unsat_core`] as unsat core is generated
+    /// Called in from [`SolverCore::unsat_core`](crate::interface::SolverCore::unsat_core) as unsat core is generated
     fn on_final_lit_explanation(&mut self, _lit: Lit, _reason: ClauseRef) {}
 }
 

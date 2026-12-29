@@ -54,6 +54,11 @@ const MAX_STEPS: u64 = 17_000_000;
 /// 1.6-2.7 s each while counting only tens of thousands of steps. 300,000 when every counter
 /// counted, scaled as [`MAX_STEPS`] is.
 const UNKNOWN_STEPS: u64 = 200_000;
+/// How long a stopped check may run on before it is interrupted again. Z3 clears its cancel flag
+/// whenever it enters or leaves a work budget (`reslimit::push` and `pop`), as each check does
+/// when it starts, and an nlsat call nested in one begins with a flag of its own, clear: one
+/// interrupt just before either is lost, and the check runs on.
+const INTERRUPT_AGAIN: Duration = Duration::from_millis(10);
 /// The counters of Z3's search that [`search_steps`] counts: the SMT core's and nlsat's. Each
 /// counted the same, to within 1%, under Z3 5.1.0 and 5.4.1 on the 76 checks the two shared
 /// on Test115, with the same answers; a counter a later release adds can't change the budget.
@@ -588,22 +593,31 @@ impl Prover<'_> {
     }
 }
 
-/// `solver.check()`, interrupted if `stop` is stopped while it runs.
+/// `solver.check()`, interrupted if `stop` is stopped while it runs, and `Unknown` without one
+/// if it already is.
 pub(crate) fn checked(solver: &Solver, stop: &Stop) -> SatResult {
+    if stop.stopped() {
+        return SatResult::Unknown;
+    }
     let context = ::z3::Context::thread_local();
     let handle = context.handle();
     let done = Mutex::new(false);
+    let finished = || *done.lock().unwrap_or_else(PoisonError::into_inner);
     thread::scope(|scope| {
         scope.spawn(|| {
             let mut stopped = stop.stopped.lock().unwrap_or_else(PoisonError::into_inner);
-            while !*stopped && !*done.lock().unwrap_or_else(PoisonError::into_inner) {
+            while !*stopped && !finished() {
                 stopped = stop
                     .wake
                     .wait(stopped)
                     .unwrap_or_else(PoisonError::into_inner);
             }
-            if *stopped {
+            while !finished() {
                 handle.interrupt();
+                (stopped, _) = stop
+                    .wake
+                    .wait_timeout(stopped, INTERRUPT_AGAIN)
+                    .unwrap_or_else(PoisonError::into_inner);
             }
         });
         let answer = solver.check();
@@ -1221,5 +1235,14 @@ mod tests {
         solver.assert(x.lt(Int::from_i64(1)));
         assert_eq!(solver.check(), SatResult::Unsat);
         assert!(search_steps(&solver) > 0);
+    }
+
+    #[test]
+    fn a_check_already_stopped_never_starts() {
+        let stop = Stop::default();
+        stop.stop();
+        let solver = Solver::new();
+        assert_eq!(checked(&solver, &stop), SatResult::Unknown);
+        assert_eq!(checked(&solver, &Stop::default()), SatResult::Sat);
     }
 }

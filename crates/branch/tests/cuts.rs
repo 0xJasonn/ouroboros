@@ -13,11 +13,13 @@
     reason = "short names mirror the algebra under test"
 )]
 
+use std::thread;
 use std::time::{Duration, Instant};
 
 use alloy_primitives::U256;
 use ouroboros_branch::cuts::{Outcome, Stop, beyond_caps, prove};
 use ouroboros_branch::exact_limits;
+use ouroboros_branch::nia::{Racer, race};
 use ouroboros_expr::{BinOp, Evaluator, ExprId, ExprPool, Model, Node, Sort, Value, Width, evm};
 use proptest::prelude::*;
 
@@ -441,9 +443,9 @@ fn a_stop_interrupts_the_check_running() {
     let query = newton(&mut pool, 64, Seed::Twice, 6);
     let stop = Stop::default();
     let started = Instant::now();
-    let outcome = std::thread::scope(|scope| {
+    let outcome = thread::scope(|scope| {
         scope.spawn(|| {
-            std::thread::sleep(Duration::from_millis(100));
+            thread::sleep(Duration::from_millis(100));
             stop.stop();
         });
         prove(&pool, &query, &stop)
@@ -454,6 +456,41 @@ fn a_stop_interrupts_the_check_running() {
         "{outcome:?}"
     );
     assert!(took < Duration::from_millis(500), "{took:?}");
+}
+
+/// A race ends soon after it is stopped, whatever Z3 is doing then. Z3 forgets an interrupt
+/// that comes as a check starts, and doesn't pass one on to a nested check that starts after
+/// it: sent only once, about one in a hundred of these was lost, and the race ran on for 9 s or more.
+#[test]
+fn a_race_stopped_as_it_starts_ends() {
+    let mut pool = ExprPool::new();
+    let query = newton(&mut pool, 64, Seed::Affine, 5);
+    let (pool, query) = (&pool, &query);
+    thread::scope(|scope| {
+        for first in 0..6 {
+            scope.spawn(move || {
+                for step in (first..600).step_by(6) {
+                    let delay = Duration::from_micros(step * 10);
+                    let late = stopped_after(pool, query, delay);
+                    assert!(late < Duration::from_secs(5), "{delay:?}: {late:?}");
+                }
+            });
+        }
+    });
+}
+
+/// How long a race on `query` runs on once stopped, `delay` after it starts.
+fn stopped_after(pool: &ExprPool, query: &[ExprId], delay: Duration) -> Duration {
+    let stop = Stop::default();
+    thread::scope(|scope| {
+        let stopped = scope.spawn(|| {
+            thread::sleep(delay);
+            stop.stop();
+            Instant::now()
+        });
+        race(pool, query, Racer::Smt, &stop);
+        Instant::now().saturating_duration_since(stopped.join().unwrap())
+    })
 }
 
 /// The input is `i * i + r % i`: the remainder needs bounds below the root, or the

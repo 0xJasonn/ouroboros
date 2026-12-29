@@ -272,8 +272,8 @@ ouroboros -vv                             # trace each counterexample's calls
 | `STUCK` | Some path couldn't be followed to its end (step limit, path width, an unsupported construct). Nothing is established. |
 | `UNKNOWN` | A failing path's query ran out of solver time. Nothing is established. |
 | `MISMATCH` | The engine found a failing path, but the replay doesn't fail with its inputs. Either the replay ran out of gas, which the symbolic run doesn't model, or it is an ouroboros bug: if gas isn't the cause, please report it. |
-| `REVERT_ALL` | Every path reverted, so no input passes the test either. It names the assumption if that rests on nobody having signed for an address. |
-| `VACUOUS` | No input reaches the end of any path. `vm.assume` ruled them all out, so the test checked nothing. It names the signature assumption as `REVERT_ALL` does. |
+| `REVERT_ALL` | Every path reverted, so no input passes the test either. It names the limits it holds within, as `BOUNDED` does. |
+| `VACUOUS` | No input reaches the end of any path. `vm.assume` ruled them all out, so the test checked nothing. It names its limits as `REVERT_ALL` does. |
 | `ERROR` | The test couldn't run: its arguments, the deployment or `setUp` failed. |
 | `NO_FAILURE` | `fuzz` only: the fuzzer made its calls and none failed the invariant. Nothing is proven. |
 
@@ -298,8 +298,8 @@ $ ouroboros fuzz --seed 1 --repro test/repro
     repro: test/repro/Repro_VaultTest_invariant_assets_cover_shares.t.sol
 ```
 
-`--repro DIR` writes each failure as a forge test that inherits the test contract, so
-`forge test` reproduces the bug without ouroboros:
+`--repro DIR` writes each failure as a forge test, so `forge test` reproduces the bug
+without ouroboros:
 
 ```text
 $ forge test --match-path 'test/repro/*'

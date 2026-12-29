@@ -1031,14 +1031,16 @@ fn byte_value(evaluator: &mut Evaluator<'_>, byte: Byte) -> u8 {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 
-    /// Explored with symbolic calldata, exactly one path holds for the transaction's
-    /// calldata, and under it that path returns what evm2 returns.
+    /// Explored with symbolic calldata, at least one path holds for the transaction's
+    /// calldata, and under it each that does returns what evm2 returns. More than one can: a
+    /// load's split on where writes landed has a side for a copy that starts at a place, which
+    /// a copy too short to reach the load from there is on beside the side where it missed.
     #[test]
     fn symbolic_memory_matches_evm2_under_each_input(
         items in prop::collection::vec(mem_item(), 1..12),
         tx in tx(),
     ) {
-        symbolic_matches_evm2(&assemble_mem(&items), &tx)?;
+        symbolic_paths_match_evm2(&assemble_mem(&items), &tx)?;
     }
 
     /// A constructor whose arguments are symbolic calldata: it returns its code size, a
@@ -1099,6 +1101,14 @@ const CREATE2_PROBER: [u8; 98] = [
 /// Explored with symbolic calldata, exactly one path of `code` holds for `tx`'s calldata,
 /// and under it that path ends as `code` does in evm2.
 fn symbolic_matches_evm2(code: &[u8], tx: &Tx) -> Result<(), TestCaseError> {
+    let holding = symbolic_paths_match_evm2(code, tx)?;
+    prop_assert_eq!(holding, 1, "paths holding for the calldata");
+    Ok(())
+}
+
+/// Explored with symbolic calldata, how many paths of `code` hold for `tx`'s calldata, at least
+/// one, each of which ends under it as `code` does in evm2.
+fn symbolic_paths_match_evm2(code: &[u8], tx: &Tx) -> Result<usize, TestCaseError> {
     let mut pool = ExprPool::new();
     let env = Env {
         calldata: Calldata::Symbolic {
@@ -1142,37 +1152,40 @@ fn symbolic_matches_evm2(code: &[u8], tx: &Tx) -> Result<(), TestCaseError> {
             holding.push(path);
         }
     }
-    prop_assert_eq!(holding.len(), 1, "paths holding for the calldata");
-    let ours = match &holding[0].outcome {
-        Outcome::AssertionFailed { pc } => {
-            return Err(TestCaseError::fail(format!(
-                "an assertion failed at {pc:?} with no cheats"
-            )));
-        }
-        Outcome::AssumedAway => {
-            return Err(TestCaseError::fail(
-                "an assume excluded a side with no cheats",
-            ));
-        }
-        Outcome::Halted(Halt::Return(ReturnData::Bytes(data))) => Halt::Return(
-            data.iter()
-                .map(|&byte| Byte::Concrete(byte_value(&mut evaluator, byte)))
-                .collect::<Vec<_>>()
-                .into(),
-        ),
-        Outcome::Halted(halt) => halt.clone(),
-        Outcome::Stuck(stuck) => {
-            prop_assert_eq!(stuck.reason.clone(), StuckReason::StepLimit);
-            return Err(TestCaseError::reject("step limit"));
-        }
-    };
-    prop_assert_eq!(
-        Some(ours),
-        evm2_halt(code, tx).ok(),
-        "code {}",
-        alloy_primitives::hex::encode(code)
-    );
-    Ok(())
+    prop_assert!(!holding.is_empty(), "no path holds for the calldata");
+    let theirs = evm2_halt(code, tx).ok();
+    for path in &holding {
+        let ours = match &path.outcome {
+            Outcome::AssertionFailed { pc } => {
+                return Err(TestCaseError::fail(format!(
+                    "an assertion failed at {pc:?} with no cheats"
+                )));
+            }
+            Outcome::AssumedAway => {
+                return Err(TestCaseError::fail(
+                    "an assume excluded a side with no cheats",
+                ));
+            }
+            Outcome::Halted(Halt::Return(ReturnData::Bytes(data))) => Halt::Return(
+                data.iter()
+                    .map(|&byte| Byte::Concrete(byte_value(&mut evaluator, byte)))
+                    .collect::<Vec<_>>()
+                    .into(),
+            ),
+            Outcome::Halted(halt) => halt.clone(),
+            Outcome::Stuck(stuck) => {
+                prop_assert_eq!(stuck.reason.clone(), StuckReason::StepLimit);
+                return Err(TestCaseError::reject("step limit"));
+            }
+        };
+        prop_assert_eq!(
+            Some(ours),
+            theirs.clone(),
+            "code {}",
+            alloy_primitives::hex::encode(code)
+        );
+    }
+    Ok(holding.len())
 }
 
 /// Creates a contract from a constructor followed by the first `args` bytes of calldata,

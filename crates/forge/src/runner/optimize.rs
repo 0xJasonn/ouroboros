@@ -32,9 +32,16 @@ use crate::replay::{self, Call, Replayer};
 /// Draws, and then mutations, when `--sample` doesn't set how many.
 const DRAWS: usize = 10_000;
 
-/// Whether `function` is an `optimize…` test.
+/// Whether `function` is an `optimize…` test: it returns one `int256`, as a helper that only
+/// shares the name seldom does, or is named `optimize_…`, so one of another type is an error
+/// rather than passed over.
 pub(super) fn is_optimize(function: &alloy_json_abi::Function) -> bool {
-    function.name.starts_with("optimize")
+    function.name.starts_with("optimize_")
+        || function.name.starts_with("optimize") && returns_value(function)
+}
+
+fn returns_value(function: &alloy_json_abi::Function) -> bool {
+    matches!(&function.outputs[..], [output] if output.ty == "int256")
 }
 
 /// When the symbolic search started and how long it may run.
@@ -73,7 +80,7 @@ pub(super) fn optimize(
     set_up_limits: &[Limit],
     options: &Options,
 ) -> Result<Verdict, SolverError> {
-    if !matches!(&test.function.outputs[..], [output] if output.ty == "int256") {
+    if !returns_value(test.function) {
         return Ok(Verdict::Error(String::from(
             "an optimize test returns one int256, the value to make largest",
         )));
@@ -109,7 +116,8 @@ pub(super) fn optimize(
         limit: options.optimize_time,
     };
     let mut limits = Vec::new();
-    let mut returned = false;
+    let mut stuck = Vec::new();
+    let (mut returned, mut reverted) = (false, false);
     for (call, state) in calls
         .calls
         .iter()
@@ -174,12 +182,14 @@ pub(super) fn optimize(
             return Err(failed);
         }
         for path in &exploration.paths {
-            if let Outcome::Stuck(Stuck { pc, reason }) = &path.outcome {
+            reverted |= !matches!(path.outcome, Outcome::Stuck(_) | Outcome::AssumedAway);
+            if let Outcome::Stuck(at @ Stuck { pc, reason }) = &path.outcome {
                 if *reason == StuckReason::LoopBound {
                     limits.push(Limit::Loop(*pc));
                 } else if *reason == StuckReason::HarnessReentry {
                     limits.push(Limit::HarnessReentry(*pc));
                 } else {
+                    stuck.push(at.clone());
                     open.get_or_insert_with(|| {
                         format!("a path is stuck at pc {}: {reason:?}", pc.get())
                     });
@@ -200,6 +210,12 @@ pub(super) fn optimize(
     );
     limits.extend(host.offered());
     let limits = ordered(limits);
+    let cut = limits
+        .iter()
+        .any(|limit| matches!(limit, Limit::Loop(_) | Limit::HarnessReentry(_)));
+    // Why finding no value doesn't show that none is returned. The other limits a verdict
+    // names instead.
+    let searched = open.is_none() && !cut;
     if !limits.is_empty() {
         open.get_or_insert_with(|| format!("the exploration was cut: {}", limits_text(&limits)));
     }
@@ -213,7 +229,13 @@ pub(super) fn optimize(
             reason: open.unwrap_or_else(|| String::from("no returning path's value was found")),
             query: String::new(),
         },
-        None => Verdict::RevertAll { limits: Vec::new() },
+        None if !stuck.is_empty() => Verdict::Stuck(stuck),
+        None if !searched => Verdict::Unknown {
+            reason: format!("no value was found; {}", open.unwrap_or_default()),
+            query: String::new(),
+        },
+        None if reverted => Verdict::RevertAll { limits },
+        None => Verdict::Vacuous { limits },
     })
 }
 

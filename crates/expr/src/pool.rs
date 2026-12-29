@@ -374,11 +374,11 @@ fn submasks(mask: U256, limit: usize) -> Option<Vec<U256>> {
 /// How far down [`ExprPool::zero_in`] looks: enough for solc's masked merges.
 const KNOWN_ZERO_DEPTH: u8 = 4;
 
-/// How far down [`ExprPool::known_bits`] looks: enough for solc's short `bytes` length,
-/// `and(shr(1, or(and(data, not(0xff)), length * 2)), 0x7f)`.
 /// How many levels of choices [`Pool::unmasked`] looks through.
 const UNMASK_DEPTH: u8 = 4;
 
+/// How far down [`ExprPool::known_bits`] looks: enough for solc's short `bytes` length,
+/// `and(shr(1, or(and(data, not(0xff)), length * 2)), 0x7f)`.
 const KNOWN_BITS_DEPTH: u8 = 6;
 
 /// The most powers [`ExprPool::power_table`] lists for an odd base: as many as a byte exponent

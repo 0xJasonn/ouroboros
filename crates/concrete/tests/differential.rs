@@ -133,6 +133,7 @@ fn concrete_config(fork: Hardfork) -> Config {
         cheatcodes: false,
         tx_gas_cap: true,
         isolate: false,
+        one_test: false,
         semantics: Semantics::Forge,
         // The fast loop from the first run, so these compare its translation.
         translate_after: 0,

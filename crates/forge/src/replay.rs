@@ -22,6 +22,7 @@ use ouroboros_expr::{BinOp, evm};
 use crate::artifacts::Index;
 use crate::env::Vars;
 use crate::natspec::PanicCodes;
+use crate::repro::Form;
 use crate::runner::PANIC;
 
 /// What an svm `create*` cheat returned on the path, in the order the path called them.
@@ -436,6 +437,30 @@ impl<'a> Replayer<'a> {
     }
 }
 
+impl<'a> Replayer<'a> {
+    /// A replayer that runs `inputs` as forge runs their repro in `form`: its calls, made in a
+    /// test, have what they call run without `isolate` and in one transaction, and so does
+    /// `setUp()` where the test calls it.
+    ///
+    /// # Errors
+    ///
+    /// When the deployment or `setUp()` doesn't succeed that way.
+    pub(crate) fn as_repro(inputs: &Inputs<'a>, form: Form) -> Result<Self, Disagreement> {
+        let mut interp = start(inputs, ());
+        let in_test = |interp: &mut Interp<'a, ()>| {
+            interp.config.isolate = false;
+            interp.config.one_test = true;
+        };
+        match form {
+            Form::Deploys => in_test(&mut interp),
+            Form::Inherits => {}
+        }
+        let mut replayer = Self::deployed(interp, inputs)?;
+        in_test(&mut replayer.interp);
+        Ok(replayer)
+    }
+}
+
 impl<'a, R: Recorder> Replayer<'a, R> {
     /// [`Replayer::new`], with `rec` recording the runs.
     ///
@@ -443,7 +468,11 @@ impl<'a, R: Recorder> Replayer<'a, R> {
     ///
     /// When the deployment or `setUp()` doesn't succeed, as [`replay`] reports it.
     pub fn with(inputs: &Inputs<'a>, rec: R) -> Result<Self, Disagreement> {
-        let mut interp = start(inputs, rec);
+        Self::deployed(start(inputs, rec), inputs)
+    }
+
+    /// A replayer that deploys `inputs` in `interp`.
+    fn deployed(mut interp: Interp<'a, R>, inputs: &Inputs<'a>) -> Result<Self, Disagreement> {
         let (values, generated) = path_values(inputs.created.clone());
         interp.path_values = Some(values.into());
         interp.arbitrary_values = generated;
@@ -797,9 +826,15 @@ pub(crate) fn run_call<R: Recorder>(
         .map(|account| account.nonce);
     let (time, blocks) = call.delay;
     if !time.is_zero() || !blocks.is_zero() {
-        // As a fuzzer waits: the block moves, the EIP-2935 history stays as it was.
         interp.block.timestamp = interp.block.timestamp.wrapping_add(time);
-        interp.block.number = interp.block.number.wrapping_add(blocks);
+        let number = interp.block.number.wrapping_add(blocks);
+        if interp.config.one_test {
+            // As a test waits, with `vm.roll`.
+            interp.roll(number);
+        } else {
+            // As a fuzzer waits: the block moves, the EIP-2935 history stays as it was.
+            interp.block.number = number;
+        }
     }
     let tx = Tx {
         caller: call.sender,

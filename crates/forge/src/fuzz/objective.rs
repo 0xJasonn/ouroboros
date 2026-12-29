@@ -28,7 +28,7 @@ use rustc_hash::FxHashMap;
 
 use super::climb::{Climb, LONGEST, Moves, Setting, Tuned, dusted, measure};
 use super::compound::{Compound, Found, LONGEST_COMPOUND, Lead};
-use super::{Check, Context, End, Step, shown, shrink_with, single_pranks, steps_to};
+use super::{Check, Context, End, Step, repro_form, shown, shrink_with, single_pranks, steps_to};
 use crate::diagnose;
 use crate::replay::{self, Call, Failure};
 use crate::repro::{Ending, Repro};
@@ -512,7 +512,9 @@ impl Search {
         open: String,
     ) -> Option<(Verdict, Option<Repro>)> {
         let Some(best) = self.best else {
-            return Some((Verdict::RevertAll { limits: Vec::new() }, None));
+            let reason = format!("no value was found; it returned none in {open}");
+            let query = String::new();
+            return Some((Verdict::Unknown { reason, query }, None));
         };
         if let Some(shared) = shared
             && let Some(theirs) = &*shared.best.lock().unwrap_or_else(PoisonError::into_inner)
@@ -575,6 +577,13 @@ impl Search {
             }
         }
         let repro = Repro {
+            form: repro_form(context, |replayer| {
+                let returned = replayer.returned(&calls(&steps));
+                returned
+                    .ok()
+                    .and_then(value_of)
+                    .is_some_and(|returned| returned >= value)
+            }),
             start: context.inputs.start,
             balances: context.inputs.balances.clone(),
             calls: steps.iter().map(|step| step.call.clone()).collect(),

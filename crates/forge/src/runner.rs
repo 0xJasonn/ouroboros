@@ -324,9 +324,6 @@ impl Options {
         if let Some(merge) = overrides.merge_diamonds {
             options.config.merge_diamonds = merge;
         }
-        if let Some(runs) = overrides.sample {
-            options.sample = runs;
-        }
         if let Some(first) = overrides.concrete_first {
             options.concrete_first = first;
         }
@@ -613,7 +610,8 @@ pub enum Verdict {
         counterexample: Vec<(String, String)>,
         reason: String,
     },
-    /// A failing path the solver couldn't decide, with the query it was sent.
+    /// A failing path the solver couldn't decide, with the query it was sent; or, without a
+    /// query, an `optimize…` or `rounding…` test whose search found no value and left inputs out.
     Unknown { reason: String, query: String },
     /// Some path couldn't be followed to its end, so the test is incomplete.
     Stuck(Vec<Stuck>),
@@ -1901,26 +1899,36 @@ const WORKER_STACK: usize = 8 << 20;
 /// it failed.
 type Starts = Result<(Address, Vec<State>, Vec<Limit>), String>;
 
-/// `verdict`, limited by [`Limit::Forgery`] if a query assumed it: a verdict that found no
-/// failure is BOUNDED, and REVERT_ALL and VACUOUS name it.
+/// `verdict`, limited by [`Limit::Forgery`] if a query assumed it.
 fn with_forgery(pool: &ExprPool, verdict: Verdict) -> Verdict {
-    if !pool.signers().assumed() {
+    if pool.signers().assumed() {
+        limited(verdict, [Limit::Forgery])
+    } else {
+        verdict
+    }
+}
+
+/// `verdict`, which holds within `by` too: a verdict that found no failure is BOUNDED, and
+/// REVERT_ALL, VACUOUS and MAX name them.
+fn limited(verdict: Verdict, by: impl IntoIterator<Item = Limit>) -> Verdict {
+    let by: Vec<Limit> = by.into_iter().collect();
+    if by.is_empty() {
         return verdict;
     }
     match verdict {
         Verdict::Pass { paths } => Verdict::Bounded {
             paths,
-            limits: vec![Limit::Forgery],
+            limits: ordered(by),
         },
         Verdict::Bounded { paths, limits } => Verdict::Bounded {
             paths,
-            limits: ordered(limits.into_iter().chain([Limit::Forgery])),
+            limits: ordered(limits.into_iter().chain(by)),
         },
         Verdict::RevertAll { limits } => Verdict::RevertAll {
-            limits: ordered(limits.into_iter().chain([Limit::Forgery])),
+            limits: ordered(limits.into_iter().chain(by)),
         },
         Verdict::Vacuous { limits } => Verdict::Vacuous {
-            limits: ordered(limits.into_iter().chain([Limit::Forgery])),
+            limits: ordered(limits.into_iter().chain(by)),
         },
         Verdict::Fail { .. }
         | Verdict::ReplayMismatch { .. }
@@ -1937,7 +1945,7 @@ fn with_forgery(pool: &ExprPool, verdict: Verdict) -> Verdict {
         } => Verdict::Max {
             value,
             inputs,
-            open: open.or_else(|| Some(String::from(NO_FORGERY))),
+            open: open.or_else(|| Some(limits_text(&ordered(by)))),
         },
     }
 }
@@ -2572,25 +2580,7 @@ fn run_test(
     if !stuck.is_empty() {
         return Ok(Verdict::Stuck(stuck));
     }
-    // A passing path the branch checker couldn't rule out may still be one no input
-    // reaches; then the verdict rests on whether any input reaches a reverting one. A cut
-    // loop or harness re-entry bounds the verdict whatever the paths did: past the cut is
-    // behaviour no path explored, so even with every passing path unreachable the test is
-    // BOUNDED, which already says it isn't a proof, rather than VACUOUS.
-    if bounded.is_empty() && reentered.is_empty() {
-        match passing.any(pool, options.asker())? {
-            Reach::Yes => {}
-            Reach::Unknown(verdict) => return Ok(verdict),
-            Reach::No => {
-                return Ok(match reverting.any(pool, options.asker())? {
-                    Reach::Yes => Verdict::RevertAll { limits: Vec::new() },
-                    // Every path was assumed away or can't be reached by any input.
-                    Reach::No => Verdict::Vacuous { limits: Vec::new() },
-                    Reach::Unknown(verdict) => verdict,
-                });
-            }
-        }
-    }
+    let whole = bounded.is_empty() && reentered.is_empty();
     // The arguments' lengths, and those of every call `createCalldata` offered, limit
     // the verdict whatever the paths through them did.
     let limits = ordered(
@@ -2609,6 +2599,25 @@ fn run_test(
             .chain(reentry_cut.then_some(Limit::Reentry(options.config.reentry_depth)))
             .chain(assumptions),
     );
+    // A passing path the branch checker couldn't rule out may still be one no input
+    // reaches; then the verdict rests on whether any input reaches a reverting one. A cut
+    // loop or harness re-entry bounds the verdict whatever the paths did: past the cut is
+    // behaviour no path explored, so even with every passing path unreachable the test is
+    // BOUNDED, which already says it isn't a proof, rather than VACUOUS.
+    if whole {
+        match passing.any(pool, options.asker())? {
+            Reach::Yes => {}
+            Reach::Unknown(verdict) => return Ok(verdict),
+            Reach::No => {
+                return Ok(match reverting.any(pool, options.asker())? {
+                    Reach::Yes => Verdict::RevertAll { limits },
+                    // Every path was assumed away or can't be reached by any input.
+                    Reach::No => Verdict::Vacuous { limits },
+                    Reach::Unknown(verdict) => verdict,
+                });
+            }
+        }
+    }
     Ok(if limits.is_empty() {
         Verdict::Pass { paths: passes }
     } else {

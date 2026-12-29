@@ -198,8 +198,11 @@ fn every_fixture_failure_the_fuzzer_finds_replays() {
                     }
                     Verdict::NoFailure { .. } => held += 1,
                     // An objective's value, which a fresh deployment returned again, or that it
-                    // never returns one.
-                    Verdict::Max { .. } | Verdict::RevertAll { .. } => raised += 1,
+                    // returned none.
+                    Verdict::Max { .. } => raised += 1,
+                    Verdict::Unknown { reason, .. } if reason.starts_with("no value was found") => {
+                        raised += 1;
+                    }
                     Verdict::Error(error) => {
                         errors.push(format!("{}.{invariant}: {error}", artifact.name));
                     }
@@ -216,6 +219,7 @@ fn every_fixture_failure_the_fuzzer_finds_replays() {
                     | Verdict::Unknown { .. }
                     | Verdict::Stuck(_)
                     | Verdict::Bounded { .. }
+                    | Verdict::RevertAll { .. }
                     | Verdict::Vacuous { .. }
                     | Verdict::NotFound { .. }
                     | Verdict::Rounding { .. }) => panic!("{invariant}: the fuzzer gave {other:?}"),
@@ -665,9 +669,10 @@ fn objectives_run_beside_invariants_and_never_fail() {
         matches!(found["invariant_holds()"], Verdict::Fail { .. }),
         "{found:?}"
     );
-    assert_eq!(
-        found["optimize_reverts()"],
-        Verdict::RevertAll { limits: Vec::new() }
+    assert!(
+        matches!(&found["optimize_reverts()"], Verdict::Unknown { reason, .. }
+            if reason.starts_with("no value was found; it returned none in a search of ")),
+        "{found:?}"
     );
     let Verdict::Max { value, inputs, .. } = &found["optimize_count()"] else {
         panic!("{found:?}");

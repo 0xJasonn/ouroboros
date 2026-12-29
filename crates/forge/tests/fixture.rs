@@ -352,16 +352,15 @@ fn counter_tests_get_the_verdicts_their_comments_give() {
         verdict(&results, "check_assumed_small(uint256)"),
         Verdict::Pass { .. }
     ));
-    for test in [
-        "check_assume_nothing(uint256)",
-        "check_assume_a_zero_hash(uint256)",
-    ] {
-        assert_eq!(
-            verdict(&results, test),
-            &Verdict::Vacuous { limits: Vec::new() },
-            "{test}"
-        );
-    }
+    assert_eq!(
+        verdict(&results, "check_assume_nothing(uint256)"),
+        &Verdict::Vacuous { limits: Vec::new() }
+    );
+    let zero_hash = verdict(&results, "check_assume_a_zero_hash(uint256)");
+    assert!(
+        matches!(zero_hash, Verdict::Vacuous { limits } if matches!(limits[..], [Limit::Preimage(_)])),
+        "{zero_hash:?}"
+    );
     assert!(matches!(
         verdict(&results, "check_expect_revert()"),
         Verdict::Pass { .. }
@@ -3715,7 +3714,12 @@ fn invariants_follow_forge() {
             "InvAlwaysRevertingInvariantTest",
             "invariant_always_reverts()"
         ),
-        (&Verdict::RevertAll { limits: Vec::new() }, &[1, 1, 1][..])
+        (
+            &Verdict::RevertAll {
+                limits: vec![Limit::Depth(2)]
+            },
+            &[1, 1, 1][..]
+        )
     );
     assert_eq!(
         reverted_on(
@@ -6742,7 +6746,9 @@ fn an_invariant_counts_the_states_it_assumes_away() {
     let nothing = result("invariant_nothing()");
     assert_eq!(
         nothing.verdict,
-        Verdict::Vacuous { limits: Vec::new() },
+        Verdict::Vacuous {
+            limits: vec![Limit::Depth(1)]
+        },
         "{nothing:?}"
     );
     assert_eq!(nothing.assumed_away_on, 2);
@@ -9653,6 +9659,153 @@ fn fuzz_writes_each_failure_as_a_forge_test_that_forge_fails() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// forge's `isolate` raises the test contract's nonce with each call `setUp()` makes, which moves
+/// what it creates next. A repro has forge call that `setUp()` itself, so its calls reach the
+/// contracts the fuzzer's did. What a call after `setUp()` creates can't be moved back: the
+/// repro says that it may pass.
+#[test]
+fn a_repro_reaches_what_an_isolated_set_up_creates_or_says_it_may_not() {
+    let fixture = Path::new(FORGE).join("tests/fixtures/basic");
+    let root = tmp_dir().join("fuzz_cli_repro_isolate");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("test")).unwrap();
+    std::fs::copy(fixture.join("foundry.toml"), root.join("foundry.toml")).unwrap();
+    std::fs::copy(
+        fixture.join("test/Repro.t.sol"),
+        root.join("test/Repro.t.sol"),
+    )
+    .unwrap();
+    let repros = root.join("test/repro");
+    let fuzz = |contract: &str, isolate: &str| {
+        let output = binary()
+            .arg("fuzz")
+            .args(["--no-status", "--calls", "2000", "--seed", "1"])
+            .args(["--contract", contract])
+            .arg("--root")
+            .arg(&root)
+            .arg("--repro")
+            .arg(&repros)
+            .env("FOUNDRY_ISOLATE", isolate)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let forge = |test: &str, isolate: &str| {
+        let output = Command::new("forge")
+            .args(["test", "--match-path", "test/repro/*"])
+            .args(["--match-test", test])
+            .env("FOUNDRY_ISOLATE", isolate)
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let read = |name: &str| std::fs::read_to_string(repros.join(name)).unwrap();
+    let set_up = "Repro_ReproSetUpTest_invariant_not_broken.t.sol";
+    for (isolate, inherits) in [("true", true), ("false", false)] {
+        let stdout = fuzz("ReproSetUpTest", isolate);
+        assert!(stdout.contains("[FAIL] invariant_not_broken()"), "{stdout}");
+        assert!(!stdout.contains("may pass in forge"), "{stdout}");
+        assert_eq!(read(set_up).contains(" is ReproSetUpTest {"), inherits);
+        let ran = forge("^test_invariant_not_broken", isolate);
+        assert!(
+            ran.contains("[FAIL: panic: assertion failed (0x01)] test_invariant_not_broken()"),
+            "{ran}"
+        );
+    }
+    let stdout = fuzz("ReproHandlerTest", "true");
+    assert!(
+        stdout.contains("[FAIL] invariant_child_elsewhere()"),
+        "{stdout}"
+    );
+    assert!(stdout.contains(" (may pass in forge: "), "{stdout}");
+    let handler = read("Repro_ReproHandlerTest_invariant_child_elsewhere.t.sol");
+    assert!(handler.contains("which this test may not"), "{handler}");
+    let ran = forge("^test_invariant_child_elsewhere", "true");
+    assert!(
+        ran.contains("[PASS] test_invariant_child_elsewhere()"),
+        "{ran}"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A repro runs as one forge test, where an account that selfdestructs keeps its code, waiting
+/// fills the block history, and a caught panic fails nothing: each repro says it may pass, and
+/// does. One that waits with nothing reading the history still fails.
+#[test]
+fn a_repro_that_needs_calls_to_be_transactions_says_it_may_pass() {
+    let fixture = Path::new(FORGE).join("tests/fixtures/basic");
+    let root = tmp_dir().join("fuzz_cli_repro_one_test");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("test")).unwrap();
+    for file in [
+        "foundry.toml",
+        "test/Cheats.sol",
+        "test/SelfDestruct.t.sol",
+        "test/InvariantDelays.t.sol",
+        "test/Invariant.t.sol",
+    ] {
+        std::fs::copy(fixture.join(file), root.join(file)).unwrap();
+    }
+    let output = binary()
+        .arg("fuzz")
+        .args(["--no-status", "--calls", "2000", "--seed", "1"])
+        .args([
+            "--match-test",
+            "the_last_has_code|the_history_fills|blocks_stay|invariant_true$",
+        ])
+        .arg("--root")
+        .arg(&root)
+        .arg("--repro")
+        .arg("test/repro")
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let output = Command::new("forge")
+        .args(["test", "--match-path", "test/repro/*"])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    let ran = String::from_utf8_lossy(&output.stdout).into_owned();
+    for (repro, passes, why) in [
+        (
+            "SelfDestructInvariantTest_invariant_the_last_has_code",
+            true,
+            "which this test may not",
+        ),
+        (
+            "InvariantDelaysTest_invariant_the_history_fills_with_the_blocks",
+            true,
+            "which this test may not",
+        ),
+        (
+            "InvHandlerCaughtAssertTest_invariant_true",
+            true,
+            "a panic that a caller catches",
+        ),
+        (
+            "InvariantDelaysTest_invariant_blocks_stay",
+            false,
+            "which `forge test` fails.",
+        ),
+    ] {
+        let line = stdout
+            .lines()
+            .find(|line| line.contains(repro))
+            .unwrap_or_else(|| panic!("no {repro} in {stdout}"));
+        assert_eq!(line.ends_with("see its first lines)"), passes, "{line}");
+        let text =
+            std::fs::read_to_string(root.join(format!("test/repro/Repro_{repro}.t.sol"))).unwrap();
+        assert!(text.contains(why), "{text}");
+        let (_, suite) = ran
+            .split_once(&format!(":Repro_{repro}\n"))
+            .unwrap_or_else(|| panic!("no {repro} in {ran}"));
+        assert_eq!(suite.starts_with("[PASS]"), passes, "{repro}: {suite}");
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// Morpho's market gate, a hash of the whole struct a call takes, symbolically: `borrow`
 /// takes the struct setUp created a market with, a preimage setUp's concrete hash recorded,
 /// and after a `create` the struct it took, the two hashes equal by their inputs.
@@ -10823,9 +10976,104 @@ fn a_rounding_test_reports_its_largest_errors_each_way() {
         matches!(verdict(&results, "rounding_two_values(uint8)"), Verdict::Error(reason) if reason.contains("one number")),
         "{results:?}"
     );
+    assert!(
+        matches!(verdict(&results, "rounding_reverts(uint8)"), Verdict::Unknown { reason, .. }
+            if reason == "no value was found; none of 10000 draws of the arguments returned"),
+        "{results:?}"
+    );
+}
+
+#[test]
+fn a_helper_named_like_an_optimize_or_rounding_test_is_not_one() {
+    let results = run_fixture("basic", "PrefixedHelpersTest");
+    let mut tests: Vec<&str> = results
+        .iter()
+        .map(|result| result.signature.as_str())
+        .collect();
+    tests.sort_unstable();
     assert_eq!(
-        verdict(&results, "rounding_reverts(uint8)"),
-        &Verdict::RevertAll { limits: Vec::new() }
+        tests,
+        ["check_nothing()", "optimizeThree()", "roundingThird(uint8)"]
+    );
+}
+
+/// A search that found no value says REVERT_ALL only if it looked everywhere its limits allow.
+#[test]
+fn an_optimize_test_without_a_value_says_what_cut_the_search() {
+    let results = run_fixture("basic", "NothingFoundTest");
+    let shown = |test: &str| {
+        let (label, detail) = runner::show(verdict(&results, test));
+        format!("{label} {detail}")
+    };
+    assert_eq!(
+        shown("optimize_lengths(bytes)"),
+        "REVERT_ALL every path reverted; only lengths data in {0,65,1024}"
+    );
+    assert_eq!(
+        shown("optimize_assumed_away(bytes)"),
+        "VACUOUS no input reaches the end of any path; only lengths data in {0,65,1024}"
+    );
+    assert!(
+        shown("optimize_past_the_loop_bound(uint256)")
+            .starts_with("UNKNOWN no value was found; the exploration was cut: cut at the loop"),
+        "{results:?}"
+    );
+    assert!(
+        shown("optimize_unsupported(uint256)").contains("UnsupportedCheatcode"),
+        "{results:?}"
+    );
+    assert!(
+        matches!(
+            verdict(&results, "optimize_unsupported(uint256)"),
+            Verdict::Stuck(_)
+        ),
+        "{results:?}"
+    );
+    assert!(
+        shown("optimize_after_calls()")
+            .starts_with("UNKNOWN no value was found; no calls were made after setUp()"),
+        "{results:?}"
+    );
+}
+
+/// REVERT_ALL and VACUOUS name the limits they hold within, as BOUNDED does: a length or a
+/// depth past them may pass.
+#[test]
+fn a_verdict_that_checked_nothing_names_its_limits() {
+    let checks = run_fixture("basic", "NothingFoundTest");
+    let invariants = run_fixture("basic", "NothingFoundInvariantTest");
+    let shown = |results: &[TestResult], test: &str| {
+        let (label, detail) = runner::show(verdict(results, test));
+        format!("{label} {detail}")
+    };
+    assert_eq!(
+        shown(&checks, "check_lengths_revert(bytes)"),
+        "REVERT_ALL every path reverted; only lengths data in {0,65,1024}"
+    );
+    assert_eq!(
+        shown(&checks, "check_lengths_assumed_away(bytes)"),
+        "VACUOUS no input reaches the end of any path; only lengths data in {0,65,1024}"
+    );
+    assert_eq!(
+        shown(&invariants, "invariant_reverts()"),
+        "REVERT_ALL every path reverted; only lengths Gate.put.data in {0,65,1024}; \
+         only sequences of up to 2 calls"
+    );
+    assert_eq!(
+        shown(&invariants, "invariant_assumed_away()"),
+        "VACUOUS no input reaches the end of any path; only lengths Gate.put.data in \
+         {0,65,1024}; only sequences of up to 2 calls"
+    );
+    // A call cut where it enters the test is behaviour no path explored, as a cut loop is.
+    let cut = run_fixture("basic", "NothingFoundReentryInvariantTest");
+    let Verdict::Bounded { paths: 0, limits } = verdict(&cut, "invariant_reverts()") else {
+        panic!("{cut:?}");
+    };
+    assert!(
+        limits
+            .iter()
+            .any(|limit| matches!(limit, Limit::HarnessReentry(_))),
+        "{limits:?}"
     );
 }
 

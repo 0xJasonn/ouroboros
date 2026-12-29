@@ -142,6 +142,9 @@ pub struct Config {
     /// price of zero. Its refund is capped as a transaction's and goes to the caller. A
     /// `STATICCALL` from that frame first makes every account and slot cold.
     pub isolate: bool,
+    /// Whether the transactions stand for calls one forge test makes: what `SELFDESTRUCT`
+    /// destroys then stays until the test ends, so none of them deletes it.
+    pub one_test: bool,
     pub semantics: Semantics,
     /// How long code runs untranslated: until the careful loop has run this many jumps in it
     /// for each of its instructions; 0 translates it the first time it runs, as
@@ -184,6 +187,7 @@ impl Default for Config {
             cheatcodes: false,
             tx_gas_cap: true,
             isolate: false,
+            one_test: false,
             semantics: Semantics::Forge,
             translate_after: 0,
         }

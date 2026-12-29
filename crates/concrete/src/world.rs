@@ -417,6 +417,11 @@ impl World {
         self.stamps.resize(self.accounts.len(), 0);
     }
 
+    /// Keeps the accounts `SELFDESTRUCT` destroyed when the transaction ends.
+    pub(crate) fn spare_destroyed(&mut self) {
+        self.destroyed.clear();
+    }
+
     /// Ends a transaction: the accounts `SELFDESTRUCT` destroyed lose their code, storage,
     /// nonce and balance, through the journal so that [`World::delta`] has them, and with
     /// `delete`, before EIP-161, are [`World::gone`]; then the zero slots it touched leave

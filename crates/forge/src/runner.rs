@@ -3385,7 +3385,7 @@ fn replay_inputs<'a>(
         .collect();
     replay::Inputs {
         calls,
-        created,
+        created: Some(created),
         ..bare_inputs(artifact, index, env)
     }
 }
@@ -3410,7 +3410,7 @@ pub(crate) fn bare_inputs<'a>(
         start: StartBlock::FORGE,
         installs: Vec::new(),
         deployer: Address::ZERO,
-        created: Vec::new(),
+        created: None,
         index,
         env,
         isolate: false,

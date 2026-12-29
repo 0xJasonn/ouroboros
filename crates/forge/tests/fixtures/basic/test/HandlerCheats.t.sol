@@ -96,6 +96,95 @@ contract HandlerFeeTest is Cheats {
     }
 }
 
+contract Simulator is Cheats {
+    SimVm internal constant sim = SimVm(address(vm));
+    uint256 public simulated;
+    uint256 public left;
+    uint256 internal lasting;
+
+    /// What a step would do, then undone: only the count stays, written after.
+    function simulate() external {
+        uint256 id = sim.snapshotState();
+        left++;
+        require(left == 1);
+        assert(sim.revertToState(id));
+        simulated++;
+    }
+
+    function take() external {
+        lasting = sim.snapshotState();
+    }
+
+    /// To another call's snapshot, which the fuzzer doesn't follow.
+    function back() external {
+        require(lasting != 0);
+        sim.revertToState(lasting);
+    }
+}
+
+/// Fails only after a handler that reverts to its own snapshot, thrice.
+contract HandlerSnapshotTest {
+    Simulator internal simulator;
+
+    function setUp() public {
+        simulator = new Simulator();
+    }
+
+    function targetContracts() public view returns (address[] memory targets) {
+        targets = new address[](1);
+        targets[0] = address(simulator);
+    }
+
+    function invariant_few_simulations() public view {
+        assert(simulator.simulated() < 3);
+    }
+
+    function invariant_undone() public view {
+        assert(simulator.left() == 0);
+    }
+}
+
+contract Dice is Cheats {
+    uint256 public sixes;
+    uint256 public last;
+    bytes public drawn;
+
+    function roll() external {
+        last = SimVm(address(vm)).randomUint(1, 6);
+        if (last == 6) sixes++;
+        drawn = SimVm(address(vm)).randomBytes(33);
+    }
+}
+
+/// Fails only on what a handler draws at random, never outside its range.
+contract HandlerRandomTest {
+    Dice internal dice;
+
+    function setUp() public {
+        dice = new Dice();
+    }
+
+    function targetContracts() public view returns (address[] memory targets) {
+        targets = new address[](1);
+        targets[0] = address(dice);
+    }
+
+    function invariant_few_sixes() public view {
+        assert(dice.sixes() < 2);
+    }
+
+    function invariant_in_range() public view {
+        assert(dice.last() < 7 && (dice.last() == 0 || dice.drawn().length == 33));
+    }
+}
+
+interface SimVm {
+    function snapshotState() external returns (uint256);
+    function revertToState(uint256 id) external returns (bool);
+    function randomUint(uint256 min, uint256 max) external returns (uint256);
+    function randomBytes(uint256 length) external view returns (bytes memory);
+}
+
 interface MockVm {
     function mockCall(address callee, bytes calldata data, bytes calldata answer) external;
 }

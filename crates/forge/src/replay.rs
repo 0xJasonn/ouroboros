@@ -124,7 +124,9 @@ pub struct Inputs<'a> {
     /// runner's `chimera_installs` gives it, from `deployer`.
     pub installs: Vec<(Address, Vec<u8>)>,
     pub deployer: Address,
-    pub created: Vec<Created>,
+    /// What the path's cheats gave it, in order; `None` for a fuzzer's calls, which follow no
+    /// path.
+    pub created: Option<Vec<Created>>,
     pub index: &'a Index,
     /// What `vm.env*` reads.
     pub env: &'a Vars,
@@ -258,9 +260,7 @@ pub struct WrapAt {
 /// that returned and whose callers all did: a frame that failed undid what it computed.
 pub fn replay_wrap(mut inputs: Inputs<'_>, at: WrapAt) -> Result<(), Disagreement> {
     let mut interp = start(&inputs, WrapWatch::new(at));
-    let (values, generated) = path_values(std::mem::take(&mut inputs.created));
-    interp.path_values = Some(values.into());
-    interp.arbitrary_values = generated;
+    follow(&mut interp, inputs.created.take());
     let replayed = deploy(&mut interp, &inputs).and_then(|()| {
         let Some((last, before)) = inputs.calls.split_last() else {
             return Err(Disagreement::Setup(String::from("no call to replay")));
@@ -380,9 +380,7 @@ impl Recorder for WrapWatch {
 /// Replays `inputs`, which must fail as `failure` says.
 pub fn replay(mut inputs: Inputs<'_>, failure: Failure) -> Result<(), Disagreement> {
     let mut interp = start(&inputs, ());
-    let (values, generated) = path_values(std::mem::take(&mut inputs.created));
-    interp.path_values = Some(values.into());
-    interp.arbitrary_values = generated;
+    follow(&mut interp, inputs.created.take());
     deploy(&mut interp, &inputs)
         .and_then(|()| sequence(&mut interp, &inputs.calls, failure, |_| {}))
         .map_err(|disagreement| gas_first(interp.out_of_gas, disagreement))
@@ -419,7 +417,7 @@ pub struct Replayer<'a, R: Recorder = ()> {
     /// The state after `setUp()` at its root, and a state for each call of the sequence
     /// running, which the next sequence forgets.
     tree: Tree,
-    values: VecDeque<PathValue>,
+    values: Option<VecDeque<PathValue>>,
     /// The code that ran out of gas in the deployment or `setUp()`, which each sequence
     /// starts with.
     out_of_gas: Option<Address>,
@@ -473,14 +471,12 @@ impl<'a, R: Recorder> Replayer<'a, R> {
 
     /// A replayer that deploys `inputs` in `interp`.
     fn deployed(mut interp: Interp<'a, R>, inputs: &Inputs<'a>) -> Result<Self, Disagreement> {
-        let (values, generated) = path_values(inputs.created.clone());
-        interp.path_values = Some(values.into());
-        interp.arbitrary_values = generated;
+        follow(&mut interp, inputs.created.clone());
         deploy(&mut interp, inputs)
             .map_err(|disagreement| gas_first(interp.out_of_gas, disagreement))?;
         let tree = Tree::new(&interp);
         // What the deployment left of the path's values, which each sequence starts with.
-        let values = interp.path_values.clone().unwrap_or_default();
+        let values = interp.path_values.clone();
         let out_of_gas = interp.out_of_gas;
         Ok(Self {
             interp,
@@ -498,9 +494,9 @@ impl<'a, R: Recorder> Replayer<'a, R> {
             values,
             out_of_gas,
         } = self;
-        interp.snapshot_failure = false;
+        interp.forget_snapshot_failure();
         interp.out_of_gas = *out_of_gas;
-        interp.path_values = Some(values.clone());
+        interp.path_values.clone_from(values);
         let replayed = sequence(interp, calls, failure, |interp| {
             tree.keep(interp);
         });
@@ -520,9 +516,9 @@ impl<'a, R: Recorder> Replayer<'a, R> {
             values,
             out_of_gas,
         } = self;
-        interp.snapshot_failure = false;
+        interp.forget_snapshot_failure();
         interp.out_of_gas = *out_of_gas;
-        interp.path_values = Some(values.clone());
+        interp.path_values.clone_from(values);
         let mut last = Ok(None);
         for call in calls {
             let outcome = run_call(interp, call);
@@ -579,9 +575,9 @@ impl<'a, R: Recorder> Replayer<'a, R> {
             values,
             out_of_gas,
         } = self;
-        interp.snapshot_failure = false;
+        interp.forget_snapshot_failure();
         interp.out_of_gas = *out_of_gas;
-        interp.path_values = Some(values.clone());
+        interp.path_values.clone_from(values);
         let outcome = run_call(interp, call);
         // A call that ends the replay leaves the world as it was.
         if outcome.is_ok() {
@@ -687,9 +683,7 @@ fn sequence<'a, R: Recorder>(
 /// When the rerun's setup or a call fails to run, as [`replay`] would report it.
 pub(crate) fn trace(mut inputs: Inputs<'_>) -> Result<crate::trace::Traces, Disagreement> {
     let mut interp = start(&inputs, crate::trace::Tracer::default());
-    let (values, generated) = path_values(std::mem::take(&mut inputs.created));
-    interp.path_values = Some(values.into());
-    interp.arbitrary_values = generated;
+    follow(&mut interp, inputs.created.take());
     deploy(&mut interp, &inputs)?;
     let names = crate::trace::Names::new(inputs.index);
     crate::trace::calls(&mut interp, &inputs.calls, &names)
@@ -700,9 +694,7 @@ pub(crate) fn trace(mut inputs: Inputs<'_>) -> Result<crate::trace::Traces, Disa
 /// no balance wraps it.
 pub fn replay_profit(mut inputs: Inputs<'_>, attackers: &[Address]) -> Result<U512, Disagreement> {
     let mut interp = start(&inputs, ());
-    let (values, generated) = path_values(std::mem::take(&mut inputs.created));
-    interp.path_values = Some(values.into());
-    interp.arbitrary_values = generated;
+    follow(&mut interp, inputs.created.take());
     deploy(&mut interp, &inputs)?;
     let held = |interp: &Interp<'_, ()>| {
         attackers
@@ -732,8 +724,8 @@ pub fn replay_profit(mut inputs: Inputs<'_>, attackers: &[Address]) -> Result<U5
 
 /// Whether ds-test's `failed` flag is set, or a revert to a state snapshot cleared it after
 /// it was: forge fails the test either way.
-fn ds_test_failed<R: Recorder>(interp: &Interp<'_, R>) -> bool {
-    interp.snapshot_failure
+pub(crate) fn ds_test_failed<R: Recorder>(interp: &Interp<'_, R>) -> bool {
+    interp.snapshot_failure()
         || interp
             .world
             .accounts
@@ -785,6 +777,15 @@ pub(crate) fn target_failure<R: Recorder>(
         .find(|&&code| codes.fails(code))
         .map(|&code| Failure::NestedPanic(code))
         .or_else(|| invariant_failure(interp, outcome, codes))
+}
+
+/// Has `interp` give its cheats the values `created`, if there is a path to follow.
+fn follow<R: Recorder>(interp: &mut Interp<'_, R>, created: Option<Vec<Created>>) {
+    if let Some(created) = created {
+        let (values, generated) = path_values(created);
+        interp.path_values = Some(values.into());
+        interp.arbitrary_values = generated;
+    }
 }
 
 /// The path's values in the order its cheats took them, and apart from them the values its

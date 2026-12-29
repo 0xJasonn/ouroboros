@@ -544,6 +544,47 @@ fn a_call_that_changes_only_the_cheats_state_is_kept() {
     assert!(*time >= I256::try_from(5 * 86_400).unwrap(), "{found:?}");
 }
 
+/// A handler that reverts to a snapshot it took, or draws at random, runs, and its failure
+/// replays with the same draws. One that reverts to an earlier call's snapshot doesn't, and a
+/// warning names it.
+#[test]
+fn a_handler_takes_snapshots_and_draws_at_random() {
+    let (_, index) = build_fixture("basic", "handler_snapshots");
+    let options = Options::default();
+    let run = |contract: &str| {
+        let artifact = (index.artifacts().iter())
+            .find(|artifact| artifact.name == contract)
+            .unwrap();
+        fuzz::run(artifact, &index, &options, SETTINGS)
+    };
+    let ran = run("HandlerSnapshotTest");
+    let [few, undone] = &ran.results[..] else {
+        panic!("{:?}", ran.results);
+    };
+    assert_eq!(calls(&few.verdict).len(), 3, "{few:?}");
+    assert!(
+        matches!(undone.verdict, Verdict::NoFailure { .. }),
+        "{undone:?}"
+    );
+    let [warning] = &ran.warnings[..] else {
+        panic!("{:?}", ran.warnings);
+    };
+    assert!(
+        warning.contains(" of Simulator.back's ") && warning.contains("cheat 0xc2527405"),
+        "{warning}"
+    );
+    let ran = run("HandlerRandomTest");
+    let [sixes, range] = &ran.results[..] else {
+        panic!("{:?}", ran.results);
+    };
+    assert!(matches!(sixes.verdict, Verdict::Fail { .. }), "{sixes:?}");
+    assert!(
+        matches!(range.verdict, Verdict::NoFailure { .. }),
+        "{range:?}"
+    );
+    assert!(ran.warnings.is_empty(), "{:?}", ran.warnings);
+}
+
 /// An objective's campaign climbs from a sequence it finds to its best amounts and repeats:
 /// the bug of Alkemi Earn, whose attack loses until its last call, to nearly all the lender
 /// holds, reading a value the objective itself unwinds.

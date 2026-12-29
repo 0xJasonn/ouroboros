@@ -57,6 +57,7 @@ impl<'a, R: Recorder> Draws<'a, R> {
     pub(super) fn with(test: &Test<'a>, options: &'a Options, mode: &str, rec: R) -> Option<Self> {
         let types = types(test.function)?;
         let mut inputs = bare_inputs(test.artifact, test.index, &options.env);
+        inputs.created = Some(Vec::new());
         let configured = configure_replay(&mut inputs, test.artifact, test.index, options)
             .map_err(Disagreement::Setup);
         let replayer = match configured.and_then(|()| Replayer::with(&inputs, rec)) {

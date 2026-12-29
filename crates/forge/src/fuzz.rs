@@ -545,9 +545,11 @@ pub fn run(artifact: &Artifact, index: &Index, options: &Options, settings: Sett
             result(inv.function.signature(), verdict, inv.repro, &ran)
         })
         .collect();
+    let mut warnings = ran.warnings;
+    warnings.extend(ran.reverts.unsupported());
     Run {
         results,
-        warnings: ran.warnings,
+        warnings,
         symbolic: ran.symbolic,
         domains: ran.domains,
         found: ran.found,
@@ -834,6 +836,10 @@ fn campaign(
     // The calls that reverted, to get further, and the calls that wrote each slot, to make
     // before them.
     let mut unblock = Unblock::new(settings.unblock, callees.len());
+    // Whether a call fails only its own function's check, under Chimera's assertion mode. A
+    // tester whose `setUp()` failed fails them all.
+    let spares_others = (options.chimera.as_ref()).is_some_and(|chimera| chimera.assertions)
+        && !replay::ds_test_failed(&interp);
     let mut writers = Writers::default();
     let mut finds = found::Found::default();
     let mut next_refresh = REFRESH_CALLS / 4;
@@ -1615,8 +1621,11 @@ fn campaign(
                     break;
                 }
             }
+            // A tester's call that sets ds-test's flag is undone too: the flag would fail every
+            // later call, whichever function's it is.
+            let flagged = spares_others && replay::ds_test_failed(&interp);
             // A call that reverts or can't run changes nothing the invariants read.
-            if !outcome.as_ref().is_ok_and(replay::succeeded) {
+            if flagged || !outcome.as_ref().is_ok_and(replay::succeeded) {
                 coverage.ran(&interp.world, &interp.rec);
                 coverage.comparisons(&interp.world, &interp.rec, false);
                 kept.ran(&coverage, source);
@@ -1627,7 +1636,7 @@ fn campaign(
                 };
                 let name = closest.reached(&mut coverage, &tree, ran_from, &step);
                 kept.named(name, true);
-                if unblock.on() && property.is_none() {
+                if unblock.on() && property.is_none() && !flagged {
                     unblock.stopped(&tree, ran_from, &step, source == "unblock");
                 }
                 record_tree("tree-discard", &[&"reverted"]);
@@ -2587,7 +2596,7 @@ fn unify_senders(
     Some(changed)
 }
 
-/// The shrink's replays: at most `left` more, and what each sequence of calls replayed to,
+/// The shrink's replays: at most `left` more, none past `by`, and what each sequence of calls replayed to,
 /// so no sequence is replayed twice, as Foundry's and Hypothesis's shrinkers skip a
 /// candidate they tried. A sequence is known by a hash of its calls: a failure hundreds of
 /// calls long has thousands of trials as long, gigabytes if each were kept. Two sequences with

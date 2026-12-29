@@ -46,8 +46,10 @@ pub enum Reason {
     Custom([u8; 4]),
     /// Revert data shorter than a selector.
     Short(Vec<u8>),
-    /// Any other way to fail: out of gas, an invalid opcode, an unsupported feature, a
-    /// replay that left the interpreter's model.
+    /// The interpreter doesn't run what the call did, such as this cheat, which forge may.
+    Unsupported(String),
+    /// Any other way to fail: out of gas, an invalid opcode, a replay that left the
+    /// interpreter's model.
     Other(String),
 }
 
@@ -56,6 +58,7 @@ impl Reason {
     pub fn of(outcome: &Result<Outcome, Disagreement>) -> Option<Self> {
         let outcome = match outcome {
             Ok(outcome) => outcome,
+            Err(Disagreement::Unsupported(what)) => return Some(Self::Unsupported(what.clone())),
             Err(disagreement) => return Some(Self::Other(disagreement.to_string())),
         };
         let data = match outcome {
@@ -63,7 +66,7 @@ impl Reason {
             Outcome::Halted(Halt::Revert(data)) => data,
             Outcome::Halted(halt) => return Some(Self::Other(format!("{halt:?}"))),
             Outcome::Unsupported { what, .. } => {
-                return Some(Self::Other(format!("unsupported: {what:?}")));
+                return Some(Self::Unsupported(format!("{what:?}")));
             }
             Outcome::JumpLimit => return Some(Self::Other(String::from("jump limit"))),
             Outcome::Rejected(rejected) => {
@@ -116,6 +119,7 @@ impl Reason {
                 Clone::clone,
             ),
             Self::Short(data) => format!("0x{}", alloy_primitives::hex::encode(data)),
+            Self::Unsupported(what) => format!("unsupported: {what}"),
             Self::Other(what) => what.clone(),
         }
     }
@@ -232,6 +236,35 @@ impl Reverts {
         for (name, tally) in &other.functions {
             self.functions.entry(name.clone()).or_default().add(tally);
         }
+    }
+
+    /// A line for each function some of whose calls the interpreter doesn't run: they changed
+    /// nothing, so what they lead to was never looked at.
+    pub fn unsupported(&self) -> Vec<String> {
+        let line = |(name, tally): (&String, &Tally)| {
+            let mut reasons: Vec<(&String, u64)> = tally
+                .reasons
+                .iter()
+                .filter_map(|(reason, &count)| match reason {
+                    Reason::Unsupported(what) => Some((what, count)),
+                    Reason::Empty
+                    | Reason::Error(_)
+                    | Reason::Panic(_)
+                    | Reason::Custom(_)
+                    | Reason::Short(_)
+                    | Reason::Other(_) => None,
+                })
+                .collect();
+            let stopped: u64 = reasons.iter().map(|(_, count)| count).sum();
+            reasons.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
+            let (what, _) = reasons.first()?;
+            Some(format!(
+                "{stopped} of {name}'s {} calls stopped at what the fuzzer doesn't run, and \
+                 changed nothing: {what}",
+                tally.calls
+            ))
+        };
+        self.functions.iter().filter_map(line).collect()
     }
 
     /// The report, against `previous`, the `reverts.json` text it replaces.
@@ -431,6 +464,29 @@ mod tests {
     )]
     fn reverted(data: Vec<u8>) -> Result<Outcome, Disagreement> {
         Ok(Outcome::Halted(Halt::Revert(data)))
+    }
+
+    #[test]
+    fn a_function_the_interpreter_does_not_run_is_named_with_its_first_reason() {
+        let mut tally = Tally::default();
+        let unsupported = |what: &str| Err(Disagreement::Unsupported(String::from(what)));
+        for outcome in [
+            unsupported("a"),
+            unsupported("b"),
+            unsupported("b"),
+            reverted(Vec::new()),
+            Ok(Outcome::Halted(Halt::Stop)),
+        ] {
+            tally.record(Kind::Rerun, &outcome);
+        }
+        let mut fine = Tally::default();
+        fine.record(Kind::Rerun, &reverted(Vec::new()));
+        let mut reverts = Reverts::default();
+        reverts.add(&[String::from("A.f"), String::from("A.g")], &[tally, fine]);
+        assert_eq!(
+            reverts.unsupported(),
+            ["3 of A.f's 5 calls stopped at what the fuzzer doesn't run, and changed nothing: b"]
+        );
     }
 
     #[test]

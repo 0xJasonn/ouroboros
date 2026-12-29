@@ -41,6 +41,8 @@ use crate::{
 /// The deepest frame a call may start: the transaction's own frame is depth 0, so 1025
 /// frames can run (evm2's `CALL_DEPTH_LIMIT`, checked as `depth > limit`).
 const DEPTH_LIMIT: usize = 1024;
+/// The most bytes `vm.randomBytes` draws in a campaign.
+const MAX_RANDOM_BYTES: usize = 1 << 16;
 
 // Gas every fork charges alike, as evm2's `GasParams` has it; what forks change is in
 // `gas::Schedule`.
@@ -103,9 +105,6 @@ pub struct Interp<'a, R> {
     /// Whether the first prank made since this was last cleared lasts until `stopPrank`, as
     /// `startPrank`'s does; `None` if none was.
     pub first_prank_persistent: Option<bool>,
-    /// Whether a revert to a state snapshot found ds-test's `failed` flag set, which fails
-    /// the test though the revert clears the flag. No later revert or transaction unsets it.
-    pub snapshot_failure: bool,
     /// The refund the last transaction got.
     pub gas_refunded: u64,
     empty: Rc<Code>,
@@ -228,6 +227,8 @@ pub struct Carried {
     /// next, and the next ID, which never goes back.
     snapshots: BTreeMap<u64, Snapshot>,
     next_snapshot: u64,
+    /// How many words `vm.random*` drew in a campaign.
+    drawn: u64,
     /// What `record` and `recordLogs` recorded.
     records: Records,
     /// The mocks the cheats made, which forge keeps from one transaction to the next.
@@ -254,6 +255,9 @@ pub struct Carried {
     /// What `blobhashes` set `BLOBHASH` to read, which no revert undoes and `revertTo` puts
     /// back as it was.
     blob_hashes: Option<Vec<U256>>,
+    /// Whether a revert to a state snapshot found ds-test's `failed` flag set, which fails
+    /// the test though the revert clears the flag. No later revert or transaction unsets it.
+    snapshot_failure: bool,
 }
 
 /// A `snapshotState`, as forge 1.9's backend keeps it: the world and the block, with the
@@ -695,7 +699,6 @@ impl<'a, R> Interp<'a, R> {
             nested_panics,
             out_of_gas,
             first_prank_persistent,
-            snapshot_failure,
             gas_refunded,
             empty,
             origin,
@@ -729,7 +732,6 @@ impl<'a, R> Interp<'a, R> {
             nested_panics,
             out_of_gas,
             first_prank_persistent,
-            snapshot_failure,
             gas_refunded,
             empty,
             origin,
@@ -766,6 +768,7 @@ impl<R: Recorder> Interp<'_, R> {
                 pranks: BTreeMap::new(),
                 snapshots: BTreeMap::new(),
                 next_snapshot: 0,
+                drawn: 0,
                 records: Records::default(),
                 mocks: Mocks::default(),
                 emits: Emits::default(),
@@ -777,6 +780,7 @@ impl<R: Recorder> Interp<'_, R> {
                 basefee_override: None,
                 delegations: BTreeMap::new(),
                 blob_hashes: None,
+                snapshot_failure: false,
             },
             rec,
             logs: Vec::new(),
@@ -801,7 +805,6 @@ impl<R: Recorder> Interp<'_, R> {
             nested_panics: Vec::new(),
             out_of_gas: None,
             first_prank_persistent: None,
-            snapshot_failure: false,
             suspended: None,
             hook_reverted: None,
             artifacts: None,
@@ -855,6 +858,7 @@ impl<R: Recorder> Interp<'_, R> {
         let returns = |value: U256| Ok((true, value.to_be_bytes::<32>().to_vec()));
         let refuse = |message: &str| Ok((false, cheats::cheatcode_error(message)));
         let engine = self.config.semantics == Semantics::Engine;
+        let campaign = self.in_campaign();
         let fail = |holds: bool| match (holds, engine) {
             (true, _) => Ok((true, Vec::new())),
             (false, true) => Err(Stop::AssertionFailed),
@@ -998,7 +1002,7 @@ impl<R: Recorder> Interp<'_, R> {
                     StateSnapshot::Take => {
                         // The engine's IDs follow halmos's, from states compared as the
                         // replay can't, so they come from the path.
-                        let id = if engine {
+                        let id = if engine && !campaign {
                             u64::try_from(self.next_word(unsupported)?)
                                 .map_err(|_| unsupported())?
                         } else {
@@ -1028,6 +1032,10 @@ impl<R: Recorder> Interp<'_, R> {
                         let Some((id, snapshot)) =
                             id.and_then(|id| Some((id, self.carried.snapshots.get(&id)?)))
                         else {
+                            // Taken in an earlier transaction of a campaign, or deleted.
+                            if campaign && id.is_some_and(|id| id < self.carried.next_snapshot) {
+                                return Err(unsupported());
+                            }
                             return returns(U256::ZERO);
                         };
                         // forge swaps its whole journal in then, which the checkpoints of the
@@ -1044,7 +1052,7 @@ impl<R: Recorder> Interp<'_, R> {
                             let (_, account) = self.world.accounts.get_index(id)?;
                             account.storage.get(&ds_test_failed()).copied()
                         });
-                        self.snapshot_failure |= failed.is_some_and(|flag| !flag.is_zero());
+                        self.carried.snapshot_failure |= failed.is_some_and(|flag| !flag.is_zero());
                         let running = self.world.transaction();
                         self.world = snapshot.world.clone();
                         if self.world.transaction() != running {
@@ -1521,6 +1529,7 @@ impl<R: Recorder> Interp<'_, R> {
             Cheat::Random(random) => match random.draw(word) {
                 Draw::Refused(message) => refuse(&format!("vm.{}: {message}", random.name())),
                 Draw::Zero => returns(U256::ZERO),
+                Draw::Word(fits) if campaign => returns(fits.pick(self.random_word())),
                 Draw::Word(fits) => {
                     let value = self.next_word(unsupported)?;
                     if fits.holds(value) {
@@ -1531,6 +1540,15 @@ impl<R: Recorder> Interp<'_, R> {
                             value,
                         }))
                     }
+                }
+                Draw::Bytes(len) if campaign => {
+                    let len = usize::try_from(len).map_err(|_| unsupported())?;
+                    if len > MAX_RANDOM_BYTES {
+                        return Err(unsupported());
+                    }
+                    let words = std::iter::repeat_with(|| self.random_word().to_be_bytes::<32>());
+                    let bytes: Vec<u8> = words.take(len.div_ceil(32)).flatten().take(len).collect();
+                    Ok((true, abi_bytes(&bytes)))
                 }
                 Draw::Bytes(len) => Ok((true, abi_bytes(&self.next_bytes(len, unsupported)?))),
             },
@@ -1589,6 +1607,22 @@ impl<R: Recorder> Interp<'_, R> {
                 }
             }
         }
+    }
+
+    /// Whether the transactions are a fuzzer's: the engine's semantics, with no path to follow.
+    fn in_campaign(&self) -> bool {
+        self.config.semantics == Semantics::Engine && self.path_values.is_none()
+    }
+
+    /// A word for a `vm.random*` in a campaign: by how many it drew before, the block and the
+    /// sender, so that the same calls draw the same again in a replay.
+    fn random_word(&mut self) -> U256 {
+        let mut seed = self.carried.drawn.to_be_bytes().to_vec();
+        self.carried.drawn += 1;
+        seed.extend(self.block.timestamp.to_be_bytes::<32>());
+        seed.extend(self.block.number.to_be_bytes::<32>());
+        seed.extend(self.origin);
+        keccak256(&seed).into()
     }
 
     /// The path's next value, for a cheat that takes one; without a path, `unsupported`.
@@ -2085,6 +2119,11 @@ impl<R: Recorder> Interp<'_, R> {
         // A transaction stopped inside a callback.
         self.resume_from_hook(self.refund);
         self.hook_reverted = None;
+        // A campaign's tree can't follow a revert to an earlier transaction's snapshot, which
+        // is `unsupported`, so it needn't keep them: each holds a whole world.
+        if self.in_campaign() {
+            self.carried.snapshots.clear();
+        }
         // As the engine's `State::reverted_to`, and unlike forge.
         if let Some(pranks) = pranks
             && !matches!(outcome, Outcome::Halted(Halt::Stop | Halt::Return(_)))
@@ -4843,6 +4882,18 @@ impl<R: Recorder> Interp<'_, R> {
     /// The addresses `vm.label` named, in address order.
     pub fn labels(&self) -> impl Iterator<Item = Address> + '_ {
         self.carried.labels.iter().copied()
+    }
+
+    /// Whether a revert to a state snapshot found ds-test's `failed` flag set, which fails
+    /// the test though the revert clears the flag.
+    pub fn snapshot_failure(&self) -> bool {
+        self.carried.snapshot_failure
+    }
+
+    /// Between transactions: as if no revert had found the flag set, for a replay that counts
+    /// only its own calls.
+    pub fn forget_snapshot_failure(&mut self) {
+        self.carried.snapshot_failure = false;
     }
 
     /// The cheats' state this transaction leaves for the next, to keep with the world.

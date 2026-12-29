@@ -604,7 +604,7 @@ fn the_replay_rejects_inputs_that_dont_fail() {
             start: StartBlock::FORGE,
             installs: Vec::new(),
             deployer: Address::ZERO,
-            created: Vec::new(),
+            created: Some(Vec::new()),
             index: &index,
             env: &no_env,
             isolate: true,
@@ -655,7 +655,7 @@ fn the_replay_rejects_an_arbitrary_value_the_path_didnt_generate() {
             start: StartBlock::FORGE,
             installs: Vec::new(),
             deployer: Address::ZERO,
-            created: Vec::new(),
+            created: Some(Vec::new()),
             index: &index,
             env: &no_env,
             isolate: true,
@@ -1222,7 +1222,7 @@ fn the_replay_tells_svm_calls_the_path_didnt_make_from_unsupported_cheats() {
         start: StartBlock::FORGE,
         installs: Vec::new(),
         deployer: Address::ZERO,
-        created,
+        created: Some(created),
         index: &index,
         env: &no_env,
         isolate: true,
@@ -2070,7 +2070,7 @@ fn the_replay_never_confirms_an_enable_in_a_failed_call() {
         start: StartBlock::FORGE,
         installs: Vec::new(),
         deployer: Address::ZERO,
-        created: vec![storage],
+        created: Some(vec![storage]),
         index: &index,
         env: &no_env,
         isolate: true,
@@ -2318,7 +2318,7 @@ fn the_replay_rejects_random_values_forge_cant_draw() {
                 start: StartBlock::FORGE,
                 installs: Vec::new(),
                 deployer: Address::ZERO,
-                created: vec![replay::Created::Word(value)],
+                created: Some(vec![replay::Created::Word(value)]),
                 index: &index,
                 env: &no_env,
                 isolate: true,
@@ -5362,6 +5362,75 @@ contract DeployedTester {
     for line in [
         "[FAIL: call 0 fails] test_check()",
         "[FAIL: call 0 fails] test_invariant_takes()",
+    ] {
+        assert!(stdout.contains(line), "{line}: {stdout}");
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A tester's call that sets ds-test's flag, or clears it by a revert to a snapshot, fails its
+/// own function alone: the functions called after it set nothing.
+#[test]
+fn a_testers_ds_test_failure_is_its_functions_alone() {
+    let fixture = Path::new(FORGE).join("tests/fixtures/chimera");
+    let root = tmp_dir().join("fuzz_cli_chimera_ds_test");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::copy(fixture.join("foundry.toml"), root.join("foundry.toml")).unwrap();
+    std::fs::write(
+        root.join("src/FlagTester.sol"),
+        "// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.13;
+
+interface Vm {
+    function store(address account, bytes32 slot, bytes32 value) external;
+    function snapshotState() external returns (uint256);
+    function revertToState(uint256 id) external returns (bool);
+}
+
+contract FlagTester {
+    Vm internal constant vm = Vm(address(uint160(uint256(keccak256(\"hevm cheat code\")))));
+    uint256 public calls;
+
+    function fail() internal {
+        vm.store(address(vm), bytes32(\"failed\"), bytes32(uint256(1)));
+    }
+
+    function flags() external {
+        calls++;
+        fail();
+    }
+
+    function flags_and_reverts() external {
+        uint256 id = vm.snapshotState();
+        fail();
+        vm.revertToState(id);
+    }
+
+    function innocent(uint256 to) external {
+        calls = to;
+    }
+
+    function invariant_innocent() external pure {}
+}
+",
+    )
+    .unwrap();
+    std::fs::write(root.join("echidna.yaml"), "testMode: assertion\n").unwrap();
+    let output = binary()
+        .arg("fuzz")
+        .args(["--no-status", "--calls", "2000", "--seed", "1"])
+        .args(["--contract", "FlagTester"])
+        .arg("--root")
+        .arg(&root)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in [
+        "[FAIL] flags()",
+        "[FAIL] flags_and_reverts()",
+        "[NO_FAILURE] innocent(uint256)",
+        "[NO_FAILURE] invariant_innocent()",
     ] {
         assert!(stdout.contains(line), "{line}: {stdout}");
     }

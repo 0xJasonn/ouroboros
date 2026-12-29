@@ -1008,7 +1008,12 @@ pub(crate) fn replay(inputs: Inputs<'_>, failure: Failure) -> Result<(), Disagre
         Precompiles::base(spec),
     );
     let shared = Rc::new(RefCell::new(Shared {
-        cheats: Cheats::new(inputs.index, inputs.env, inputs.created, inputs.isolate),
+        cheats: Cheats::new(
+            inputs.index,
+            inputs.env,
+            inputs.created.unwrap_or_default(),
+            inputs.isolate,
+        ),
         unsupported: None,
         chain_id: U256::from(31337u64),
     }));

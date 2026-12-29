@@ -16,7 +16,7 @@ pub type Generated = BTreeMap<(Address, U256, u32), U256>;
 
 /// The accounts `enableSymbolicStorage` or Kontrol's `symbolicStorage` made symbolic: state
 /// a state snapshot keeps, as the slots it sets are the world's.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub(crate) struct Symbolic {
     /// Each account's storage on the path, and the slots that keep their own values.
     accounts: BTreeMap<Address, (ArrayValue, BTreeSet<U256>)>,
@@ -30,7 +30,7 @@ pub(crate) struct Symbolic {
 
 /// An account `setArbitraryStorage` marked, as forge's cheatcode state keeps it: no revert
 /// undoes it.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Arbitrary {
     /// The mark's number, which names the values it generates.
     epoch: u32,
@@ -53,7 +53,7 @@ pub(crate) enum Access {
     Store,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub(crate) struct StorageCheats {
     pub(crate) symbolic: Symbolic,
     arbitrary: BTreeMap<Address, Arbitrary>,

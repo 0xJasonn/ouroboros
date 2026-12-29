@@ -523,6 +523,88 @@ fn ether(amount: u64) -> I256 {
     I256::try_from(amount).unwrap() * I256::try_from(1_000_000_000_000_000_000_u64).unwrap()
 }
 
+/// A call that moves only the clock, or sets only a mock or the base fee, leaves the next call something new,
+/// so its state is kept: no other call gets here, as the fuzzer waits before none.
+#[test]
+fn a_call_that_changes_only_the_cheats_state_is_kept() {
+    let (_, index) = build_fixture("basic", "handler_cheats");
+    let options = Options::default();
+    for contract in ["HandlerWarpTest", "HandlerMockTest", "HandlerFeeTest"] {
+        let artifact = (index.artifacts().iter())
+            .find(|artifact| artifact.name == contract)
+            .unwrap();
+        let results = fuzz::run(artifact, &index, &options, SETTINGS).results;
+        assert!(
+            matches!(&results[..], [result] if matches!(result.verdict, Verdict::Fail { .. })),
+            "{contract}: {results:?}"
+        );
+    }
+    let found = largest(&index, &options, "HandlerWarpObjectiveTest", SETTINGS);
+    let (time, _) = &found["optimize_time()"];
+    assert!(*time >= I256::try_from(5 * 86_400).unwrap(), "{found:?}");
+}
+
+/// `afterInvariant()` is checked as the invariants are, with a result of its own.
+#[test]
+fn an_after_invariant_is_fuzzed_beside_the_invariants() {
+    let (_, index) = build_fixture("basic", "after_invariant");
+    let artifact = (index.artifacts().iter())
+        .find(|artifact| artifact.name == "InvAfterInvariantTest")
+        .unwrap();
+    let ran = fuzz::run(artifact, &index, &Options::default(), SETTINGS);
+    let [invariant, after] = &ran.results[..] else {
+        panic!("{:?}", ran.results);
+    };
+    assert_eq!(after.signature, "afterInvariant()");
+    assert!(
+        matches!(invariant.verdict, Verdict::NoFailure { .. }),
+        "{invariant:?}"
+    );
+    assert_eq!(calls(&after.verdict).len(), 2, "{after:?}");
+    assert!(after.repro.is_some());
+}
+
+/// A handler that reverts to a snapshot it took, or draws at random, runs, and its failure
+/// replays with the same draws. One that reverts to an earlier call's snapshot doesn't, and a
+/// warning names it.
+#[test]
+fn a_handler_takes_snapshots_and_draws_at_random() {
+    let (_, index) = build_fixture("basic", "handler_snapshots");
+    let options = Options::default();
+    let run = |contract: &str| {
+        let artifact = (index.artifacts().iter())
+            .find(|artifact| artifact.name == contract)
+            .unwrap();
+        fuzz::run(artifact, &index, &options, SETTINGS)
+    };
+    let ran = run("HandlerSnapshotTest");
+    let [few, undone] = &ran.results[..] else {
+        panic!("{:?}", ran.results);
+    };
+    assert_eq!(calls(&few.verdict).len(), 3, "{few:?}");
+    assert!(
+        matches!(undone.verdict, Verdict::NoFailure { .. }),
+        "{undone:?}"
+    );
+    let [warning] = &ran.warnings[..] else {
+        panic!("{:?}", ran.warnings);
+    };
+    assert!(
+        warning.contains(" of Simulator.back's ") && warning.contains("vm.revertToState(uint256)"),
+        "{warning}"
+    );
+    let ran = run("HandlerRandomTest");
+    let [sixes, range] = &ran.results[..] else {
+        panic!("{:?}", ran.results);
+    };
+    assert!(matches!(sixes.verdict, Verdict::Fail { .. }), "{sixes:?}");
+    assert!(
+        matches!(range.verdict, Verdict::NoFailure { .. }),
+        "{range:?}"
+    );
+    assert!(ran.warnings.is_empty(), "{:?}", ran.warnings);
+}
+
 /// An objective's campaign climbs from a sequence it finds to its best amounts and repeats:
 /// the bug of Alkemi Earn, whose attack loses until its last call, to nearly all the lender
 /// holds, reading a value the objective itself unwinds.

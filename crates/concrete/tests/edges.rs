@@ -2333,23 +2333,23 @@ fn a_revert_to_a_snapshot_notes_a_ds_test_failure_it_clears() {
     assert_eq!(answer(&mut interp, &take), (true, word_of(n(0))));
     let revert = |id: u64| relayed(CHEATS, hex!("c2527405"), &[n(id)]);
     assert_eq!(answer(&mut interp, &revert(0)), (true, word_of(n(1))));
-    assert!(!interp.snapshot_failure);
+    assert!(!interp.snapshot_failure());
     let cheats = U256::from_be_slice(CHEATS.as_slice());
     let unset = relayed(CHEATS, hex!("70ca10bb"), &[cheats, failed, n(0)]);
     assert_eq!(answer(&mut interp, &unset), (true, Vec::new()));
     assert_eq!(answer(&mut interp, &revert(0)), (true, word_of(n(1))));
-    assert!(!interp.snapshot_failure);
+    assert!(!interp.snapshot_failure());
     let fail = relayed(CHEATS, hex!("70ca10bb"), &[cheats, failed, n(1)]);
     assert_eq!(answer(&mut interp, &fail), (true, Vec::new()));
     // Not by a revert to a snapshot there isn't.
     assert_eq!(answer(&mut interp, &revert(9)), (true, word_of(n(0))));
-    assert!(!interp.snapshot_failure);
+    assert!(!interp.snapshot_failure());
     assert_eq!(answer(&mut interp, &revert(0)), (true, word_of(n(1))));
-    assert!(interp.snapshot_failure);
+    assert!(interp.snapshot_failure());
     // The flag's account didn't exist at the snapshot.
     assert!(interp.world.accounts.get(&CHEATS).is_none());
     assert_eq!(answer(&mut interp, &revert(0)), (true, word_of(n(1))));
-    assert!(interp.snapshot_failure);
+    assert!(interp.snapshot_failure());
 }
 
 #[test]

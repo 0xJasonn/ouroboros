@@ -49,7 +49,7 @@ pub use interp::{
     Branches, CalldataChoice, CalldataTarget, Clock, ConcreteAccount, Config, Created, EnvOr,
     EnvType, Exploration, Fork, GAS_PREFIX, HISTORY, HISTORY_CODE, Halt, Host, Inconclusive, Log,
     NoArtifacts, Outcome, Path, Solved, State, Stuck, StuckReason, To, TxInput, cheat_args_overrun,
-    cheats, explore, explore_tx, explore_tx_until, precompiles,
+    cheat_signature, cheats, explore, explore_tx, explore_tx_until, precompiles,
 };
 pub use layout::OVERRUN;
 pub use memory::{Byte, MemSize, ReturnData, View};

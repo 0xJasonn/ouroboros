@@ -128,10 +128,15 @@ impl Tree {
         self.node(state).parent
     }
 
-    /// How many changes the transaction that made `state` made ([`Delta::entries`]): none
-    /// for a call that left the world as it found it.
-    pub fn changes(&self, state: State) -> usize {
-        self.node(state).delta.entries()
+    /// Whether the transaction that made `state` left anything for the next to find: a change
+    /// to the world, the block (`vm.warp`) or the cheats' state (`vm.mockCall`).
+    pub fn changed(&self, state: State) -> bool {
+        let node = self.node(state);
+        node.delta.entries() > 0
+            || node.parent.is_none_or(|parent| {
+                let parent = self.node(parent);
+                node.block != parent.block || node.carried != parent.carried
+            })
     }
 
     /// How many transactions `state` is from the root.

@@ -329,18 +329,28 @@ How a campaign works:
 
 | Option | Default | Effect |
 | --- | --- | --- |
-| `--calls N` | 50,000 | Calls in all, across campaigns. |
+| `--calls N` | 50,000 | Calls for each test contract's invariants, shared by its campaigns, and as many again for each of its objectives. |
 | `--seed N` | the time | Seed of the first campaign. |
 | `--jobs N` | CPUs − 1 (1 with `--seed`) | Campaigns at once, each on its own thread and seed, sharing calls and failures. |
-| `--timeout S` | none | Stop starting calls after S seconds, as Echidna's `timeout`. |
+| `--timeout S` | none | Stop starting calls after S seconds, as Echidna's `timeout`, counted as `--calls` is: for each contract and each objective. Shrinking may go on a tenth of that longer. |
 | `--shrink-limit N` | 5,000 | Replays spent shrinking a failure, as Echidna and Medusa. |
 | `--max-states N` | 10,000 | States chains start from. Past it the weakest are evicted. |
 | `--max-tree-mb N` | 1,024 | Memory for the state tree, split between the workers. Past it the weakest states are evicted, those no chain has started from yet among them. |
 | `--unblock P` | 20 | Percent of the calls spent getting reverted calls past what stops them. 0 turns it off. |
-| `--repro DIR` | off | Write each failure as a forge test in `DIR`. |
+| `--repro DIR` | off | Write each failure as a forge test in `DIR`, and run it with `forge test`. |
 | `--symbolic-worker` | off | A depth-first symbolic descent beside the campaign. It asks the engine for calls that take branch sides no kept call took, then runs them first. For an objective it also asks for amounts that raise it. |
 | `--domains` | off | When a handler has stalled (30 of its last 32 undirected calls reverted), the engine explores it from the current state, and half its fresh calls then draw arguments from the ranges a path allows. |
 | `--domains-branch-only` | off | `--domains` without the SMT solver: only the in-house branch checker. |
+
+An invariant fails on an assertion, as in the invariant search: one that reverts with a
+message or a custom error counts as holding, though forge fails it. `afterInvariant()` is
+checked in every state too, as if a run ended there, with a result of its own; forge calls it
+only after `depth` calls.
+
+`vm.random*` gives a handler values that depend only on the calls before it, so a failure
+replays with the same ones, but forge draws others. A handler can revert to a snapshot it took
+in the same call. A call that needs a cheatcode the fuzzer doesn't run changes nothing, and a
+warning names the function, how many of its calls stopped, and the cheatcode.
 
 A failure is reported only once a replay from a fresh deployment fails the same way. In
 Chimera mode, the settings file's `testLimit`, `shrinkLimit` and `seed` stand in for flags
@@ -350,12 +360,13 @@ seed.
 A `--repro` file's test creates the test contract in its own place, so the contract has the
 address, bytecode, deployer and first block it had in the run, and calls its `setUp()`. Where
 that wouldn't fail under forge's `isolate`, which raises an account's nonce with each call it
-makes, the test inherits the test contract instead, and forge calls `setUp()`. Each is
-replayed as forge runs it before it is written; if neither fails, the file and the output say
-that it may pass. That happens when the bug needs calls to be transactions of their own, such
-as an account gone after it selfdestructs. A panic that a caller catches fails no forge test
-either. The test then makes the counterexample's calls, with their senders, values, waits and calldata, and
-ends as the counterexample did:
+makes, the test inherits the test contract instead, and forge calls `setUp()`. ouroboros runs
+`forge test` on each file it writes, so `DIR` must be in the project, and the output and the
+file's first lines say how the test ended. One that passes doesn't reproduce the bug in forge,
+though the bug is real: that happens when it needs calls to be transactions of their own, such
+as an account gone after it selfdestructs, or when it is a panic that a caller catches, which
+fails no forge test. The test makes the counterexample's calls, with their senders, values, waits and
+calldata, and ends as the counterexample did:
 
 ```sh
 ouroboros fuzz --repro test/repro

@@ -45,6 +45,7 @@ use crate::harness;
 use crate::natspec::{Dataflow, Overrides, PanicCodes, inline_array_lengths, inline_isolate};
 use crate::progress;
 use crate::replay::{self, Created, Failure};
+use crate::repro::is_repro;
 use crate::trace::Traces;
 
 pub mod corpus;
@@ -1212,6 +1213,13 @@ pub(crate) fn assumed(path: &Path, from: usize) -> impl Iterator<Item = Limit> +
         })
 }
 
+/// [`assumed`], and the reentry bound `depth` if an `svm.executeFromHere` met it: what `path`
+/// left out from its `from`th created value on, however it ended.
+fn left_out(path: &Path, from: usize, depth: u32) -> impl Iterator<Item = Limit> + '_ {
+    let bounded = reentry_bounded(path, from).then_some(Limit::Reentry(depth));
+    assumed(path, from).chain(bounded)
+}
+
 /// Whether an `svm.executeFromHere` on `path` returned at once at the reentry bound, which
 /// limits the verdict however the path ended. Only what it created after the first `from`
 /// counts.
@@ -1226,12 +1234,14 @@ pub(crate) fn reentry_bounded(path: &Path, from: usize) -> bool {
 
 /// Whether `artifact` is a test contract: code to deploy, linked or not, and a check or
 /// invariant function. Abstract contracts and interfaces have none. One whose libraries
-/// can't be linked is a test contract all the same, whose tests are an ERROR.
+/// can't be linked is a test contract all the same, whose tests are an ERROR. A repro isn't,
+/// though it can inherit one.
 pub fn is_test_contract(artifact: &Artifact) -> bool {
-    artifact
-        .bytecode
-        .as_ref()
-        .is_none_or(|code| !code.is_empty())
+    !is_repro(artifact)
+        && artifact
+            .bytecode
+            .as_ref()
+            .is_none_or(|code| !code.is_empty())
         && (artifact
             .abi
             .functions()
@@ -1270,7 +1280,8 @@ pub fn runs_tests(artifact: &Artifact, options: &Options) -> bool {
         });
     // `profit()` runs on any contract with a `setUp()` that asks for it, if selected.
     selected
-        || (has_set_up(artifact)
+        || (!is_repro(artifact)
+            && has_set_up(artifact)
             && Function::parse("profit()").is_ok_and(|profit| options.selects(&profit))
             && test_options(artifact, options, "setUp()").is_ok_and(|options| options.profit))
 }
@@ -2184,8 +2195,8 @@ fn install(
 }
 
 /// Deploys the test contract and runs its `setUp()`: the address, the states the tests
-/// start from, and the lengths `createCalldata` left out on the way, which every test's
-/// verdict holds only within.
+/// start from, and what was left out or assumed on the way, which every test's verdict holds
+/// only within.
 pub fn set_up(
     pool: &mut ExprPool,
     artifact: &Artifact,
@@ -2225,6 +2236,15 @@ pub fn set_up(
     }
     let deploy = from_sender(To::Create { initcode });
     let deployed = explore_tx(pool, &genesis, &deploy, &options.config, host);
+    // What every test's verdict rests on. A path starts from what the one before it made, so
+    // the last ones have the libraries' too.
+    let left_out = |paths: &[Path]| -> Vec<Limit> {
+        paths
+            .iter()
+            .flat_map(|path| left_out(path, 0, options.config.reentry_depth))
+            .collect()
+    };
+    let mut limits = left_out(&deployed.paths);
     let mut deployed = successes(deployed, "the deployment")?;
     // forge then gives the sender the same balance as the test contract, before setUp().
     let balances = balances(artifact, options);
@@ -2240,7 +2260,8 @@ pub fn set_up(
         .function("setUp")
         .and_then(|overloads| overloads.first())
     else {
-        return Ok((address, deployed, host.offered()));
+        limits.extend(host.offered());
+        return Ok((address, deployed, ordered(limits)));
     };
     let call = from_sender(To::Call {
         address,
@@ -2256,9 +2277,11 @@ pub fn set_up(
             &format!("{};setUp()", artifact.name),
             &exploration.paths,
         );
+        limits.extend(left_out(&exploration.paths));
         states.extend(successes(exploration, "setUp()")?);
     }
-    Ok((address, states, host.offered()))
+    limits.extend(host.offered());
+    Ok((address, states, ordered(limits)))
 }
 
 /// One test function, and the contract it is in.
@@ -3362,7 +3385,7 @@ fn replay_inputs<'a>(
         .collect();
     replay::Inputs {
         calls,
-        created,
+        created: Some(created),
         ..bare_inputs(artifact, index, env)
     }
 }
@@ -3387,7 +3410,7 @@ pub(crate) fn bare_inputs<'a>(
         start: StartBlock::FORGE,
         installs: Vec::new(),
         deployer: Address::ZERO,
-        created: Vec::new(),
+        created: None,
         index,
         env,
         isolate: false,

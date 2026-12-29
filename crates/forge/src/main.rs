@@ -4,12 +4,13 @@
 //!
 //! `ouroboros fuzz [OPTIONS]`, with the fuzzer's own options and the same ones,
 //! fuzzes each test contract's invariants on the concrete interpreter instead ([`fuzz`]):
-//! the same harness, from kept states, `--calls` calls in all (50,000 by default) from
-//! `--seed` (the time by default). A failure is reported with its calls once a replay from
+//! the same harness, from kept states, `--calls` calls for each contract (50,000 by default)
+//! from `--seed` (the time by default). A failure is reported with its calls once a replay from
 //! a fresh deployment fails the same way, shrunk within `--shrink-limit` more replays (5000
 //! by default, as Echidna and Medusa). `--timeout` stops starting calls after that many seconds,
-//! as Echidna's. `--jobs N` runs N campaigns at once (by default one per CPU the process may
-//! use, less one, or one when `--seed` or Echidna's `seed` is given), each on a thread of
+//! as Echidna's, and shrinking a tenth of that later. Each objective has calls and a timeout
+//! of its own. `--jobs N` runs N campaigns at once (by default one per CPU the process may use,
+//! less one, or one when `--seed` or Echidna's `seed` is given), each on a thread of
 //! its own from its own seed (the first from `--seed`), sharing the calls and the failures: an invariant one fails
 //! the others stop checking, and the shortest counterexample any found is reported. Only the
 //! first runs `--symbolic-worker` and `--domains` and reports progress; each tree of states gets
@@ -313,9 +314,9 @@ use ouroboros_forge::diagnose;
 use ouroboros_forge::fuzz;
 use ouroboros_forge::natspec::{self, Overrides};
 use ouroboros_forge::progress;
-use ouroboros_forge::repro;
+use ouroboros_forge::repro::{self, InForge};
 use ouroboros_forge::runner::domain::Budget;
-use ouroboros_forge::runner::{self, Options, Verdict, show};
+use ouroboros_forge::runner::{self, Options, TestResult, Verdict, show};
 use ouroboros_smt::SolverKind;
 use regex::Regex;
 
@@ -591,7 +592,7 @@ struct RunArgs {
 /// `ouroboros fuzz`'s own options.
 #[derive(clap::Args)]
 struct FuzzArgs {
-    /// Calls in all, across campaigns [default: 50000].
+    /// Calls per contract and objective [default: 50000].
     #[arg(long, value_name = "N", value_parser = whole_number, help_heading = "Fuzzer")]
     calls: Option<u64>,
     /// Seed of the first campaign [default: the time].
@@ -600,7 +601,7 @@ struct FuzzArgs {
     /// Campaigns at once, sharing calls [default: CPUs - 1, 1 with --seed].
     #[arg(long, value_name = "N", value_parser = count_above_zero, help_heading = "Fuzzer")]
     jobs: Option<usize>,
-    /// Stop starting calls after S seconds [default: none].
+    /// Stop calls after S seconds, per contract and objective [default: none].
     #[arg(long, value_name = "S", value_parser = whole_number, help_heading = "Fuzzer")]
     timeout: Option<u64>,
     /// Replays spent shrinking a failure [default: 5000].
@@ -615,7 +616,7 @@ struct FuzzArgs {
     /// Percent of calls spent unblocking reverted calls [default: 20].
     #[arg(long, value_name = "P", value_parser = percent, help_heading = "Fuzzer")]
     unblock: Option<u64>,
-    /// Write each failure as a forge test in DIR.
+    /// Write each failure as a forge test in DIR, and run it with `forge test`.
     #[arg(long, value_name = "DIR", help_heading = "Fuzzer")]
     repro: Option<PathBuf>,
     /// Run a depth-first symbolic descent beside the campaign.
@@ -988,9 +989,11 @@ fn default_solver_memory_mb(machine_mb: Option<u64>, threads: usize) -> u64 {
     })
 }
 
-fn build(root: &PathBuf) -> Result<(), String> {
-    let status = Command::new("forge")
-        .args(["build", "--extra-output", "storageLayout", "metadata"])
+/// `forge` with `command`, which builds the project at `root` as the run reads it.
+fn forge(command: &str, root: &Path) -> Command {
+    let mut forge = Command::new("forge");
+    forge
+        .args([command, "--extra-output", "storageLayout", "metadata"])
         // Tests linked statically, whatever the project sets, so every source on disk is what
         // solc compiled and no full build info is needed. A dynamically linked test's text
         // could only come from the full build info, and asking for it makes forge select its
@@ -999,7 +1002,12 @@ fn build(root: &PathBuf) -> Result<(), String> {
         // apart from the project's own. A variable rather than `--no-dynamic-test-linking`,
         // which a forge before 1.0 would reject.
         .env("FOUNDRY_DYNAMIC_TEST_LINKING", "false")
-        .current_dir(root)
+        .current_dir(root);
+    forge
+}
+
+fn build(root: &Path) -> Result<(), String> {
+    let status = forge("build", root)
         .status()
         .map_err(|error| format!("could not run forge: {error}"))?;
     if status.success() {
@@ -1373,13 +1381,14 @@ fn run() -> Result<bool, String> {
                 all_passed &= passed(&result.verdict);
                 print(&result_line(&result))?;
                 if let (Some(dir), Some(repro)) = (&args.repro, &result.repro) {
-                    let path = write_repro(dir, &args.root, artifact, &result.signature, repro)?;
-                    let note = if repro.fails_in_forge() {
-                        ""
-                    } else {
-                        " (may pass in forge: see its first lines)"
-                    };
-                    print(&format!("    repro: {}{note}", path.display()))?;
+                    let line = write_repro(
+                        dir,
+                        (&args.root, args.fork_url.as_deref()),
+                        (artifact, &options),
+                        &result,
+                        repro,
+                    )?;
+                    print(&line)?;
                 }
                 verdicts.push(result.verdict);
             }
@@ -1695,28 +1704,69 @@ fn main() -> ExitCode {
     }
 }
 
-/// Writes `repro`, a FAIL of `artifact`'s `signature`, as a forge test in `dir`, and gives
-/// its path: `Repro_<contract>_<function>.t.sol`.
+/// Writes `repro`, a FAIL of `artifact` in a run with `options`, as a forge test in `dir`:
+/// `Repro_<contract>_<function>.t.sol`. Runs it in forge, on the
+/// fork at `fork_url` if the run was on one, and gives the line that says how it
+/// ended there, as the file's first lines do.
 fn write_repro(
     dir: &Path,
-    root: &Path,
-    artifact: &Artifact,
-    signature: &str,
+    (root, fork_url): (&Path, Option<&str>),
+    (artifact, options): (&Artifact, &Options),
+    result: &TestResult,
     repro: &repro::Repro,
-) -> Result<PathBuf, String> {
-    let function = signature.split('(').next().unwrap_or(signature);
+) -> Result<String, String> {
+    let function = result.signature.split('(').next().unwrap_or_default();
     let source = std::fs::read_to_string(root.join(&artifact.source)).unwrap_or_default();
-    let text = repro::forge_test(
-        &artifact.source,
-        &artifact.name,
+    // A Chimera tester's calls aren't isolated, whatever its inline config says.
+    let isolate = if options.chimera.is_some() {
+        None
+    } else {
+        natspec::inline_isolate(&[], &artifact.natspec.contract_config, &options.profile)?
+    };
+    let origin = repro::Origin {
+        source: &artifact.source,
+        contract: &artifact.name,
         function,
-        &repro::pragma(&source),
-        repro,
-    );
+        pragma: &repro::pragma(&source),
+        isolate: isolate.map(|isolate| (options.profile.as_str(), isolate)),
+    };
     std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
-    let path = dir.join(format!("Repro_{}_{function}.t.sol", artifact.name));
-    std::fs::write(&path, text).map_err(|error| format!("{}: {error}", path.display()))?;
-    Ok(path)
+    let path = dir.join(format!("{}.t.sol", origin.name()));
+    let write = |claim| {
+        std::fs::write(&path, repro::forge_test(origin, repro, claim))
+            .map_err(|error| format!("{}: {error}", path.display()))
+    };
+    let expected = if repro.fails_in_forge() {
+        repro::Claim::Fails
+    } else {
+        repro::Claim::MayPass
+    };
+    write(expected)?;
+    let mut forge = forge("test", root);
+    if let (Some(url), Some(fork)) = (fork_url, &options.fork) {
+        // Not as arguments, which other users can list: the URL may hold an API key.
+        forge
+            .env("FOUNDRY_ETH_RPC_URL", url)
+            .env("FOUNDRY_FORK_BLOCK_NUMBER", fork.block().number.to_string());
+    }
+    let ended = repro::run(&mut forge, root, &path, origin);
+    let claim = match ended {
+        InForge::Fails => repro::Claim::Fails,
+        InForge::Passes | InForge::Diverges(_) => repro::Claim::Passes,
+        InForge::NotRun(_) => expected,
+    };
+    if claim != expected {
+        write(claim)?;
+    }
+    let note = match ended {
+        InForge::Fails => String::from("`forge test` fails it"),
+        InForge::Passes => String::from("`forge test` passes it: see its first lines"),
+        InForge::Diverges(how) => {
+            format!("doesn't reproduce in `forge test`, where {how}: see its first lines")
+        }
+        InForge::NotRun(why) => format!("not run in forge: {why}"),
+    };
+    Ok(format!("    repro: {} ({note})", path.display()))
 }
 
 #[cfg(test)]

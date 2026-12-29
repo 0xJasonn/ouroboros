@@ -41,7 +41,7 @@ pub use storage::Generated;
 pub use tree::{State, Tree};
 pub use world::{Account, Delta, Shape, Storage, World};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Block {
     pub coinbase: Address,
     pub timestamp: U256,

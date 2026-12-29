@@ -66,9 +66,9 @@ use ouroboros_evm::forge_env::{CHEATCODES, CONSOLE, CREATE2_DEPLOYER, SVM, TEST_
 
 use super::{
     Artifacts, Asker, Check, Decision, Ending, Judged, Limit, Options, Reach, Reached, TestResult,
-    Verdict, assumed, decide, ending, from_sender, genesis, in_calls, judge, judge_by_witness,
+    Verdict, decide, ending, from_sender, genesis, in_calls, judge, judge_by_witness, left_out,
     made, may_differ, ordered, outermost_ending, prefetch, prefetch_ending, real_witness,
-    record_inconclusive, reentry_bounded, replay_inputs, sorted, test_options,
+    record_inconclusive, replay_inputs, sorted, test_options,
 };
 use crate::abi::{self, Arg};
 use crate::artifacts::{Artifact, Index};
@@ -1287,7 +1287,7 @@ struct Tally {
     findings: Vec<(At, Finding)>,
     /// Failing paths left to the solver, in check order.
     deferred: Vec<Deferred>,
-    /// The lengths `createCalldata` left out in these calls, by the depth of the node.
+    /// What these calls left out or assumed, by the depth of the node.
     limits: Vec<(usize, Limit)>,
 }
 
@@ -1394,6 +1394,13 @@ fn check_calls(
             diagnose::event("check", &fields);
         }
         for (path, ending, ticket) in paths {
+            let from = node.state.created().len();
+            for limit in left_out(&path, from, options.config.reentry_depth) {
+                let cut = (level, limit);
+                if !tally.limits.contains(&cut) {
+                    tally.limits.push(cut);
+                }
+            }
             match ending {
                 Ending::Passes => {
                     tally.passes += 1;
@@ -1977,10 +1984,6 @@ fn absorb(
             let remaining = options.invariant_depth.saturating_sub(depth);
             search.flow(pool, access, step, remaining)
         });
-        let cut = (depth, Limit::Reentry(options.config.reentry_depth));
-        if reentry_bounded(&path.0, start.created().len()) && !search.limits.contains(&cut) {
-            search.limits.push(cut);
-        }
         let reentered = match &path.1 {
             Ending::Stuck(Stuck {
                 pc,
@@ -1992,7 +1995,8 @@ fn absorb(
             | Ending::AssumedAway
             | Ending::Fails(_, _) => None,
         };
-        for limit in assumed(&path.0, start.created().len()).chain(reentered) {
+        let from = start.created().len();
+        for limit in left_out(&path.0, from, options.config.reentry_depth).chain(reentered) {
             let cut = (depth, limit);
             if !search.limits.contains(&cut) {
                 search.limits.push(cut);

@@ -295,11 +295,11 @@ $ ouroboros fuzz --seed 1 --repro test/repro
     1) Vault.deposit(1) sender=0x20000
     2) Vault.deposit(113) sender=0x20000
   then invariant_assets_cover_shares() fails
-    repro: test/repro/Repro_VaultTest_invariant_assets_cover_shares.t.sol
+    repro: test/repro/Repro_VaultTest_invariant_assets_cover_shares.t.sol (`forge test` fails it)
 ```
 
-`--repro DIR` writes each failure as a forge test, so `forge test` reproduces the bug
-without ouroboros:
+`--repro DIR` writes each failure as a forge test and runs it, so `forge test` reproduces
+the bug without ouroboros:
 
 ```text
 $ forge test --match-path 'test/repro/*'

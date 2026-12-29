@@ -94,6 +94,27 @@ impl Fits {
             Self::Aligned(bits) => value << usize::from(bits) == U256::ZERO,
         }
     }
+
+    /// One of the words, picked by `random`: each is as likely as another when it is any word.
+    pub fn pick(self, random: U256) -> U256 {
+        match self {
+            Self::Any => random,
+            Self::Unsigned(bits) => random >> (256 - usize::from(bits)),
+            Self::Signed(bits) => random.arithmetic_shr(256 - usize::from(bits)),
+            Self::Range(min, max) => {
+                let size = (max - min).wrapping_add(U256::ONE);
+                if size.is_zero() {
+                    random
+                } else {
+                    min + random % size
+                }
+            }
+            Self::Aligned(bits) => {
+                let shift = 256 - usize::from(bits);
+                random >> shift << shift
+            }
+        }
+    }
 }
 
 impl Random {
@@ -260,4 +281,41 @@ fn bool_width() -> Width {
 )]
 fn bits_width(bits: u16) -> Width {
     Width::new(bits).expect("a width within 1..=256")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picked_word_is_one_of_the_words() {
+        let words = [
+            U256::ZERO,
+            U256::ONE,
+            U256::MAX,
+            U256::MAX >> 1,
+            U256::MAX << 200,
+        ];
+        let n = |value: u64| U256::from(value);
+        for fits in [
+            Fits::Any,
+            Fits::Unsigned(1),
+            Fits::Unsigned(160),
+            Fits::Unsigned(256),
+            Fits::Signed(1),
+            Fits::Signed(8),
+            Fits::Signed(256),
+            Fits::Range(n(5), n(5)),
+            Fits::Range(n(5), n(9)),
+            Fits::Range(U256::ZERO, U256::MAX),
+            Fits::Range(U256::MAX - n(1), U256::MAX),
+            Fits::Aligned(32),
+        ] {
+            for word in words {
+                assert!(fits.holds(fits.pick(word)), "{fits:?} {word}");
+            }
+        }
+        assert_eq!(Fits::Range(n(5), n(9)).pick(n(7)), n(7));
+        assert_eq!(Fits::Any.pick(n(7)), n(7));
+    }
 }

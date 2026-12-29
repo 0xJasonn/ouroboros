@@ -241,7 +241,7 @@ fn call<R: Recorder>(
         .accounts
         .get(&caller)
         .map(|account| account.nonce);
-    let outcome = interp.transact(&tx(caller, To::Call(to), input));
+    let outcome = interp.transact_free(&tx(caller, To::Call(to), input));
     match nonce {
         Some(nonce) => {
             if let Some(account) = interp.world.accounts.get_mut(&caller) {

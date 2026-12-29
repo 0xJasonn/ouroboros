@@ -14,6 +14,10 @@ use super::signature::Change;
 use crate::artifacts::Index;
 use crate::layout::{Layout, Mapping, Value};
 
+/// The most codes [`Entries`] remembers the layout of: a contract with an immutable that
+/// differs each time is another code on each deployment.
+const MAX_LAYOUTS: usize = 4096;
+
 pub(crate) struct Entries<'a> {
     index: &'a Index,
     /// Each code met, by hash, as the layout of the artifact it is, if any.
@@ -49,6 +53,9 @@ impl<'a> Entries<'a> {
             };
             let code = &account.code;
             let index = self.index;
+            if self.layouts.len() == MAX_LAYOUTS {
+                self.layouts.clear();
+            }
             let Some(layout) = *self
                 .layouts
                 .entry(code.hash())
@@ -246,6 +253,32 @@ mod tests {
             changes,
             [entry(false, true), entry(true, false), entry(false, true)]
         );
+    }
+
+    /// Codes past [`MAX_LAYOUTS`] are looked up again, none kept beyond it.
+    #[test]
+    fn layouts_are_remembered_for_so_many_codes() {
+        let index = Index::new(Vec::new());
+        let mut entries = Entries::new(&index);
+        for n in 0..=MAX_LAYOUTS {
+            let code = Code::new(&n.to_be_bytes(), Hardfork::Osaka);
+            let mut world = World::default();
+            world
+                .accounts
+                .insert(ACTOR, Account::with_code(Rc::new(code)));
+            let trace = Trace {
+                writes: vec![Write {
+                    address: ACTOR,
+                    key: U256::ZERO,
+                    old: U256::ZERO,
+                    new: U256::from(1),
+                }],
+                ..Trace::default()
+            };
+            entries.read(&world, &trace, &mut Vec::new(), &mut Vec::new());
+            assert!((1..=MAX_LAYOUTS).contains(&entries.layouts.len()));
+        }
+        assert_eq!(entries.layouts.len(), 1);
     }
 
     #[test]

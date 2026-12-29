@@ -73,3 +73,33 @@ contract ReproHandlerTest {
         assert(factory.child() != address(uint160(uint256(hash))));
     }
 }
+
+/// `ReproSetUpTest` under an `isolate` of its own, which its repro has to run under too.
+/// forge-config: default.isolate = true
+contract ReproInlineIsolateTest is ReproSetUpTest {}
+
+contract ReproGate {
+    bool public passed;
+
+    function pass() external {
+        if (tx.origin == msg.sender) passed = true;
+    }
+}
+
+/// The sender of a fuzzer's call is its `tx.origin`, so it is a repro's too.
+contract ReproOriginTest {
+    ReproGate gate;
+
+    function setUp() public {
+        gate = new ReproGate();
+    }
+
+    function targetContracts() external view returns (address[] memory targets) {
+        targets = new address[](1);
+        targets[0] = address(gate);
+    }
+
+    function invariant_not_passed() external view {
+        assert(!gate.passed());
+    }
+}

@@ -1025,7 +1025,7 @@ fn passed(verdict: &Verdict) -> bool {
         | Verdict::ReplayMismatch { .. }
         | Verdict::Unknown { .. }
         | Verdict::Stuck(_)
-        | Verdict::RevertAll
+        | Verdict::RevertAll { .. }
         | Verdict::Vacuous
         | Verdict::Error(_) => false,
     }
@@ -1765,7 +1765,7 @@ mod tests {
                 query: String::new(),
             },
             Verdict::Stuck(vec![stuck]),
-            Verdict::RevertAll,
+            Verdict::RevertAll { limits: Vec::new() },
             Verdict::Vacuous,
             Verdict::Error(String::new()),
         ] {
@@ -1872,7 +1872,10 @@ mod tests {
     #[test]
     fn the_summary_counts_bounded_results() {
         let pass = || Verdict::Pass { paths: 1 };
-        assert_eq!(summary(&[pass(), Verdict::RevertAll]), None);
+        assert_eq!(
+            summary(&[pass(), Verdict::RevertAll { limits: Vec::new() }]),
+            None
+        );
         let verdicts = [
             pass(),
             bounded(vec![Limit::Depth(2)]),

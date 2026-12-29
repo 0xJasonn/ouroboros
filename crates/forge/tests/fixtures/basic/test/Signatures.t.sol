@@ -84,6 +84,11 @@ contract SignaturesTest is Cheats {
         assert(ecrecover(digest, v, r, s) != address(0xbeefbeef));
     }
 
+    /// REVERT_ALL, only by the assumption the verdict names: a signature the address made elsewhere would pass.
+    function check_a_call_that_needs_a_signature_reverts(bytes32 digest, uint8 v, bytes32 r, bytes32 s) public pure {
+        require(ecrecover(digest, v, r, s) == address(0xbeefbeef));
+    }
+
     /// FAIL: key 7 signed, so its own signature recovers to it from free values.
     function check_a_signature_can_be_used_again(
         bytes32 signed,

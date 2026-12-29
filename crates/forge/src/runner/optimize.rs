@@ -213,7 +213,7 @@ pub(super) fn optimize(
             reason: open.unwrap_or_else(|| String::from("no returning path's value was found")),
             query: String::new(),
         },
-        None => Verdict::RevertAll,
+        None => Verdict::RevertAll { limits: Vec::new() },
     })
 }
 

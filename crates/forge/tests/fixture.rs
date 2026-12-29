@@ -680,7 +680,7 @@ fn tests_that_cant_pass_get_their_own_verdicts() {
     let results = run_fixture("basic", "VerdictsTest");
     assert_eq!(
         verdict(&results, "check_revert_all(uint256)"),
-        &Verdict::RevertAll
+        &Verdict::RevertAll { limits: Vec::new() }
     );
     let Verdict::Error(reason) = verdict(&results, "check_unsupported(function)") else {
         panic!("a function pointer argument is an error: {results:?}");
@@ -1662,7 +1662,7 @@ fn memory_is_capped_where_forges_gas_runs_out() {
     );
     assert_eq!(
         verdict(&results, "check_memory_past_the_gas()"),
-        &Verdict::RevertAll
+        &Verdict::RevertAll { limits: Vec::new() }
     );
 }
 
@@ -2153,6 +2153,16 @@ fn signatures_follow_forge_and_the_precompile() {
         panic!("{results:?}");
     };
     assert_eq!(limits, &[Limit::Forgery]);
+    let needs_one = "check_a_call_that_needs_a_signature_reverts(bytes32,uint8,bytes32,bytes32)";
+    let reverts = verdict(&results, needs_one);
+    let limits = vec![Limit::Forgery];
+    assert_eq!(reverts, &Verdict::RevertAll { limits });
+    let (label, detail) = runner::show(reverts);
+    assert_eq!(label, "REVERT_ALL");
+    assert_eq!(
+        detail,
+        "every path reverted; assumed no signature of an address that signed nothing in the run"
+    );
     let unchecked = "check_a_signature_nobody_checked_can_be_used(uint8,bytes32,bytes32)";
     assert!(
         !matches!(
@@ -3455,7 +3465,7 @@ fn invariants_follow_forge() {
             | Verdict::ReplayMismatch { .. }
             | Verdict::Unknown { .. }
             | Verdict::Stuck(_)
-            | Verdict::RevertAll
+            | Verdict::RevertAll { .. }
             | Verdict::Vacuous
             | Verdict::Max { .. }
             | Verdict::Rounding { .. }
@@ -3691,7 +3701,7 @@ fn invariants_follow_forge() {
             "InvAlwaysRevertingInvariantTest",
             "invariant_always_reverts()"
         ),
-        (&Verdict::RevertAll, &[1, 1, 1][..])
+        (&Verdict::RevertAll { limits: Vec::new() }, &[1, 1, 1][..])
     );
     assert_eq!(
         reverted_on(
@@ -4266,7 +4276,11 @@ fn create2_deploys_at_symbolic_addresses() {
         "check_the_same_create_twice(uint256,bytes32)",
         "check_equal_arguments_swapped(uint256,uint256,bytes32)",
     ] {
-        assert_eq!(verdict(&results, test), &Verdict::RevertAll, "{test}");
+        assert_eq!(
+            verdict(&results, test),
+            &Verdict::RevertAll { limits: Vec::new() },
+            "{test}"
+        );
     }
     let Verdict::Fail { counterexample } = verdict(&results, "check_a_salt_fails(bytes32)") else {
         panic!("{results:?}");
@@ -7823,7 +7837,7 @@ fn calls_from_the_test_run_as_transactions_of_their_own_as_in_forge() {
     ] {
         let got = match verdict(&results, test) {
             Verdict::Pass { .. } => "PASS",
-            Verdict::RevertAll => "REVERT_ALL",
+            Verdict::RevertAll { .. } => "REVERT_ALL",
             Verdict::Fail { .. } => "FAIL",
             other @ (Verdict::ReplayMismatch { .. }
             | Verdict::Unknown { .. }
@@ -8025,7 +8039,11 @@ fn etch_takes_symbolic_code_and_addresses() {
         ],
     );
     let test = "check_a_long_symbolic_delegation_is_refused(bytes1)";
-    assert_eq!(verdict(&results, test), &Verdict::RevertAll, "{test}");
+    assert_eq!(
+        verdict(&results, test),
+        &Verdict::RevertAll { limits: Vec::new() },
+        "{test}"
+    );
 }
 
 #[test]
@@ -8081,7 +8099,11 @@ fn set_block_hashes_follow_forge() {
             "check_a_later_block_is_rejected()",
             "check_a_number_past_64_bits_is_rejected()",
         ] {
-            assert_eq!(verdict(&results, test), &Verdict::RevertAll, "{test}");
+            assert_eq!(
+                verdict(&results, test),
+                &Verdict::RevertAll { limits: Vec::new() },
+                "{test}"
+            );
         }
     }
 }
@@ -8291,7 +8313,11 @@ fn named_call_gas_runs_precompiles_out_and_bounds_code() {
         ],
     );
     let test = "check_a_transfer_to_ecrecover_runs_out()";
-    assert_eq!(verdict(&results, test), &Verdict::RevertAll, "{test}");
+    assert_eq!(
+        verdict(&results, test),
+        &Verdict::RevertAll { limits: Vec::new() },
+        "{test}"
+    );
     let test = "check_a_transfer_to_a_costly_receiver()";
     assert!(
         matches!(
@@ -9918,7 +9944,7 @@ fn profit_holds_where_only_privileged_actors_gain_or_no_one_does() {
             | Verdict::ReplayMismatch { .. }
             | Verdict::Unknown { .. }
             | Verdict::Stuck(_)
-            | Verdict::RevertAll
+            | Verdict::RevertAll { .. }
             | Verdict::Vacuous
             | Verdict::Max { .. }
             | Verdict::Rounding { .. }
@@ -9951,7 +9977,7 @@ fn profit_is_made_without_the_chain_moving_on() {
         | Verdict::ReplayMismatch { .. }
         | Verdict::Unknown { .. }
         | Verdict::Stuck(_)
-        | Verdict::RevertAll
+        | Verdict::RevertAll { .. }
         | Verdict::Vacuous
         | Verdict::Max { .. }
         | Verdict::Rounding { .. }
@@ -10644,7 +10670,7 @@ fn an_optimize_test_reports_its_largest_value() {
     );
     assert_eq!(
         verdict(&results, "optimize_reverts(uint8)"),
-        &Verdict::RevertAll
+        &Verdict::RevertAll { limits: Vec::new() }
     );
 }
 
@@ -10777,7 +10803,7 @@ fn a_rounding_test_reports_its_largest_errors_each_way() {
     );
     assert_eq!(
         verdict(&results, "rounding_reverts(uint8)"),
-        &Verdict::RevertAll
+        &Verdict::RevertAll { limits: Vec::new() }
     );
 }
 

@@ -73,7 +73,7 @@ pub(super) fn rounding(test: &Test<'_>, options: &Options) -> Verdict {
         }
     }
     if !returned {
-        return Verdict::RevertAll;
+        return Verdict::RevertAll { limits: Vec::new() };
     }
     for upward in [true, false] {
         for _ in 0..budget {

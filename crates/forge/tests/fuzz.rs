@@ -199,7 +199,7 @@ fn every_fixture_failure_the_fuzzer_finds_replays() {
                     Verdict::NoFailure { .. } => held += 1,
                     // An objective's value, which a fresh deployment returned again, or that it
                     // never returns one.
-                    Verdict::Max { .. } | Verdict::RevertAll => raised += 1,
+                    Verdict::Max { .. } | Verdict::RevertAll { .. } => raised += 1,
                     Verdict::Error(error) => {
                         errors.push(format!("{}.{invariant}: {error}", artifact.name));
                     }
@@ -665,7 +665,10 @@ fn objectives_run_beside_invariants_and_never_fail() {
         matches!(found["invariant_holds()"], Verdict::Fail { .. }),
         "{found:?}"
     );
-    assert_eq!(found["optimize_reverts()"], Verdict::RevertAll);
+    assert_eq!(
+        found["optimize_reverts()"],
+        Verdict::RevertAll { limits: Vec::new() }
+    );
     let Verdict::Max { value, inputs, .. } = &found["optimize_count()"] else {
         panic!("{found:?}");
     };
@@ -931,7 +934,7 @@ fn a_chimera_testers_functions_fail_on_their_own_calls() {
                     | Verdict::Unknown { .. }
                     | Verdict::Stuck(_)
                     | Verdict::Bounded { .. }
-                    | Verdict::RevertAll
+                    | Verdict::RevertAll { .. }
                     | Verdict::Vacuous
                     | Verdict::NotFound { .. }
                     | Verdict::Max { .. }
@@ -1033,7 +1036,7 @@ fn a_number_literal_is_drawn_as_an_argument() {
                 | Verdict::Unknown { .. }
                 | Verdict::Stuck(_)
                 | Verdict::Bounded { .. }
-                | Verdict::RevertAll
+                | Verdict::RevertAll { .. }
                 | Verdict::Vacuous
                 | Verdict::NotFound { .. }
                 | Verdict::Max { .. }
@@ -1084,7 +1087,7 @@ fn a_returned_or_emitted_integer_is_drawn_as_an_argument() {
                     | Verdict::Unknown { .. }
                     | Verdict::Stuck(_)
                     | Verdict::Bounded { .. }
-                    | Verdict::RevertAll
+                    | Verdict::RevertAll { .. }
                     | Verdict::Vacuous
                     | Verdict::NotFound { .. }
                     | Verdict::Max { .. }
@@ -1130,7 +1133,7 @@ fn seeds_breaking(
                 | Verdict::Unknown { .. }
                 | Verdict::Stuck(_)
                 | Verdict::Bounded { .. }
-                | Verdict::RevertAll
+                | Verdict::RevertAll { .. }
                 | Verdict::Vacuous
                 | Verdict::NotFound { .. }
                 | Verdict::Max { .. }
@@ -1232,7 +1235,7 @@ fn a_word_of_the_targets_storage_is_drawn_as_an_argument() {
                 | Verdict::Unknown { .. }
                 | Verdict::Stuck(_)
                 | Verdict::Bounded { .. }
-                | Verdict::RevertAll
+                | Verdict::RevertAll { .. }
                 | Verdict::Vacuous
                 | Verdict::NotFound { .. }
                 | Verdict::Max { .. }
@@ -1278,7 +1281,7 @@ fn a_word_an_argument_was_compared_with_is_drawn_for_it() {
                 | Verdict::Unknown { .. }
                 | Verdict::Stuck(_)
                 | Verdict::Bounded { .. }
-                | Verdict::RevertAll
+                | Verdict::RevertAll { .. }
                 | Verdict::Vacuous
                 | Verdict::NotFound { .. }
                 | Verdict::Max { .. }
@@ -2091,7 +2094,7 @@ fn seeds_failing(fixture: &str, name: &str, calls_each: u64) -> Vec<Vec<String>>
                 | Verdict::Unknown { .. }
                 | Verdict::Stuck(_)
                 | Verdict::Bounded { .. }
-                | Verdict::RevertAll
+                | Verdict::RevertAll { .. }
                 | Verdict::Vacuous
                 | Verdict::NotFound { .. }
                 | Verdict::Max { .. }
@@ -2220,7 +2223,7 @@ fn keys_the_campaign_enables_open_markets_with_more_than_one_ratio() {
             | Verdict::Unknown { .. }
             | Verdict::Stuck(_)
             | Verdict::Bounded { .. }
-            | Verdict::RevertAll
+            | Verdict::RevertAll { .. }
             | Verdict::Vacuous
             | Verdict::NotFound { .. }
             | Verdict::Max { .. }

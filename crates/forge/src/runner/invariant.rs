@@ -2989,7 +2989,7 @@ fn unreached(
         Reach::Yes => return Ok(None),
         Reach::Unknown(verdict) => verdict,
         Reach::No => match std::mem::take(&mut tally.reverting).any(pool, solver)? {
-            Reach::Yes => Verdict::RevertAll,
+            Reach::Yes => Verdict::RevertAll { limits: Vec::new() },
             Reach::No => Verdict::Vacuous,
             Reach::Unknown(verdict) => verdict,
         },

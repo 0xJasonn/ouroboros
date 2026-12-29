@@ -17,6 +17,7 @@ mod target;
 use evm2_replay as reference;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -49,8 +50,8 @@ fn tmp_dir() -> PathBuf {
     dir
 }
 
-/// Builds fixture `name` into an output directory of `test`'s own, since tests run in
-/// parallel, and indexes it.
+/// Builds fixture `name` into the output directory `test`, and indexes it. Tests run in
+/// parallel: one that names the same directory waits until this one has read what it built.
 fn build(name: &str, test: &str) -> Index {
     build_with(name, test, &[])
 }
@@ -60,6 +61,9 @@ fn build_with(name: &str, test: &str, args: &[&str]) -> Index {
     let root = Path::new(FORGE).join("tests/fixtures").join(name);
     let dir = tmp_dir().join(test);
     let (out, cache) = (dir.join("out"), dir.join("cache"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let lock = File::create(dir.join("lock")).unwrap();
+    lock.lock().unwrap();
     let status = Command::new("forge")
         .args([
             "build",

@@ -662,8 +662,7 @@ fn campaign(
     // setUp's events, before the harness's calls replace them: the structs they show.
     let set_up_logs = interp.logs.clone();
     // And the mapping entries its writes set.
-    let mut keys = Keys::default();
-    keys.learn(&interp.rec);
+    let mut keys = Keys::of_set_up(&interp.rec);
     // And what it hashed, which the symbolic worker's jobs start knowing.
     let mut preimages = Preimages::default();
     preimages.learn(&interp.rec);

@@ -21,7 +21,7 @@
 //! never enabled it fails the very check it was drawn for. For the same reason a full list
 //! drops its oldest key: the first sixteen, often junk enabled early, would shut out the rest.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque, btree_map};
 
 use alloy_primitives::{Address, U256};
 use ouroboros_concrete::{Pair, Trace, World};
@@ -29,6 +29,11 @@ use ouroboros_evm::abi::ArgValue;
 
 /// The most keys kept for one mapping, the newest.
 pub(crate) const MAX_KEYS: usize = 16;
+
+/// The most mappings learned after `setUp()` whose keys are kept, the newest. A mapping of
+/// mappings has one for each outer key, and each contract deployed has its own, so a campaign
+/// could meet a new one on every call.
+const MAX_MAPPINGS: usize = 4096;
 
 /// A mapping: the storage it lives in and its slot, or its outer entry's hash.
 pub(crate) type Mapping = (Address, U256);
@@ -45,20 +50,36 @@ struct Learned {
 #[derive(Default)]
 pub(crate) struct Keys {
     by_mapping: BTreeMap<Mapping, Vec<Learned>>,
+    /// The mappings that can be let go, the first met first: all but `setUp()`'s, which hold
+    /// what an owner enabled and may never be written again.
+    order: VecDeque<Mapping>,
 }
 
 impl Keys {
+    /// What the run `trace` recorded of `setUp()` teaches, kept for the whole campaign.
+    pub(crate) fn of_set_up(trace: &Trace) -> Self {
+        let mut keys = Self::default();
+        keys.learn(trace);
+        keys.order.clear();
+        keys
+    }
+
     /// Learns the key of each mapping entry a write in `trace` left nonzero, through the
-    /// trace's hashes in the written storage, the newest [`MAX_KEYS`] for a mapping.
+    /// trace's hashes in the written storage, the newest [`MAX_KEYS`] for a mapping and the
+    /// newest [`MAX_MAPPINGS`] mappings.
     pub(crate) fn learn(&mut self, trace: &Trace) {
         for write in trace.writes.iter().filter(|write| !write.new.is_zero()) {
             let Some(pair) = trace.pairs.of(write.address, write.key) else {
                 continue;
             };
-            let keys = self
-                .by_mapping
-                .entry((pair.address, pair.base))
-                .or_default();
+            let mapping = (pair.address, pair.base);
+            let keys = match self.by_mapping.entry(mapping) {
+                btree_map::Entry::Occupied(keys) => keys.into_mut(),
+                btree_map::Entry::Vacant(vacant) => {
+                    self.order.push_back(mapping);
+                    vacant.insert(Vec::new())
+                }
+            };
             if !keys.iter().any(|learned| learned.key == pair.key) {
                 if keys.len() == MAX_KEYS {
                     keys.remove(0);
@@ -67,6 +88,11 @@ impl Keys {
                     key: pair.key,
                     slot: write.key,
                 });
+            }
+            if self.order.len() > MAX_MAPPINGS
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.by_mapping.remove(&oldest);
             }
         }
     }
@@ -283,6 +309,30 @@ mod tests {
         capped.learn(&many);
         let newest: Vec<U256> = (24..40).map(word).collect();
         assert_eq!(known(&capped, (at(1), word(3))), newest);
+    }
+
+    /// Past [`MAX_MAPPINGS`] the mapping met first is let go, but never one of `setUp()`'s.
+    #[test]
+    fn keys_are_kept_for_set_ups_mappings_and_the_newest() {
+        let entry = |mapping: usize| Trace {
+            pairs: Pairs::from_iter([pair(at(1), word(1000), 7, U256::from(mapping))]),
+            writes: vec![write(at(1), word(1000), 1)],
+            ..Trace::default()
+        };
+        let mut keys = Keys::of_set_up(&entry(0));
+        for mapping in 1..=MAX_MAPPINGS {
+            keys.learn(&entry(mapping));
+        }
+        assert_eq!(keys.by_mapping.len(), MAX_MAPPINGS + 1);
+        keys.learn(&entry(MAX_MAPPINGS + 1));
+        keys.learn(&entry(0));
+        assert_eq!(keys.by_mapping.len(), MAX_MAPPINGS + 1);
+        assert_eq!(keys.order.len(), MAX_MAPPINGS);
+        let held = |mapping: usize| keys.known((at(1), U256::from(mapping))).count();
+        assert_eq!(
+            [held(0), held(1), held(2), held(MAX_MAPPINGS + 1)],
+            [1, 0, 1, 1]
+        );
     }
 
     /// A mapping is its contract's: the same slot in two contracts keeps two key lists, and a

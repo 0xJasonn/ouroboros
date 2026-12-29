@@ -2958,13 +2958,15 @@ fn verdict<'a>(
         Verdict::Stuck(stuck)
     } else {
         let limits = ordered(bounded.into_iter().map(Limit::Loop).chain(limits));
-        let cut = limits.iter().any(|limit| matches!(limit, Limit::Loop(_)));
+        let cut = limits
+            .iter()
+            .any(|limit| matches!(limit, Limit::Loop(_) | Limit::HarnessReentry(_)));
         // A passing path the branch checker couldn't rule out may still be one no input
-        // reaches. A cut loop bounds the verdict whatever the paths did.
+        // reaches. A cut loop or harness re-entry bounds the verdict whatever the paths did.
         if let Some(verdict) = unreached
             && !cut
         {
-            return verdict;
+            return super::limited(verdict, limits);
         }
         if limits.is_empty() {
             Verdict::Pass { paths: passes }

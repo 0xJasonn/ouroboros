@@ -31,6 +31,16 @@ pub(super) fn is_rounding(function: &alloy_json_abi::Function) -> bool {
     function.name.starts_with("rounding")
 }
 
+/// Whether the one integer `function` returns is signed; `None` if it returns anything else.
+fn returns_signed(function: &alloy_json_abi::Function) -> Option<bool> {
+    match &function.outputs[..] {
+        [output] if output.ty.contains('[') => None,
+        [output] if output.ty.starts_with("uint") => Some(false),
+        [output] if output.ty.starts_with("int") => Some(true),
+        _ => None,
+    }
+}
+
 /// One way's most extreme error so far: the returned value minus the exact one, the
 /// returned value, and the arguments.
 struct Extreme {
@@ -39,17 +49,13 @@ struct Extreme {
     args: Vec<ArgValue<U256>>,
 }
 
-/// `rounding` test `test`'s verdict: the largest error found each way, or `REVERT_ALL` if
-/// no draw returns.
+/// `rounding` test `test`'s verdict: the largest error found each way, or `UNKNOWN` if no draw
+/// returns.
 pub(super) fn rounding(test: &Test<'_>, options: &Options) -> Verdict {
-    let signed = match &test.function.outputs[..] {
-        [output] if output.ty.starts_with("uint") => false,
-        [output] if output.ty.starts_with("int") => true,
-        _ => {
-            return Verdict::Error(String::from(
-                "a rounding test returns one number, the value to measure",
-            ));
-        }
+    let Some(signed) = returns_signed(test.function) else {
+        return Verdict::Error(String::from(
+            "a rounding test returns one number, the value to measure",
+        ));
     };
     let Some(mut draws) = Draws::with(test, options, "rounding", ShadowRecorder::default()) else {
         return Verdict::Error(String::from(
@@ -73,7 +79,10 @@ pub(super) fn rounding(test: &Test<'_>, options: &Options) -> Verdict {
         }
     }
     if !returned {
-        return Verdict::RevertAll { limits: Vec::new() };
+        return Verdict::Unknown {
+            reason: format!("no value was found; none of {budget} draws of the arguments returned"),
+            query: String::new(),
+        };
     }
     for upward in [true, false] {
         for _ in 0..budget {

@@ -352,16 +352,15 @@ fn counter_tests_get_the_verdicts_their_comments_give() {
         verdict(&results, "check_assumed_small(uint256)"),
         Verdict::Pass { .. }
     ));
-    for test in [
-        "check_assume_nothing(uint256)",
-        "check_assume_a_zero_hash(uint256)",
-    ] {
-        assert_eq!(
-            verdict(&results, test),
-            &Verdict::Vacuous { limits: Vec::new() },
-            "{test}"
-        );
-    }
+    assert_eq!(
+        verdict(&results, "check_assume_nothing(uint256)"),
+        &Verdict::Vacuous { limits: Vec::new() }
+    );
+    let zero_hash = verdict(&results, "check_assume_a_zero_hash(uint256)");
+    assert!(
+        matches!(zero_hash, Verdict::Vacuous { limits } if matches!(limits[..], [Limit::Preimage(_)])),
+        "{zero_hash:?}"
+    );
     assert!(matches!(
         verdict(&results, "check_expect_revert()"),
         Verdict::Pass { .. }
@@ -3715,7 +3714,12 @@ fn invariants_follow_forge() {
             "InvAlwaysRevertingInvariantTest",
             "invariant_always_reverts()"
         ),
-        (&Verdict::RevertAll { limits: Vec::new() }, &[1, 1, 1][..])
+        (
+            &Verdict::RevertAll {
+                limits: vec![Limit::Depth(2)]
+            },
+            &[1, 1, 1][..]
+        )
     );
     assert_eq!(
         reverted_on(
@@ -6742,7 +6746,9 @@ fn an_invariant_counts_the_states_it_assumes_away() {
     let nothing = result("invariant_nothing()");
     assert_eq!(
         nothing.verdict,
-        Verdict::Vacuous { limits: Vec::new() },
+        Verdict::Vacuous {
+            limits: vec![Limit::Depth(1)]
+        },
         "{nothing:?}"
     );
     assert_eq!(nothing.assumed_away_on, 2);
@@ -10893,9 +10899,90 @@ fn a_rounding_test_reports_its_largest_errors_each_way() {
         matches!(verdict(&results, "rounding_two_values(uint8)"), Verdict::Error(reason) if reason.contains("one number")),
         "{results:?}"
     );
+    assert!(
+        matches!(verdict(&results, "rounding_reverts(uint8)"), Verdict::Unknown { reason, .. }
+            if reason == "no value was found; none of 10000 draws of the arguments returned"),
+        "{results:?}"
+    );
+}
+
+/// A search that found no value says REVERT_ALL only if it looked everywhere its limits allow.
+#[test]
+fn an_optimize_test_without_a_value_says_what_cut_the_search() {
+    let results = run_fixture("basic", "NothingFoundTest");
+    let shown = |test: &str| {
+        let (label, detail) = runner::show(verdict(&results, test));
+        format!("{label} {detail}")
+    };
     assert_eq!(
-        verdict(&results, "rounding_reverts(uint8)"),
-        &Verdict::RevertAll { limits: Vec::new() }
+        shown("optimize_lengths(bytes)"),
+        "REVERT_ALL every path reverted; only lengths data in {0,65,1024}"
+    );
+    assert_eq!(
+        shown("optimize_assumed_away(bytes)"),
+        "VACUOUS no input reaches the end of any path; only lengths data in {0,65,1024}"
+    );
+    assert!(
+        shown("optimize_past_the_loop_bound(uint256)")
+            .starts_with("UNKNOWN no value was found; the exploration was cut: cut at the loop"),
+        "{results:?}"
+    );
+    assert!(
+        shown("optimize_unsupported(uint256)").contains("UnsupportedCheatcode"),
+        "{results:?}"
+    );
+    assert!(
+        matches!(
+            verdict(&results, "optimize_unsupported(uint256)"),
+            Verdict::Stuck(_)
+        ),
+        "{results:?}"
+    );
+    assert!(
+        shown("optimize_after_calls()")
+            .starts_with("UNKNOWN no value was found; no calls were made after setUp()"),
+        "{results:?}"
+    );
+}
+
+/// REVERT_ALL and VACUOUS name the limits they hold within, as BOUNDED does: a length or a
+/// depth past them may pass.
+#[test]
+fn a_verdict_that_checked_nothing_names_its_limits() {
+    let checks = run_fixture("basic", "NothingFoundTest");
+    let invariants = run_fixture("basic", "NothingFoundInvariantTest");
+    let shown = |results: &[TestResult], test: &str| {
+        let (label, detail) = runner::show(verdict(results, test));
+        format!("{label} {detail}")
+    };
+    assert_eq!(
+        shown(&checks, "check_lengths_revert(bytes)"),
+        "REVERT_ALL every path reverted; only lengths data in {0,65,1024}"
+    );
+    assert_eq!(
+        shown(&checks, "check_lengths_assumed_away(bytes)"),
+        "VACUOUS no input reaches the end of any path; only lengths data in {0,65,1024}"
+    );
+    assert_eq!(
+        shown(&invariants, "invariant_reverts()"),
+        "REVERT_ALL every path reverted; only lengths Gate.put.data in {0,65,1024}; \
+         only sequences of up to 2 calls"
+    );
+    assert_eq!(
+        shown(&invariants, "invariant_assumed_away()"),
+        "VACUOUS no input reaches the end of any path; only lengths Gate.put.data in \
+         {0,65,1024}; only sequences of up to 2 calls"
+    );
+    // A call cut where it enters the test is behaviour no path explored, as a cut loop is.
+    let cut = run_fixture("basic", "NothingFoundReentryInvariantTest");
+    let Verdict::Bounded { paths: 0, limits } = verdict(&cut, "invariant_reverts()") else {
+        panic!("{cut:?}");
+    };
+    assert!(
+        limits
+            .iter()
+            .any(|limit| matches!(limit, Limit::HarnessReentry(_))),
+        "{limits:?}"
     );
 }
 

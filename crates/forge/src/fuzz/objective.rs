@@ -512,7 +512,9 @@ impl Search {
         open: String,
     ) -> Option<(Verdict, Option<Repro>)> {
         let Some(best) = self.best else {
-            return Some((Verdict::RevertAll { limits: Vec::new() }, None));
+            let reason = format!("no value was found; it returned none in {open}");
+            let query = String::new();
+            return Some((Verdict::Unknown { reason, query }, None));
         };
         if let Some(shared) = shared
             && let Some(theirs) = &*shared.best.lock().unwrap_or_else(PoisonError::into_inner)

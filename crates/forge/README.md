@@ -51,13 +51,16 @@ project's own build outputs. `--no-build` skips the build and reads `out/` as it
 **Which tests run.** Each test contract's functions are matched by prefix:
 
 - `check*` and `prove*` are symbolic tests. Their parameters are symbolic inputs.
+- `optimize_*` and `rounding_*` report a value instead of a verdict (experimental, see
+  [Writing symbolic tests](#writing-symbolic-tests)). Without the underscore, only a
+  function that returns one `int256`, or one integer for `rounding*`, is such a test.
 - `invariant*` and `statefulFuzz*` are invariants, explored as bounded call sequences.
 - `--contract NAME` keeps one test contract.
 - `--match-test REGEX` (or `--mt`) keeps the tests whose function name the regex matches
   anywhere, as forge does. A run in which no test matches is an error.
 
-**Exit status.** The status is 0 when every verdict is `PASS`, `BOUNDED` or `NO_FAILURE`,
-1 when any test got another verdict, and non-zero with a message on stderr when the run
+**Exit status.** The status is 0 when every verdict is `PASS`, `BOUNDED`, `NO_FAILURE`,
+`NOT_FOUND`, `MAX` or `ROUNDING`, 1 when any test got another verdict, and non-zero with a message on stderr when the run
 itself fails (bad flag, failed build).
 
 **Progress.** On a terminal, a status line at the bottom shows:
@@ -84,12 +87,13 @@ When stderr isn't a terminal, the same goes to stderr as a `status:` line every 
 | `FAIL` | A path fails for the printed arguments or call sequence, and the replay on the concrete interpreter fails the same way. | 1 |
 | `BOUNDED (paths: N; …)` | No path fails and none is stuck, but the run's limits left inputs out. It holds only for the inputs within them. | 0 |
 | `STUCK` | Some path couldn't be followed to its end. The line says why: step limit, path width, state cap, an unsupported construct. | 1 |
-| `UNKNOWN` | A failing path's final query ran past the solver timeout, or the solvers disagreed under `--solver-race-deterministic`. | 1 |
+| `UNKNOWN` | A failing path's final query ran past the solver timeout, or the solvers disagreed under `--solver-race-deterministic`. For an `optimize…` or `rounding…` test: no value was found, and the line says what the search left out. | 1 |
 | `MISMATCH` | The engine found a failing path, but the replay doesn't fail with its inputs, even after re-solving. Either the replay ran out of gas, which the symbolic run doesn't model (see [Gas](#evm-semantics-and-known-limitations)), or it is a modelling bug in ouroboros. | 1 |
-| `REVERT_ALL` | Every path reverted, so no input passes the test either. It names the assumption if that rests on nobody having signed for an address. | 1 |
-| `VACUOUS` | No input reaches the end of any path: `vm.assume` ruled them all out, or no path left is reachable. The test checked nothing. It names the signature assumption as `REVERT_ALL` does. | 1 |
+| `REVERT_ALL` | Every path reverted, so no input passes the test either. It names the limits it holds within, as `BOUNDED` does: an input past them may pass. | 1 |
+| `VACUOUS` | No input reaches the end of any path: `vm.assume` ruled them all out, or no path left is reachable. The test checked nothing. It names its limits as `REVERT_ALL` does. | 1 |
 | `ERROR` | The test couldn't run: its arguments, the deployment or `setUp` failed. | 1 |
 | `NO_FAILURE` | `fuzz` only: the fuzzer made this many calls from this seed and none failed. Nothing is proven about calls it didn't make. | 0 |
+| `NOT_FOUND` | `--hunt` only: the hunt followed this many rounds of paths and none failed. Nothing is proven about what it left out. | 0 |
 | `MAX` | An `optimize…` test's largest return value, with its inputs: proven the largest when the line says no path returns more, otherwise the largest found. | 0 |
 | `ROUNDING` | A `rounding…` test's largest error found above and below the exact value, with each one's inputs. Measured on draws, never proven. | 0 |
 
@@ -106,6 +110,10 @@ A `BOUNDED` line lists each limit that left inputs out:
   whose preimage the run never saw (see [Hashes](#evm-semantics-and-known-limitations)).
 - **fork storage:** on a fork, states that only storage the fork doesn't hold could reach
   were dropped.
+- **signatures:** a signature that recovers to an address nobody in the run signed for was
+  taken as a forgery, so one published elsewhere wasn't searched for.
+- **test re-entry:** a call to a symbolic address was cut where it would enter one of the
+  test contract's own tests or setup hooks, which a deployed protocol never calls.
 
 ## Writing symbolic tests
 
@@ -207,10 +215,17 @@ target, with symbolic arguments and sender, and checks the invariant on each new
 | `--invariant-max-states N` | 4096 | States kept per depth. Past it the test is `STUCK`. |
 | `--early-exit` | off | Stop at the first confirmed failure. The last depth's count is marked partial. |
 | `--early-exit-fastest` | off | Take whichever failure the solvers confirm first, as halmos does. Which one may differ between runs. |
+| `--hunt [S]` | off | Search for a failure for this many seconds (600 without a number) instead of a proof. See below. |
 | `--no-merge-siblings` | merged | By default, states one call leaves that hold the same expressions are merged into one state whose condition is the disjunction. This keeps them apart. |
 | `--concrete-first` | off | Experimental. Extend the most concrete state first, instead of a whole depth at a time. Reaches the same states. |
 | `--dataflow value,novelty,distance,raw` | off | Experimental. Choose the next state by what its call did (moved a token balance, took a new branch side, came closer to a comparison, wrote widely read storage). |
 | `--no-merge-diamonds` | merged | By default, simple `if/else` diamonds are joined into `ite` words instead of forking. This forks at every one. |
+
+**Hunting.** `--hunt` starts the search over in rounds. Each gives a call only so much
+work and extends only so many states, so one call with endless paths can't keep it from
+longer sequences. Some rounds stay at `--invariant-depth` and others go past it. Up to four
+run at once, and the first failure confirmed by a replay ends them all. A hunt proves
+nothing: without a failure the verdict is `NOT_FOUND`.
 
 **Senders.** Without `targetSender`, calls come from the default senders `0x10000`,
 `0x20000` and `0x30000`, the test contract, and the addresses `setUp` labelled. The
@@ -598,7 +613,7 @@ assumption, and nothing checks it.
 
 | Area | What a symbolic run does |
 | --- | --- |
-| Forks | The project's `evm_version`, as `forge config` reports it. Berlin is the oldest supported. An instruction the fork doesn't have halts as `INVALID` does, and a precompile it doesn't have is an empty account. |
+| Forks | The project's `evm_version`, as `forge config` reports it. Homestead is the oldest supported, Osaka the newest. An instruction the fork doesn't have halts as `INVALID` does, and a precompile it doesn't have is an empty account. |
 | Gas | Not modelled. There is no out-of-gas halt, and `GAS` / `gasleft()` gives a fresh symbolic value each time it runs. A call that names how much gas its callee gets runs the callee as if that were enough, and the test is `BOUNDED` (call gas). A precompile given a named amount of gas can still run out. The replay counts gas exactly, so a counterexample that runs out of gas there is a `MISMATCH`, not a `FAIL`. |
 | Non-terminating code | `--step-limit` (500 million instructions per path per transaction) ends it, and the test is `STUCK`. |
 | Loops | Unrolled `--loop` times (default 2). Inputs that need more iterations are left out, and the test is `BOUNDED` with the loop's pc. |
@@ -608,7 +623,7 @@ assumption, and nothing checks it.
 | Memory | Symbolic offsets and sizes are encoded, never fixed to one value, so code that allocates dynamic memory keeps all its paths. Each frame's memory is capped at about 23.7 MB, where forge's gas would run out; past it the frame halts. `KECCAK256`, `LOG`, a call's input or output, and `CREATE`'s initcode need a concrete size; a symbolic one is `STUCK`. |
 | Storage | Exact. Concrete slots are a map; writes at symbolic keys form a chain that every read checks. A read at a symbolic key over initial storage is compared with each slot that holds a value, up to 4,096 slots; past that it is `STUCK`. |
 | Hashes | Keccak-256, SHA-256 and RIPEMD-160 of symbolic input are uninterpreted functions. Assumed: a hash of symbolic input equals a constant only if the run saw an input of that length hash to it, or the code names it; otherwise the test is `BOUNDED` (preimage). `--allow-chosen-preimages` lets the solver pick preimages instead. |
-| Signatures | `vm.addr`, `vm.sign` and `ecrecover` are uninterpreted, with exact ranges, rejection rules and high-`s` twins. Assumed: distinct private keys have distinct addresses; a signature's `r` fixes its key and digest; no signature recovers to the zero address. The replay uses real secp256k1. |
+| Signatures | `vm.addr`, `vm.sign` and `ecrecover` are uninterpreted, with exact ranges, rejection rules and high-`s` twins. Assumed: distinct private keys have distinct addresses; a signature's `r` fixes its key and digest; no signature recovers to the zero address; and none recovers to an address that signed nothing in the run, which makes the test `BOUNDED` (signatures) if a query relied on it. The replay uses real secp256k1. |
 | Other precompiles | Concrete input runs evm2's precompile exactly. With symbolic input, each output word is an uninterpreted function of the input bytes. The replay pins it to the real value, and a wrong guess is re-solved up to `--refinements` times. Whether the call succeeds is split on first: by input length, `modexp`'s lengths, bn254 points with concrete coordinates, `blake2f`'s final flag, and the point evaluation precompile's versioned hash and field elements. A bn254 point with a symbolic coordinate is left to the function. A `modexp` with a symbolic length that may be within EIP-7823's limit is `STUCK`. |
 | Calls to symbolic addresses | Split over every account the run knows, plus the precompiles. An address that is none of them is a fresh, empty account that runs no code. **Arbitrary unknown external code is not modelled**: a call to an address with no code just succeeds. The cheatcode, svm and console addresses are assumed not to be callees. |
 | Creates | Concrete initcode is executed. `CREATE`/`CREATE2` addresses are computed, symbolic when the salt or sender is symbolic. Initcode whose control flow depends on symbolic bytes, initcode that returns symbolic code, and a create from an account at a symbolic address are `STUCK`. |

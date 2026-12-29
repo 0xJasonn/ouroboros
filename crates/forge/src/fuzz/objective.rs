@@ -424,8 +424,8 @@ impl Search {
         made: &[Option<Step>],
         rng: &mut Rng,
     ) -> Option<State> {
-        let (top, ..) = self.top?;
-        if rng.below(100) >= BEST_PERCENT {
+        let (top, serial, _) = self.top?;
+        if tree.serial(top) != Some(serial) || rng.below(100) >= BEST_PERCENT {
             return None;
         }
         let mut way = Vec::new();

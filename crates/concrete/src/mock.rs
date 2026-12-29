@@ -9,7 +9,7 @@
 
 use alloy_primitives::{Address, U256};
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Mocks {
     /// `mockCall` and its kin, which `clearMockedCalls` clears, in the order they match in.
     calls: Vec<Mock>,
@@ -17,7 +17,7 @@ pub(crate) struct Mocks {
     functions: Vec<(Address, Vec<u8>, Address)>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Mock {
     callee: Address,
     data: Vec<u8>,

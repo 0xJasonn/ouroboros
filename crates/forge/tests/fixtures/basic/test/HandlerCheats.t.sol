@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import {Cheats} from "./Cheats.sol";
+
+contract Clock is Cheats {
+    uint256 public opened;
+    bool public closed;
+
+    function nextDay() external {
+        vm.warp(block.timestamp + 1 days);
+    }
+
+    function open() external {
+        opened = block.timestamp;
+    }
+
+    function close() external {
+        require(opened != 0 && block.timestamp >= opened + 3 days);
+        closed = true;
+    }
+}
+
+abstract contract ClockSetUp {
+    Clock internal clock;
+    uint256 internal start;
+
+    function setUp() public {
+        clock = new Clock();
+        start = block.timestamp;
+    }
+
+    function targetContracts() public view returns (address[] memory targets) {
+        targets = new address[](1);
+        targets[0] = address(clock);
+    }
+}
+
+/// Fails only through calls that move nothing but the clock.
+contract HandlerWarpTest is ClockSetUp {
+    function invariant_never_closed() public view {
+        assert(!clock.closed());
+    }
+}
+
+contract HandlerWarpObjectiveTest is ClockSetUp {
+    function optimize_time() public view returns (int256) {
+        return int256(block.timestamp - start);
+    }
+}
+
+contract QuotedPrice {
+    function price() external pure returns (uint256) {
+        return 1;
+    }
+}
+
+interface MockVm {
+    function mockCall(address callee, bytes calldata data, bytes calldata answer) external;
+}
+
+contract PriceMover is Cheats {
+    QuotedPrice internal immutable quoted = new QuotedPrice();
+    uint256 public last;
+
+    function setPrice(uint256 to) external {
+        MockVm(address(vm)).mockCall(
+            address(quoted), abi.encodeCall(QuotedPrice.price, ()), abi.encode(to)
+        );
+    }
+
+    function read() external {
+        last = quoted.price();
+    }
+}
+
+/// Fails only after a call that sets nothing but a mock.
+contract HandlerMockTest {
+    PriceMover internal mover;
+
+    function setUp() public {
+        mover = new PriceMover();
+    }
+
+    function targetContracts() public view returns (address[] memory targets) {
+        targets = new address[](1);
+        targets[0] = address(mover);
+    }
+
+    function invariant_price_stays() public view {
+        assert(mover.last() < 2);
+    }
+}

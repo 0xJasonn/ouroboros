@@ -11,7 +11,7 @@ use ouroboros_evm::cheats::RecordCheat;
 
 use crate::Log;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Records {
     /// The logs since `recordLogs` or the last `getRecordedLogs`, once either ran.
     logs: Option<Vec<Log>>,

@@ -1797,7 +1797,7 @@ fn campaign(
                     }
                 }
             }
-            if tree.changes(state) == 0 && waited.is_none() {
+            if !tree.changed(state) && waited.is_none() {
                 // Its state is its parent's; what it ran counts once a call that changes
                 // something runs it.
                 coverage.retract();

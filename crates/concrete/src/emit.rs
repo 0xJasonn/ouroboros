@@ -23,12 +23,12 @@ use ouroboros_evm::expect::{
 use crate::Log;
 
 /// The pending `expectEmit`s, in forge's queue order: those unmet first.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Emits {
     tracker: VecDeque<ExpectedEmit>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct ExpectedEmit {
     /// The depth of the frame that set it.
     depth: usize,
@@ -42,13 +42,13 @@ struct ExpectedEmit {
     mismatch: Option<Mismatch>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct LogData {
     topics: Vec<B256>,
     data: Vec<u8>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum Mismatch {
     Log(LogData),
     Emitter { expected: Address, actual: Address },

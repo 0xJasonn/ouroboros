@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use alloy_primitives::{Address, U256};
 
 /// The function a hook calls back: `selector` of `account`, the one that registered it.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Callback {
     account: Address,
     selector: [u8; 4],
@@ -24,7 +24,7 @@ pub(crate) struct Hook {
 
 /// The hooks registered, by the account whose storage accesses run them, which forge keeps
 /// from one transaction to the next and no revert undoes.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub(crate) struct Hooks {
     load: BTreeMap<Address, Callback>,
     store: BTreeMap<Address, Callback>,

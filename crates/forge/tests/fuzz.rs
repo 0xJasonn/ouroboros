@@ -523,6 +523,27 @@ fn ether(amount: u64) -> I256 {
     I256::try_from(amount).unwrap() * I256::try_from(1_000_000_000_000_000_000_u64).unwrap()
 }
 
+/// A call that moves only the clock, or sets only a mock, leaves the next call something new,
+/// so its state is kept: no other call gets here, as the fuzzer waits before none.
+#[test]
+fn a_call_that_changes_only_the_cheats_state_is_kept() {
+    let (_, index) = build_fixture("basic", "handler_cheats");
+    let options = Options::default();
+    for contract in ["HandlerWarpTest", "HandlerMockTest"] {
+        let artifact = (index.artifacts().iter())
+            .find(|artifact| artifact.name == contract)
+            .unwrap();
+        let results = fuzz::run(artifact, &index, &options, SETTINGS).results;
+        assert!(
+            matches!(&results[..], [result] if matches!(result.verdict, Verdict::Fail { .. })),
+            "{contract}: {results:?}"
+        );
+    }
+    let found = largest(&index, &options, "HandlerWarpObjectiveTest", SETTINGS);
+    let (time, _) = &found["optimize_time()"];
+    assert!(*time >= I256::try_from(5 * 86_400).unwrap(), "{found:?}");
+}
+
 /// An objective's campaign climbs from a sequence it finds to its best amounts and repeats:
 /// the bug of Alkemi Earn, whose attack loses until its last call, to nearly all the lender
 /// holds, reading a value the objective itself unwinds.

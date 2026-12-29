@@ -491,7 +491,8 @@ fn a_wait_is_kept_with_its_block_and_writes_no_history() {
         (U256::from(12u8), U256::from(103u8))
     );
     assert_eq!(moving.world.accounts[&HISTORY].storage.len(), 0);
-    assert_eq!(tree.changes(waited), 0);
+    assert_eq!(tree.shape(waited), Shape::default());
+    assert!(tree.changed(waited));
     let after = at(&moving);
     moving.transact(&call(0, 1, 7, 0, 0));
     tree.discard(&mut moving);

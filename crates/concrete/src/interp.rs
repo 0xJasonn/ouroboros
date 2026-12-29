@@ -219,7 +219,7 @@ pub type ArtifactCode<'a> = dyn Fn(&str) -> Option<Vec<u8>> + 'a;
 /// What the cheats leave from one transaction to the next besides the world and the block:
 /// pranks, mocks, snapshots, recordings, hooks, labels and the like. A fuzzer that keeps a
 /// state keeps this with it ([`Interp::carried`], [`Interp::resume`]).
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Carried {
     /// The pranks in force, each at the depth that made it, as forge 1.9 keeps them: kept from
     /// one transaction to the next, so a prank `setUp` made applies in the test.
@@ -274,8 +274,16 @@ struct Snapshot {
     symbolic: Symbolic,
 }
 
+/// Two with the same ID, as [`Carried`] compares them: what one took never changes, only how
+/// many hold it.
+impl PartialEq for Snapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.holds == other.holds
+    }
+}
+
 /// A `prank` or `startPrank`, as forge 1.9's `Prank`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Prank {
     /// The contract that made it, whose calls and creates it changes.
     setter: Address,

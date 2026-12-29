@@ -1,0 +1,44 @@
+# What `cargo deny check` accepts from the dependency tree. CI runs it on every pull request,
+# Dependabot's weekly update included.
+
+[graph]
+all-features = true
+
+[advisories]
+yanked = "deny"
+# Unmaintained crates count only as direct dependencies: deeper ones are upstream's to replace.
+unmaintained = "workspace"
+ignore = [
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 leaks secrets through timing and has no fixed release; it comes from k256 0.13, which only handles keys a test names" },
+    { id = "RUSTSEC-2026-0725", reason = "z3 0.25.0 can free a context whose objects are still used; each query keeps its objects inside one with_z3_config closure. 0.25.1 fixes it by running each closure on a thread of its own, so measure that update" },
+]
+
+[bans]
+# Two versions of a crate are upstream's to resolve.
+multiple-versions = "allow"
+
+[licenses]
+unused-allowed-license = "deny"
+allow = [
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BlueOak-1.0.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+    "bzip2-1.0.6",
+]
+# Copyleft per file, so each crate is let in by name.
+exceptions = [
+    { crate = "imbl", allow = ["MPL-2.0"] },
+    { crate = "imbl-sized-chunks", allow = ["MPL-2.0"] },
+    { crate = "inferno", allow = ["CDDL-1.0"] },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

@@ -4,12 +4,13 @@
 //!
 //! `ouroboros fuzz [OPTIONS]`, with the fuzzer's own options and the same ones,
 //! fuzzes each test contract's invariants on the concrete interpreter instead ([`fuzz`]):
-//! the same harness, from kept states, `--calls` calls in all (50,000 by default) from
-//! `--seed` (the time by default). A failure is reported with its calls once a replay from
+//! the same harness, from kept states, `--calls` calls for each contract (50,000 by default)
+//! from `--seed` (the time by default). A failure is reported with its calls once a replay from
 //! a fresh deployment fails the same way, shrunk within `--shrink-limit` more replays (5000
 //! by default, as Echidna and Medusa). `--timeout` stops starting calls after that many seconds,
-//! as Echidna's. `--jobs N` runs N campaigns at once (by default one per CPU the process may
-//! use, less one, or one when `--seed` or Echidna's `seed` is given), each on a thread of
+//! as Echidna's, and shrinking a tenth of that later. Each objective has calls and a timeout
+//! of its own. `--jobs N` runs N campaigns at once (by default one per CPU the process may use,
+//! less one, or one when `--seed` or Echidna's `seed` is given), each on a thread of
 //! its own from its own seed (the first from `--seed`), sharing the calls and the failures: an invariant one fails
 //! the others stop checking, and the shortest counterexample any found is reported. Only the
 //! first runs `--symbolic-worker` and `--domains` and reports progress; each tree of states gets
@@ -591,7 +592,7 @@ struct RunArgs {
 /// `ouroboros fuzz`'s own options.
 #[derive(clap::Args)]
 struct FuzzArgs {
-    /// Calls in all, across campaigns [default: 50000].
+    /// Calls for each contract, and for each objective [default: 50000].
     #[arg(long, value_name = "N", value_parser = whole_number, help_heading = "Fuzzer")]
     calls: Option<u64>,
     /// Seed of the first campaign [default: the time].
@@ -600,7 +601,7 @@ struct FuzzArgs {
     /// Campaigns at once, sharing calls [default: CPUs - 1, 1 with --seed].
     #[arg(long, value_name = "N", value_parser = count_above_zero, help_heading = "Fuzzer")]
     jobs: Option<usize>,
-    /// Stop starting calls after S seconds [default: none].
+    /// Stop starting calls after S seconds, for each contract and objective [default: none].
     #[arg(long, value_name = "S", value_parser = whole_number, help_heading = "Fuzzer")]
     timeout: Option<u64>,
     /// Replays spent shrinking a failure [default: 5000].

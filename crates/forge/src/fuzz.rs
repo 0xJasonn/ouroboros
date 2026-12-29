@@ -498,6 +498,17 @@ pub fn run(artifact: &Artifact, index: &Index, options: &Options, settings: Sett
             ..Check::new(function)
         })
         .collect();
+    // forge calls it once a run has made its `depth` calls. The campaign's sequences have no
+    // set length, so it is checked in each state, as if a run ended there.
+    if chimera.is_none() && !invariants.is_empty() {
+        let after = artifact
+            .abi
+            .function("afterInvariant")
+            .into_iter()
+            .flatten();
+        let after = after.filter(|function| function.inputs.is_empty());
+        invariants.extend(after.map(Check::new));
+    }
     let mut objectives: Vec<Check<'_>> = objectives
         .into_iter()
         .filter(|(function, _)| options.selects(function))

@@ -544,6 +544,26 @@ fn a_call_that_changes_only_the_cheats_state_is_kept() {
     assert!(*time >= I256::try_from(5 * 86_400).unwrap(), "{found:?}");
 }
 
+/// `afterInvariant()` is checked as the invariants are, with a result of its own.
+#[test]
+fn an_after_invariant_is_fuzzed_beside_the_invariants() {
+    let (_, index) = build_fixture("basic", "after_invariant");
+    let artifact = (index.artifacts().iter())
+        .find(|artifact| artifact.name == "InvAfterInvariantTest")
+        .unwrap();
+    let ran = fuzz::run(artifact, &index, &Options::default(), SETTINGS);
+    let [invariant, after] = &ran.results[..] else {
+        panic!("{:?}", ran.results);
+    };
+    assert_eq!(after.signature, "afterInvariant()");
+    assert!(
+        matches!(invariant.verdict, Verdict::NoFailure { .. }),
+        "{invariant:?}"
+    );
+    assert_eq!(calls(&after.verdict).len(), 2, "{after:?}");
+    assert!(after.repro.is_some());
+}
+
 /// A handler that reverts to a snapshot it took, or draws at random, runs, and its failure
 /// replays with the same draws. One that reverts to an earlier call's snapshot doesn't, and a
 /// warning names it.

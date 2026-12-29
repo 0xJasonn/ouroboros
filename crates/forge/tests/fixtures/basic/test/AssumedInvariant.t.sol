@@ -118,3 +118,51 @@ contract AssumedReentryInvariantTest {
         assert(pinger.deepest() < 3);
     }
 }
+
+contract Switch {
+    bool public on;
+
+    function flip() external {
+        on = true;
+    }
+}
+
+/// BOUNDED (call gas): the assumption is the getter's, and picks the target left out. forge
+/// FAILs it.
+contract AssumedGasGetterTest is StoresWithTooLittle {
+    Switch internal left = new Switch();
+    Switch internal right = new Switch();
+
+    function targetContracts() public view returns (address[] memory list) {
+        list = new address[](2);
+        list[0] = address(left);
+        list[1] = address(right);
+    }
+
+    function excludeContracts() public returns (address[] memory list) {
+        list = new address[](1);
+        list[0] = address(stores() ? right : left);
+    }
+
+    function invariant_right_is_off() public view {
+        assert(!right.on());
+    }
+}
+
+/// `profit()` PASSes: it runs no `afterInvariant`, whose assumption bounds the invariant.
+contract AssumedGasProfitTest is StoresWithTooLittle {
+    Switch internal target = new Switch();
+
+    function setUp() public {}
+
+    function targetContracts() public view returns (address[] memory list) {
+        list = new address[](1);
+        list[0] = address(target);
+    }
+
+    function invariant_true() public pure {}
+
+    function afterInvariant() public {
+        assert(stores());
+    }
+}

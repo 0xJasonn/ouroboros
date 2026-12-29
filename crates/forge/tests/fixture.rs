@@ -11245,6 +11245,7 @@ fn an_invariant_names_what_its_own_call_and_the_set_up_assumed() {
         ("AssumedGasSetUpTest", "check_stored()"),
         ("AssumedGasSetUpTest", "invariant_stored()"),
         ("AssumedGasConstructorTest", "invariant_stored()"),
+        ("AssumedGasGetterTest", "invariant_right_is_off()"),
     ] {
         let results = run_fixture("basic", contract);
         assert!(
@@ -11255,6 +11256,23 @@ fn an_invariant_names_what_its_own_call_and_the_set_up_assumed() {
             "{contract}: {results:?}"
         );
     }
+    let options = Options {
+        profit: true,
+        ..Options::default()
+    };
+    let contract = "AssumedGasProfitTest";
+    let results = run_fixture_with("basic", contract, contract, &options);
+    assert!(
+        matches!(
+            verdict(&results, "invariant_true()"),
+            Verdict::Bounded { .. }
+        ),
+        "{results:?}"
+    );
+    assert!(
+        matches!(verdict(&results, "profit()"), Verdict::Pass { .. }),
+        "{results:?}"
+    );
     let results = run_fixture("basic", "AssumedPreimageInvariantTest");
     assert!(
         matches!(

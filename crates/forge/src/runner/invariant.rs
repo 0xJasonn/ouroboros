@@ -3123,13 +3123,13 @@ pub(super) fn run_invariants(
             .unwrap_or(0),
         ..contract.clone()
     };
-    let filters = if let Some(chimera) = chimera {
-        chimera_filters(artifact, chimera)
+    let (filters, getter_limits) = if let Some(chimera) = chimera {
+        (chimera_filters(artifact, chimera), Vec::new())
     } else {
         let host = &Artifacts::new(index, &contract.solver, &contract.lengths, &contract.env)
             .with_fork(contract.fork.as_ref());
         match filters(pool, states, artifact, &explored_options, host) {
-            Ok(filters) => filters,
+            Ok(read) => read,
             Err(reason) => return Ok(all_errors(&reason)),
         }
     };
@@ -3165,6 +3165,9 @@ pub(super) fn run_invariants(
         Ok(search) => search,
         Err(reason) => return Ok(all_errors(&reason)),
     };
+    search
+        .limits
+        .extend(getter_limits.into_iter().map(|limit| (0, limit)));
     let after_invariant = artifact
         .abi
         .function("afterInvariant")
@@ -3446,7 +3449,12 @@ pub(super) fn run_invariants(
                     .limits
                     .iter()
                     .filter(|(at, _)| *at <= depth)
-                    .chain(after.limits.iter().filter(|(at, _)| *at == depth))
+                    .chain(
+                        after
+                            .limits
+                            .iter()
+                            .filter(|(at, _)| *at == depth && kind != Kind::Profit),
+                    )
                     .map(|(_, limit)| limit.clone()),
             )
             .chain((!closed).then_some(Limit::Depth(depth)));
@@ -3975,6 +3983,8 @@ struct StateViews<'a, 'h> {
     state: &'a State,
     options: &'a Options,
     host: &'a Artifacts<'h>,
+    /// What the getters called so far left out.
+    limits: Vec<Limit>,
 }
 
 impl Views for StateViews<'_, '_> {
@@ -3984,6 +3994,14 @@ impl Views for StateViews<'_, '_> {
             calldata: Calldata::Concrete(selector.to_vec()),
         });
         let exploration = explore_tx(self.pool, self.state, &tx, &self.options.config, self.host);
+        let from = self.state.created().len();
+        for path in &exploration.paths {
+            for limit in left_out(path, from, self.options.config.reentry_depth) {
+                if !self.limits.contains(&limit) {
+                    self.limits.push(limit);
+                }
+            }
+        }
         let data = match &exploration.paths[..] {
             [path] => match &path.outcome {
                 Outcome::Halted(Halt::Return(data)) => data,
@@ -4063,23 +4081,26 @@ fn on_state<'a>(
     )
 }
 
-/// The filters on setUp's states, which must agree.
+/// The filters on setUp's states, which must agree, and what the getters left out.
 fn filters(
     pool: &mut ExprPool,
     states: &[State],
     artifact: &Artifact,
     options: &Options,
     host: &Artifacts<'_>,
-) -> Result<Filters, String> {
+) -> Result<(Filters, Vec<Limit>), String> {
     let mut agreed: Option<Filters> = None;
+    let mut limits = Vec::new();
     for state in states {
         let mut views = StateViews {
             pool,
             state,
             options,
             host,
+            limits,
         };
         let read = read_filters(&mut views, artifact)?;
+        limits = views.limits;
         match &agreed {
             Some(earlier) if *earlier != read => {
                 return Err(String::from(
@@ -4090,7 +4111,7 @@ fn filters(
             None => agreed = Some(read),
         }
     }
-    Ok(agreed.unwrap_or_default())
+    Ok((agreed.unwrap_or_default(), limits))
 }
 
 /// The targets and senders on the first of setUp's `states`, as [`run_invariants`] takes
@@ -4107,7 +4128,7 @@ pub(super) fn plan(
         chimera_filters(artifact, chimera)
     } else {
         let host = &Artifacts::new(index, &options.solver, &options.lengths, &options.env);
-        filters(pool, states, artifact, options, host)?
+        filters(pool, states, artifact, options, host)?.0
     };
     let loaded = with_named_fork_accounts(states, &filters, options.fork.as_deref());
     let states = loaded.as_deref().unwrap_or(states);

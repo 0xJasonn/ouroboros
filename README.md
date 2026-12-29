@@ -105,8 +105,8 @@ solvers. `scripts/install.sh` installs Foundry, if you don't have it, and the so
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh   # Rust, from rustup.rs
 ```
 
-You don't need a particular Rust version: [`rust-toolchain.toml`](rust-toolchain.toml) pins
-one (1.100.1), and rustup fetches it on the first build.
+ouroboros builds with the latest stable Rust, and with any version from 1.100 on. If you have an
+older stable, run `rustup update stable`.
 
 **2. Clone the repository:**
 

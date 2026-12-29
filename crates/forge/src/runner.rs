@@ -390,9 +390,16 @@ pub fn show(verdict: &Verdict) -> (&'static str, String) {
             "REVERT_ALL",
             format!("every path reverted; {}", limits_text(limits)),
         ),
-        Verdict::Vacuous => (
+        Verdict::Vacuous { limits } if limits.is_empty() => (
             "VACUOUS",
             String::from("no input reaches the end of any path"),
+        ),
+        Verdict::Vacuous { limits } => (
+            "VACUOUS",
+            format!(
+                "no input reaches the end of any path; {}",
+                limits_text(limits)
+            ),
         ),
         Verdict::Error(reason) => ("ERROR", reason.clone()),
         Verdict::NoFailure {
@@ -616,9 +623,10 @@ pub enum Verdict {
     /// Every path that ran reverted, so no input within the limits, if there are any, passes
     /// the test either.
     RevertAll { limits: Vec<Limit> },
-    /// No input reaches the end of any path: `vm.assume` ruled them all out, or the paths
-    /// left can't be reached. The test checked nothing.
-    Vacuous,
+    /// No input, or none within the limits if there are any, reaches the end of any path:
+    /// `vm.assume` ruled them all out, or the paths left can't be reached. The test checked
+    /// nothing.
+    Vacuous { limits: Vec<Limit> },
     /// The test couldn't run: its arguments, the deployment or `setUp` failed.
     Error(String),
     /// The fuzzer made this many calls from this seed, keeping this many states to start
@@ -1894,7 +1902,7 @@ const WORKER_STACK: usize = 8 << 20;
 type Starts = Result<(Address, Vec<State>, Vec<Limit>), String>;
 
 /// `verdict`, limited by [`Limit::Forgery`] if a query assumed it: a verdict that found no
-/// failure is BOUNDED, and REVERT_ALL names it.
+/// failure is BOUNDED, and REVERT_ALL and VACUOUS name it.
 fn with_forgery(pool: &ExprPool, verdict: Verdict) -> Verdict {
     if !pool.signers().assumed() {
         return verdict;
@@ -1911,11 +1919,13 @@ fn with_forgery(pool: &ExprPool, verdict: Verdict) -> Verdict {
         Verdict::RevertAll { limits } => Verdict::RevertAll {
             limits: ordered(limits.into_iter().chain([Limit::Forgery])),
         },
+        Verdict::Vacuous { limits } => Verdict::Vacuous {
+            limits: ordered(limits.into_iter().chain([Limit::Forgery])),
+        },
         Verdict::Fail { .. }
         | Verdict::ReplayMismatch { .. }
         | Verdict::Unknown { .. }
         | Verdict::Stuck(_)
-        | Verdict::Vacuous
         | Verdict::Error(_)
         | Verdict::NoFailure { .. }
         | Verdict::NotFound { .. }
@@ -2575,7 +2585,7 @@ fn run_test(
                 return Ok(match reverting.any(pool, options.asker())? {
                     Reach::Yes => Verdict::RevertAll { limits: Vec::new() },
                     // Every path was assumed away or can't be reached by any input.
-                    Reach::No => Verdict::Vacuous,
+                    Reach::No => Verdict::Vacuous { limits: Vec::new() },
                     Reach::Unknown(verdict) => verdict,
                 });
             }

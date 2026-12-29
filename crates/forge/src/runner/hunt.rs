@@ -547,7 +547,7 @@ fn complete(verdict: &Verdict, as_asked: bool) -> bool {
         | Verdict::Unknown { .. }
         | Verdict::ReplayMismatch { .. }
         | Verdict::RevertAll { .. }
-        | Verdict::Vacuous => false,
+        | Verdict::Vacuous { .. } => false,
         Verdict::Error(_) => as_asked,
         Verdict::Pass { .. }
         | Verdict::Fail { .. }
@@ -571,7 +571,7 @@ fn seriousness(verdict: &Verdict) -> u8 {
         | Verdict::Bounded { .. }
         | Verdict::Unknown { .. }
         | Verdict::RevertAll { .. }
-        | Verdict::Vacuous
+        | Verdict::Vacuous { .. }
         | Verdict::NoFailure { .. }
         | Verdict::NotFound { .. }
         | Verdict::Max { .. }
@@ -593,7 +593,7 @@ pub(super) fn not_found(verdict: Verdict, rounds: u32) -> Verdict {
         }
         Verdict::Unknown { reason, query: _ } if reason == TIME_UP => reason.clone(),
         Verdict::RevertAll { .. } => String::from("every path it followed reverted"),
-        Verdict::Vacuous => String::from("no path it followed checked anything"),
+        Verdict::Vacuous { .. } => String::from("no path it followed checked anything"),
         Verdict::Fail { .. }
         | Verdict::ReplayMismatch { .. }
         | Verdict::Unknown { .. }

@@ -356,7 +356,11 @@ fn counter_tests_get_the_verdicts_their_comments_give() {
         "check_assume_nothing(uint256)",
         "check_assume_a_zero_hash(uint256)",
     ] {
-        assert_eq!(verdict(&results, test), &Verdict::Vacuous, "{test}");
+        assert_eq!(
+            verdict(&results, test),
+            &Verdict::Vacuous { limits: Vec::new() },
+            "{test}"
+        );
     }
     assert!(matches!(
         verdict(&results, "check_expect_revert()"),
@@ -1794,7 +1798,7 @@ fn equal_hashes_of_encodings_mean_equal_arrays() {
     assert!(
         matches!(
             verdict(&results, "check_long_concrete_hash(uint256[])"),
-            Verdict::Vacuous
+            Verdict::Vacuous { .. }
         ),
         "{results:?}"
     );
@@ -2162,6 +2166,16 @@ fn signatures_follow_forge_and_the_precompile() {
     assert_eq!(
         detail,
         "every path reverted; assumed no signature of an address that signed nothing in the run"
+    );
+    let assumes_one = "check_an_assumed_signature_checks_nothing(bytes32,uint8,bytes32,bytes32)";
+    let vacuous = verdict(&results, assumes_one);
+    let limits = vec![Limit::Forgery];
+    assert_eq!(vacuous, &Verdict::Vacuous { limits });
+    let (label, detail) = runner::show(vacuous);
+    assert_eq!(label, "VACUOUS");
+    assert_eq!(
+        detail,
+        "no input reaches the end of any path; assumed no signature of an address that signed nothing in the run"
     );
     let unchecked = "check_a_signature_nobody_checked_can_be_used(uint8,bytes32,bytes32)";
     assert!(
@@ -3466,7 +3480,7 @@ fn invariants_follow_forge() {
             | Verdict::Unknown { .. }
             | Verdict::Stuck(_)
             | Verdict::RevertAll { .. }
-            | Verdict::Vacuous
+            | Verdict::Vacuous { .. }
             | Verdict::Max { .. }
             | Verdict::Rounding { .. }
             | Verdict::Error(_)
@@ -6726,7 +6740,11 @@ fn an_invariant_counts_the_states_it_assumes_away() {
     );
     assert_eq!((required.assumed_away_on, required.reverted_on), (0, 1));
     let nothing = result("invariant_nothing()");
-    assert_eq!(nothing.verdict, Verdict::Vacuous, "{nothing:?}");
+    assert_eq!(
+        nothing.verdict,
+        Verdict::Vacuous { limits: Vec::new() },
+        "{nothing:?}"
+    );
     assert_eq!(nothing.assumed_away_on, 2);
 }
 
@@ -7843,7 +7861,7 @@ fn calls_from_the_test_run_as_transactions_of_their_own_as_in_forge() {
             | Verdict::Unknown { .. }
             | Verdict::Stuck(_)
             | Verdict::Bounded { .. }
-            | Verdict::Vacuous
+            | Verdict::Vacuous { .. }
             | Verdict::Max { .. }
             | Verdict::Rounding { .. }
             | Verdict::Error(_)
@@ -8277,7 +8295,11 @@ fn assume_no_revert_follows_forge() {
         ],
     );
     let test = "check_every_input_assumed_away(uint256)";
-    assert_eq!(verdict(&results, test), &Verdict::Vacuous, "{test}");
+    assert_eq!(
+        verdict(&results, test),
+        &Verdict::Vacuous { limits: Vec::new() },
+        "{test}"
+    );
 }
 
 #[test]
@@ -9945,7 +9967,7 @@ fn profit_holds_where_only_privileged_actors_gain_or_no_one_does() {
             | Verdict::Unknown { .. }
             | Verdict::Stuck(_)
             | Verdict::RevertAll { .. }
-            | Verdict::Vacuous
+            | Verdict::Vacuous { .. }
             | Verdict::Max { .. }
             | Verdict::Rounding { .. }
             | Verdict::Error(_)
@@ -9978,7 +10000,7 @@ fn profit_is_made_without_the_chain_moving_on() {
         | Verdict::Unknown { .. }
         | Verdict::Stuck(_)
         | Verdict::RevertAll { .. }
-        | Verdict::Vacuous
+        | Verdict::Vacuous { .. }
         | Verdict::Max { .. }
         | Verdict::Rounding { .. }
         | Verdict::Error(_)

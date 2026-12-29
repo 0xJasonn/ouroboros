@@ -1026,7 +1026,7 @@ fn passed(verdict: &Verdict) -> bool {
         | Verdict::Unknown { .. }
         | Verdict::Stuck(_)
         | Verdict::RevertAll { .. }
-        | Verdict::Vacuous
+        | Verdict::Vacuous { .. }
         | Verdict::Error(_) => false,
     }
 }
@@ -1766,7 +1766,7 @@ mod tests {
             },
             Verdict::Stuck(vec![stuck]),
             Verdict::RevertAll { limits: Vec::new() },
-            Verdict::Vacuous,
+            Verdict::Vacuous { limits: Vec::new() },
             Verdict::Error(String::new()),
         ] {
             assert!(!passed(&verdict), "{verdict:?}");
@@ -1879,7 +1879,7 @@ mod tests {
         let verdicts = [
             pass(),
             bounded(vec![Limit::Depth(2)]),
-            Verdict::Vacuous,
+            Verdict::Vacuous { limits: Vec::new() },
             bounded(vec![Limit::Depth(1)]),
             pass(),
         ];

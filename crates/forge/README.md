@@ -87,7 +87,7 @@ When stderr isn't a terminal, the same goes to stderr as a `status:` line every 
 | `UNKNOWN` | A failing path's final query ran past the solver timeout, or the solvers disagreed under `--solver-race-deterministic`. | 1 |
 | `MISMATCH` | The engine found a failing path, but the replay doesn't fail with its inputs, even after re-solving. Either the replay ran out of gas, which the symbolic run doesn't model (see [Gas](#evm-semantics-and-known-limitations)), or it is a modelling bug in ouroboros. | 1 |
 | `REVERT_ALL` | Every path reverted, so no input passes the test either. It names the assumption if that rests on nobody having signed for an address. | 1 |
-| `VACUOUS` | No input reaches the end of any path: `vm.assume` ruled them all out, or no path left is reachable. The test checked nothing. | 1 |
+| `VACUOUS` | No input reaches the end of any path: `vm.assume` ruled them all out, or no path left is reachable. The test checked nothing. It names the signature assumption as `REVERT_ALL` does. | 1 |
 | `ERROR` | The test couldn't run: its arguments, the deployment or `setUp` failed. | 1 |
 | `NO_FAILURE` | `fuzz` only: the fuzzer made this many calls from this seed and none failed. Nothing is proven about calls it didn't make. | 0 |
 | `MAX` | An `optimize…` test's largest return value, with its inputs: proven the largest when the line says no path returns more, otherwise the largest found. | 0 |

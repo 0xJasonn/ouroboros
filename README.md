@@ -273,7 +273,7 @@ ouroboros -vv                             # trace each counterexample's calls
 | `UNKNOWN` | A failing path's query ran out of solver time. Nothing is established. |
 | `MISMATCH` | The engine found a failing path, but the replay doesn't fail with its inputs. Either the replay ran out of gas, which the symbolic run doesn't model, or it is an ouroboros bug: if gas isn't the cause, please report it. |
 | `REVERT_ALL` | Every path reverted, so no input passes the test either. It names the assumption if that rests on nobody having signed for an address. |
-| `VACUOUS` | No input reaches the end of any path. `vm.assume` ruled them all out, so the test checked nothing. |
+| `VACUOUS` | No input reaches the end of any path. `vm.assume` ruled them all out, so the test checked nothing. It names the signature assumption as `REVERT_ALL` does. |
 | `ERROR` | The test couldn't run: its arguments, the deployment or `setUp` failed. |
 | `NO_FAILURE` | `fuzz` only: the fuzzer made its calls and none failed the invariant. Nothing is proven. |
 

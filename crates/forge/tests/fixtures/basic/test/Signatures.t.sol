@@ -89,6 +89,11 @@ contract SignaturesTest is Cheats {
         require(ecrecover(digest, v, r, s) == address(0xbeefbeef));
     }
 
+    /// VACUOUS, by the same assumption.
+    function check_an_assumed_signature_checks_nothing(bytes32 digest, uint8 v, bytes32 r, bytes32 s) public pure {
+        vm.assume(ecrecover(digest, v, r, s) == address(0xbeefbeef));
+    }
+
     /// FAIL: key 7 signed, so its own signature recovers to it from free values.
     function check_a_signature_can_be_used_again(
         bytes32 signed,

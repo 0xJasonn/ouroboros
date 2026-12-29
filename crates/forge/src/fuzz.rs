@@ -60,7 +60,7 @@ use crate::harness::{self, Filters, Plan, Target, Views, chimera_filters, read_f
 use crate::natspec::PanicCodes;
 use crate::progress::{self, Note};
 use crate::replay::{self, Call, Disagreement, Failure};
-use crate::repro::{Ending, Form, Repro};
+use crate::repro::{Ending, Form, Repro, is_repro};
 use crate::runner::domain::{Budget, Label};
 use crate::runner::{self, Options, TestResult, Verdict};
 use climb::Setting;
@@ -419,12 +419,13 @@ struct Context<'c, 'a> {
 }
 
 /// Whether `artifact` has code to deploy, linked or not, and an invariant or an objective that
-/// `options` selects, which [`run`] fuzzes.
+/// `options` selects, which [`run`] fuzzes. A repro's are its test contract's.
 pub fn fuzzes(artifact: &Artifact, options: &Options) -> bool {
-    artifact
-        .bytecode
-        .as_ref()
-        .is_none_or(|code| !code.is_empty())
+    !is_repro(artifact)
+        && artifact
+            .bytecode
+            .as_ref()
+            .is_none_or(|code| !code.is_empty())
         && artifact.abi.functions().any(|function| {
             (harness::is_invariant(function) || harness::is_objective(function))
                 && options.selects(function)

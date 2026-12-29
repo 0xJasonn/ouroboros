@@ -45,6 +45,7 @@ use crate::harness;
 use crate::natspec::{Dataflow, Overrides, PanicCodes, inline_array_lengths, inline_isolate};
 use crate::progress;
 use crate::replay::{self, Created, Failure};
+use crate::repro::is_repro;
 use crate::trace::Traces;
 
 pub mod corpus;
@@ -1233,12 +1234,14 @@ pub(crate) fn reentry_bounded(path: &Path, from: usize) -> bool {
 
 /// Whether `artifact` is a test contract: code to deploy, linked or not, and a check or
 /// invariant function. Abstract contracts and interfaces have none. One whose libraries
-/// can't be linked is a test contract all the same, whose tests are an ERROR.
+/// can't be linked is a test contract all the same, whose tests are an ERROR. A repro isn't,
+/// though it can inherit one.
 pub fn is_test_contract(artifact: &Artifact) -> bool {
-    artifact
-        .bytecode
-        .as_ref()
-        .is_none_or(|code| !code.is_empty())
+    !is_repro(artifact)
+        && artifact
+            .bytecode
+            .as_ref()
+            .is_none_or(|code| !code.is_empty())
         && (artifact
             .abi
             .functions()
@@ -1277,7 +1280,8 @@ pub fn runs_tests(artifact: &Artifact, options: &Options) -> bool {
         });
     // `profit()` runs on any contract with a `setUp()` that asks for it, if selected.
     selected
-        || (has_set_up(artifact)
+        || (!is_repro(artifact)
+            && has_set_up(artifact)
             && Function::parse("profit()").is_ok_and(|profit| options.selects(&profit))
             && test_options(artifact, options, "setUp()").is_ok_and(|options| options.profit))
 }

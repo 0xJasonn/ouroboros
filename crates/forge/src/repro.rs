@@ -29,10 +29,13 @@
 //! marks the call.
 
 use std::fmt::Write as _;
+use std::path::Path;
+use std::process::Command;
 
 use alloy_primitives::{Address, I256, U256, hex};
 use ouroboros_evm::forge_env::{SENDER, StartBlock};
 
+use crate::artifacts::Artifact;
 use crate::replay::{Call, Failure};
 
 /// How a repro has the test contract deployed and its `setUp()` run.
@@ -62,6 +65,47 @@ pub struct Repro {
     pub single_pranks: Vec<bool>,
     pub ending: Ending,
     pub failure: Failure,
+}
+
+/// The test a repro is of, and what its file takes from it.
+#[derive(Clone, Copy, Debug)]
+pub struct Origin<'a> {
+    /// The source file, from the project's root.
+    pub source: &'a str,
+    pub contract: &'a str,
+    pub function: &'a str,
+    /// `pragma solidity …;`.
+    pub pragma: &'a str,
+    /// The `isolate` the contract sets inline, with the profile the run used.
+    pub isolate: Option<(&'a str, bool)>,
+}
+
+impl Origin<'_> {
+    /// The repro's contract, which its file is named after.
+    pub fn name(&self) -> String {
+        format!("{PREFIX}{}_{}", self.contract, self.function)
+    }
+}
+
+/// What a repro's first lines say `forge test` does with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Claim {
+    Fails,
+    /// It passes, or fails before it gets to the bug.
+    Passes,
+    /// It fails in no [`Form`] when replayed, and forge didn't run it.
+    MayPass,
+}
+
+/// How `forge test` ended a repro.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InForge {
+    Fails,
+    Passes,
+    /// It failed for this reason, on the way to the bug.
+    Diverges(String),
+    /// forge didn't run it, for this reason.
+    NotRun(String),
 }
 
 /// How a counterexample ends.
@@ -104,7 +148,8 @@ impl Repro {
         let single = self.single_pranks.get(index).copied().unwrap_or(false);
         let prank = if single { "prank" } else { "startPrank" };
         let sender = call.sender.to_checksum(None);
-        let _ = writeln!(out, "        REPRO_VM.{prank}({sender});");
+        // As both the caller and `tx.origin`, which a prank of the caller alone leaves.
+        let _ = writeln!(out, "        REPRO_VM.{prank}({sender}, {sender});");
         // The test contract is at the repro's address.
         let to = call
             .to
@@ -137,12 +182,19 @@ const BUBBLE: &str = "        if (!ok) {
         }
 ";
 
-/// How a repro that fails in neither [`Form`] ends its first line.
-const UNFAITHFUL: &str = "which this test may not
-// reproduce, as forge runs it as one test. A contract created after a call can have another
-// address: forge's `isolate` raises an account's nonce with each call it makes, but not in a
-// call a test makes. An account that selfdestructs stays until the test ends, and `vm.roll`
-// fills the EIP-2935 block history, which a fuzzer's wait doesn't.";
+/// How the name of a repro's contract starts.
+const PREFIX: &str = "Repro_";
+
+/// How the reason starts when a repro fails on the way to the bug.
+const DIVERGED: &str = "repro diverged: ";
+
+/// What the first lines say of a repro that doesn't reproduce the bug, after saying so.
+const UNFAITHFUL: &str =
+    "// forge runs it as one test. A contract created after a call can have another address:
+// forge's `isolate` raises an account's nonce with each call it makes, but not in a call a
+// test makes. Without `isolate`, transient storage lasts from call to call. An account that
+// selfdestructs stays until the test ends, and `vm.roll` fills the EIP-2935 block history,
+// which a fuzzer's wait doesn't.";
 
 /// What the first lines say of a repro whose failure is a caught panic.
 const CAUGHT: &str = "which passes in
@@ -178,39 +230,40 @@ fn sender_contract(contract: &str, repro: &Repro) -> String {
         assembly {{
             made := create(0, add(code, 32), mload(code))
         }}
-        require(made == msg.sender, \"{contract} isn't deployed\");"
+        require(made == msg.sender, \"{DIVERGED}{contract} isn't deployed\");"
     );
     out.push_str(&deals("vm", repro));
     if repro.set_up {
         let _ = writeln!(
             out,
             "        (bool ok,) = made.call(abi.encodeWithSignature(\"setUp()\"));
-        require(ok, \"setUp() succeeds\");"
+        require(ok, \"{DIVERGED}setUp() reverted\");"
         );
     }
     out.push_str("    }\n}\n");
     out
 }
 
-/// The forge test that makes `repro`'s calls on the contract `contract` of the source file
-/// `source` (a path from the project's root) for its function `function`, under the pragma
-/// `pragma` (`pragma solidity …;`).
-pub fn forge_test(
-    source: &str,
-    contract: &str,
-    function: &str,
-    pragma: &str,
-    repro: &Repro,
-) -> String {
-    let name = format!("Repro_{contract}_{function}");
+/// The forge test that makes `repro`'s calls for the test `origin`, whose first lines make
+/// `claim`.
+pub fn forge_test(origin: Origin<'_>, repro: &Repro, claim: Claim) -> String {
+    let Origin {
+        source,
+        contract,
+        function,
+        pragma,
+        isolate,
+    } = origin;
+    let name = origin.name();
     let mut out = String::new();
     let _ = writeln!(out, "// SPDX-License-Identifier: UNLICENSED");
-    let ends = if matches!(repro.failure, Failure::NestedPanic(_)) {
-        CAUGHT
-    } else if repro.form.is_some() {
-        "which `forge test` fails."
-    } else {
-        UNFAITHFUL
+    let ends = match claim {
+        Claim::Fails => String::from("which `forge test` fails."),
+        Claim::Passes | Claim::MayPass if matches!(repro.failure, Failure::NestedPanic(_)) => {
+            String::from(CAUGHT)
+        }
+        Claim::Passes => format!("which this\n// test doesn't reproduce.\n{UNFAITHFUL}"),
+        Claim::MayPass => format!("which this\n// test may not reproduce.\n{UNFAITHFUL}"),
     };
     let _ = writeln!(
         out,
@@ -225,8 +278,8 @@ pub fn forge_test(
         "deal(address, uint256)",
         "etch(address, bytes calldata)",
         "setNonceUnsafe(address, uint64)",
-        "prank(address)",
-        "startPrank(address)",
+        "prank(address, address)",
+        "startPrank(address, address)",
         "stopPrank()",
         "warp(uint256)",
         "roll(uint256)",
@@ -239,11 +292,16 @@ pub fn forge_test(
         Some(Form::Inherits) => true,
         Some(Form::Deploys) | None => false,
     };
+    if !inherits {
+        out.push_str(&sender_contract(contract, repro));
+        let _ = writeln!(out);
+    }
+    if let Some((profile, isolate)) = isolate {
+        let _ = writeln!(out, "/// forge-config: {profile}.isolate = {isolate}");
+    }
     if inherits {
         let _ = writeln!(out, "contract {name} is {contract} {{");
     } else {
-        out.push_str(&sender_contract(contract, repro));
-        let _ = writeln!(out);
         let _ = writeln!(out, "contract {name} {{");
     }
     let _ = writeln!(out, "    ReproVm internal constant REPRO_VM = {VM};");
@@ -293,9 +351,11 @@ pub fn forge_test(
                 format!("        require(ok, \"call {index} fails\");")
             }
             (false, _) if call.reverts => {
-                format!("        require(!ok, \"call {index} reverts\");")
+                format!("        require(!ok, \"{DIVERGED}call {index} succeeded\");")
             }
-            (false, _) => format!("        require(ok, \"call {index} succeeds\");"),
+            (false, _) => {
+                format!("        require(ok, \"{DIVERGED}call {index} reverted\");")
+            }
         };
         let _ = writeln!(out, "{line}");
     }
@@ -338,6 +398,84 @@ pub fn forge_test(
     out
 }
 
+/// Whether `artifact` is a repro [`forge_test`] wrote: `Repro_<contract>_<function>`, with a
+/// `test_<function>()`. One that inherits its test contract has its invariants too, which the
+/// test contract itself is run for.
+pub fn is_repro(artifact: &Artifact) -> bool {
+    artifact.name.strip_prefix(PREFIX).is_some_and(|rest| {
+        artifact.abi.functions().any(|function| {
+            function.name.strip_prefix("test").is_some_and(|function| {
+                function.starts_with('_') && rest.ends_with(function) && rest != function
+            })
+        })
+    })
+}
+
+/// How `forge`, a `forge test` command that builds the project as the run did, ends the repro
+/// of `origin` at `path`, in the project at `root`.
+pub fn run(forge: &mut Command, root: &Path, path: &Path, origin: Origin<'_>) -> InForge {
+    let inside = root
+        .canonicalize()
+        .and_then(|root| Ok((path.canonicalize()?, root)));
+    let inside = match &inside {
+        Ok((path, root)) => path.strip_prefix(root),
+        Err(error) => return InForge::NotRun(error.to_string()),
+    };
+    let Ok(inside) = inside else {
+        return InForge::NotRun(String::from("it is outside the project"));
+    };
+    let name = origin.name();
+    let test = format!("test_{}", origin.function);
+    // `$` can be part of a name.
+    let exactly = |name: &str| format!("^{}", name.replace('$', "\\$"));
+    let output = forge
+        .arg("--json")
+        .arg("--match-path")
+        .arg(inside)
+        .args(["--match-contract", &format!("{}$", exactly(&name))])
+        .args(["--match-test", &format!("{}\\(", exactly(&test))])
+        .current_dir(root)
+        .output();
+    match output {
+        Ok(output) => in_forge(&output.stdout, &output.stderr, &name, &test),
+        Err(error) => InForge::NotRun(format!("could not run forge: {error}")),
+    }
+}
+
+/// What `forge test --json` printed says of the contract `name`'s `test`.
+fn in_forge(stdout: &[u8], stderr: &[u8], name: &str, test: &str) -> InForge {
+    let Ok(printed) = serde_json::from_slice::<serde_json::Value>(stdout) else {
+        let text = String::from_utf8_lossy(stderr);
+        let line = text.lines().find(|line| line.contains("rror"));
+        return InForge::NotRun(line.unwrap_or("forge printed no result").trim().to_owned());
+    };
+    let suite = printed.as_object().and_then(|suites| {
+        let mut suites = suites.iter();
+        suites.find_map(|(id, suite)| (id.rsplit(':').next() == Some(name)).then_some(suite))
+    });
+    let Some(results) = suite.and_then(|suite| suite.get("test_results")) else {
+        return InForge::NotRun(String::from("forge found no test in it"));
+    };
+    let field = |test: &str, field: &str| Some(results.get(test)?.get(field)?.as_str()?.to_owned());
+    let test = format!("{test}()");
+    match field(&test, "status").as_deref() {
+        Some("Success") => InForge::Passes,
+        Some("Failure") => {
+            let reason = field(&test, "reason").unwrap_or_default();
+            match reason.split_once(DIVERGED) {
+                Some((_, how)) => InForge::Diverges(how.to_owned()),
+                None => InForge::Fails,
+            }
+        }
+        Some(other) => InForge::NotRun(format!("forge calls it {other}")),
+        // forge runs no test when its `setUp()` fails.
+        None if field("setUp()", "status").is_some() => {
+            InForge::Diverges(String::from("setUp() reverted"))
+        }
+        None => InForge::NotRun(String::from("forge found no test in it")),
+    }
+}
+
 /// The first `pragma solidity …;` line of `text`, or one any 0.8 compiler takes.
 pub fn pragma(text: &str) -> String {
     text.lines()
@@ -352,6 +490,17 @@ mod tests {
 
     use alloy_primitives::address;
     use ouroboros_evm::forge_env::CHEATCODES;
+
+    /// A test contract's `function`, with neither a pragma nor an `isolate` of its own.
+    fn origin(function: &str) -> Origin<'_> {
+        Origin {
+            source: "test/A.t.sol",
+            contract: "ATest",
+            function,
+            pragma: "",
+            isolate: None,
+        }
+    }
 
     #[test]
     fn calls_wait_send_from_their_sender_and_end_as_the_counterexample_does() {
@@ -386,11 +535,12 @@ mod tests {
             failure: Failure::Panic(U256::from(1u8)),
         };
         let test = forge_test(
-            "test/A.t.sol",
-            "ATest",
-            "invariant_x",
-            "pragma solidity ^0.8.20;",
+            Origin {
+                pragma: "pragma solidity ^0.8.20;",
+                ..origin("invariant_x")
+            },
             &repro,
+            Claim::Fails,
         );
         for line in [
             "pragma solidity ^0.8.20;",
@@ -401,14 +551,14 @@ mod tests {
             "        vm.deal(0x0000000000000000000000000000000000010000, 7);",
             "    function test_invariant_x() public {",
             "        REPRO_VM.warp(block.timestamp + 5);",
-            "        REPRO_VM.startPrank(0x0000000000000000000000000000000000010000);",
+            "        REPRO_VM.startPrank(0x0000000000000000000000000000000000010000, 0x0000000000000000000000000000000000010000);",
             "        (ok,) = 0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f.call(hex\"ab01\");",
             "        REPRO_VM.stopPrank();",
-            "        require(!ok, \"call 0 reverts\");",
+            "        require(!ok, \"repro diverged: call 0 succeeded\");",
             "        REPRO_VM.roll(block.number + 2);",
-            "        REPRO_VM.prank(0x0000000000000000000000000000000000010000);",
+            "        REPRO_VM.prank(0x0000000000000000000000000000000000010000, 0x0000000000000000000000000000000000010000);",
             "        (ok,) = 0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f.call{value: 3}(hex\"ab01\");",
-            "        require(ok, \"call 1 succeeds\");",
+            "        require(ok, \"repro diverged: call 1 reverted\");",
             "        (ok, out) = address(this).call(hex\"cd02\");",
         ] {
             assert!(test.lines().any(|found| found == line), "{line}\n{test}");
@@ -430,7 +580,7 @@ mod tests {
                 failure,
                 ..repro.clone()
             };
-            forge_test("test/A.t.sol", "ATest", "invariant_x", "", &repro)
+            forge_test(origin("invariant_x"), &repro, Claim::Fails)
         };
         let failing = target_end(Failure::Panic(U256::from(1u8)));
         assert!(
@@ -455,7 +605,7 @@ mod tests {
                 failure,
                 ..repro.clone()
             };
-            let property = forge_test("test/A.t.sol", "ATest", "x", "", &property);
+            let property = forge_test(origin("x"), &property, Claim::Fails);
             assert!(property.contains(ending), "{property}");
             assert!(!property.contains("setUp()\""), "{property}");
         }
@@ -466,7 +616,7 @@ mod tests {
     /// The form that fails in forge is the one written, and a repro that fails in none says so.
     #[test]
     fn a_repro_is_written_in_the_form_that_fails() {
-        let test = |form| {
+        let test = |form, claim| {
             let repro = Repro {
                 form,
                 start: StartBlock::FORGE,
@@ -479,12 +629,12 @@ mod tests {
                 },
                 failure: Failure::Assertion,
             };
-            forge_test("test/A.t.sol", "ATest", "invariant_x", "", &repro)
+            forge_test(origin("invariant_x"), &repro, claim)
         };
-        let deploys = test(Some(Form::Deploys));
+        let deploys = test(Some(Form::Deploys), Claim::Fails);
         assert!(deploys.contains("contract Repro_ATest_invariant_x {"));
         assert!(deploys.contains("which `forge test` fails."));
-        let inherits = test(Some(Form::Inherits));
+        let inherits = test(Some(Form::Inherits), Claim::Fails);
         for line in [
             "contract Repro_ATest_invariant_x is ATest {",
             "    constructor() {",
@@ -499,8 +649,8 @@ mod tests {
         assert!(inherits.contains("which `forge test` fails."));
         // forge deploys it and calls `setUp()`.
         assert!(!inherits.contains("ReproSender") && !inherits.contains("setUp()"));
-        let neither = test(None);
-        assert!(neither.contains("may not\n// reproduce"), "{neither}");
+        let neither = test(None, Claim::MayPass);
+        assert!(neither.contains("may not reproduce"), "{neither}");
         assert!(!neither.contains("which `forge test` fails."));
         assert!(neither.contains("ReproSender"), "{neither}");
     }
@@ -526,17 +676,56 @@ mod tests {
                 },
                 failure: Failure::Assertion,
             };
-            forge_test("test/A.t.sol", "ATest", "optimize_x", "", &repro)
+            forge_test(origin("optimize_x"), &repro, Claim::Fails)
         };
         let negative = test(I256::try_from(-5).unwrap());
         for line in [
-            "REPRO_VM.startPrank(0x0000000000000000000000000000000000000001);",
+            "REPRO_VM.startPrank(0x0000000000000000000000000000000000000001, 0x0000000000000000000000000000000000000001);",
             "(ok, out) = address(this).call(hex\"cd02\");",
             "require(abi.decode(out, (int256)) < -5, \"optimize_x returns -5 or more\");",
         ] {
             assert!(negative.contains(line), "{line}\n{negative}");
         }
         assert!(test(I256::MIN).contains("abi.decode(out, (int256)) < type(int256).min,"));
+    }
+
+    /// Each way `forge test --json` can end, and what it prints when it builds nothing.
+    #[test]
+    fn what_forge_printed_says_how_a_repro_ended() {
+        let ended = |results: &str| {
+            let printed = format!(r#"{{"test/R.t.sol:R":{{"test_results":{{{results}}}}}}}"#);
+            in_forge(printed.as_bytes(), b"", "R", "test_x")
+        };
+        let test = |status: &str, reason: &str| {
+            ended(&format!(
+                r#""test_x()":{{"status":"{status}","reason":{reason}}}"#
+            ))
+        };
+        assert_eq!(test("Success", "null"), InForge::Passes);
+        assert_eq!(test("Failure", "null"), InForge::Fails);
+        assert_eq!(test("Failure", r#""call 1 fails""#), InForge::Fails);
+        assert_eq!(
+            test("Failure", r#""repro diverged: call 0 reverted""#),
+            InForge::Diverges(String::from("call 0 reverted"))
+        );
+        assert_eq!(
+            ended(r#""setUp()":{"status":"Failure","reason":"no"}"#),
+            InForge::Diverges(String::from("setUp() reverted"))
+        );
+        for (stdout, stderr, reason) in [
+            ("{}", "", "forge found no test in it"),
+            ("", "", "forge printed no result"),
+            ("", "x\nError: no solc\n", "Error: no solc"),
+        ] {
+            assert_eq!(
+                in_forge(stdout.as_bytes(), stderr.as_bytes(), "R", "test_x"),
+                InForge::NotRun(reason.to_owned())
+            );
+        }
+        assert_eq!(
+            test("Skipped", "null"),
+            InForge::NotRun(String::from("forge calls it Skipped"))
+        );
     }
 
     #[test]

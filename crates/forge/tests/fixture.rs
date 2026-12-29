@@ -9664,7 +9664,7 @@ fn fuzz_writes_each_failure_as_a_forge_test_that_forge_fails() {
 /// contracts the fuzzer's did. What a call after `setUp()` creates can't be moved back: the
 /// repro says that it may pass.
 #[test]
-fn a_repro_reaches_what_an_isolated_set_up_creates_or_says_it_may_not() {
+fn a_repro_reaches_what_an_isolated_set_up_creates_or_says_it_does_not() {
     let fixture = Path::new(FORGE).join("tests/fixtures/basic");
     let root = tmp_dir().join("fuzz_cli_repro_isolate");
     let _ = std::fs::remove_dir_all(&root);
@@ -9705,7 +9705,7 @@ fn a_repro_reaches_what_an_isolated_set_up_creates_or_says_it_may_not() {
     for (isolate, inherits) in [("true", true), ("false", false)] {
         let stdout = fuzz("ReproSetUpTest", isolate);
         assert!(stdout.contains("[FAIL] invariant_not_broken()"), "{stdout}");
-        assert!(!stdout.contains("may pass in forge"), "{stdout}");
+        assert!(stdout.contains("(`forge test` fails it)"), "{stdout}");
         assert_eq!(read(set_up).contains(" is ReproSetUpTest {"), inherits);
         let ran = forge("^test_invariant_not_broken", isolate);
         assert!(
@@ -9718,9 +9718,9 @@ fn a_repro_reaches_what_an_isolated_set_up_creates_or_says_it_may_not() {
         stdout.contains("[FAIL] invariant_child_elsewhere()"),
         "{stdout}"
     );
-    assert!(stdout.contains(" (may pass in forge: "), "{stdout}");
+    assert!(stdout.contains(" (`forge test` passes it: "), "{stdout}");
     let handler = read("Repro_ReproHandlerTest_invariant_child_elsewhere.t.sol");
-    assert!(handler.contains("which this test may not"), "{handler}");
+    assert!(handler.contains("test doesn't reproduce."), "{handler}");
     let ran = forge("^test_invariant_child_elsewhere", "true");
     assert!(
         ran.contains("[PASS] test_invariant_child_elsewhere()"),
@@ -9729,11 +9729,137 @@ fn a_repro_reaches_what_an_isolated_set_up_creates_or_says_it_may_not() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// Fuzzes `contract` of fixture `name`, copied with its test `file` into a project at `root`,
+/// writing repros to `repros`: what the run printed.
+fn fuzz_repro(
+    (name, file): (&str, &str),
+    root: &Path,
+    contract: &str,
+    repros: &Path,
+    isolate: &str,
+) -> String {
+    let fixture = Path::new(FORGE).join("tests/fixtures").join(name);
+    std::fs::create_dir_all(root.join("test")).unwrap();
+    for file in ["foundry.toml", file] {
+        std::fs::copy(fixture.join(file), root.join(file)).unwrap();
+    }
+    let output = binary()
+        .arg("fuzz")
+        .args(["--no-status", "--calls", "2000", "--seed", "1"])
+        .args(["--contract", contract])
+        .arg("--root")
+        .arg(root)
+        .arg("--repro")
+        .arg(repros)
+        .env("FOUNDRY_ISOLATE", isolate)
+        .output()
+        .unwrap();
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+/// A repro runs as the counterexample did: under the `isolate` its test contract sets inline,
+/// and with each call's sender as its `tx.origin`. One that forge passes says so, though it
+/// fails when replayed: transient storage lasts through a test that isn't isolated.
+#[test]
+fn a_repro_says_how_forge_ended_it() {
+    let root = tmp_dir().join("fuzz_cli_repro_in_forge");
+    let _ = std::fs::remove_dir_all(&root);
+    let repros = root.join("test/repro");
+    let basic = ("basic", "test/Repro.t.sol");
+    let ran = fuzz_repro(basic, &root, "ReproInlineIsolateTest", &repros, "false");
+    assert!(ran.contains("(`forge test` fails it)"), "{ran}");
+    let inline = repros.join("Repro_ReproInlineIsolateTest_invariant_not_broken.t.sol");
+    let inline = std::fs::read_to_string(inline).unwrap();
+    assert!(
+        inline.contains("/// forge-config: default.isolate = true\ncontract Repro_"),
+        "{inline}"
+    );
+    let ran = fuzz_repro(basic, &root, "ReproOriginTest", &repros, "false");
+    assert!(ran.contains("(`forge test` fails it)"), "{ran}");
+    // Outside the project forge can't run it.
+    let outside = tmp_dir().join("fuzz_cli_repro_outside");
+    let ran = fuzz_repro(basic, &root, "ReproOriginTest", &outside, "false");
+    assert!(
+        ran.contains("(not run in forge: it is outside the project)"),
+        "{ran}"
+    );
+    std::fs::remove_dir_all(&outside).unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+
+    let root = tmp_dir().join("fuzz_cli_repro_transient");
+    let _ = std::fs::remove_dir_all(&root);
+    let repros = root.join("test/repro");
+    let cancun = ("cancun", "test/ReproTransient.t.sol");
+    for (isolate, note, claim) in [
+        (
+            "true",
+            "(`forge test` fails it)",
+            "which `forge test` fails.",
+        ),
+        (
+            "false",
+            "(`forge test` passes it: see its first lines)",
+            "test doesn't reproduce.",
+        ),
+    ] {
+        let ran = fuzz_repro(cancun, &root, "ReproTransientTest", &repros, isolate);
+        assert!(ran.contains(note), "{ran}");
+        let repro = repros.join("Repro_ReproTransientTest_invariant_once.t.sol");
+        let repro = std::fs::read_to_string(repro).unwrap();
+        assert!(repro.contains(claim), "{repro}");
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A repro that inherits its test contract has the contract's invariants, which later runs
+/// leave to the contract itself: no repro of a repro is written, which wouldn't build.
+#[test]
+fn a_repro_is_not_a_test_contract_to_later_runs() {
+    let root = tmp_dir().join("fuzz_cli_repro_again");
+    let _ = std::fs::remove_dir_all(&root);
+    let repros = root.join("test/repro");
+    let basic = ("basic", "test/Repro.t.sol");
+    let ran = fuzz_repro(basic, &root, "ReproSetUpTest", &repros, "true");
+    assert!(ran.contains("(`forge test` fails it)"), "{ran}");
+    let repro = "Repro_ReproSetUpTest_invariant_not_broken";
+    let text = std::fs::read_to_string(repros.join(format!("{repro}.t.sol"))).unwrap();
+    assert!(text.contains(" is ReproSetUpTest {"), "{text}");
+    for command in ["fuzz", "check"] {
+        let mut run = binary();
+        if command == "fuzz" {
+            run.args(["fuzz", "--calls", "200"])
+                .args(["--repro", "test/repro"]);
+        }
+        let output = run
+            .args(["--no-status", "--match-test", "invariant_not_broken"])
+            .env("FOUNDRY_ISOLATE", "true")
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("Running test/Repro.t.sol:ReproSetUpTest"),
+            "{output:?}"
+        );
+        assert!(!stdout.contains(&format!(":{repro}")), "{stdout}");
+    }
+    assert!(
+        !repros
+            .join(format!("Repro_{repro}_invariant_not_broken.t.sol"))
+            .exists()
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// A repro runs as one forge test, where an account that selfdestructs keeps its code, waiting
-/// fills the block history, and a caught panic fails nothing: each repro says it may pass, and
+/// fills the block history, and a caught panic fails nothing: each repro says it passes, and
 /// does. One that waits with nothing reading the history still fails.
 #[test]
-fn a_repro_that_needs_calls_to_be_transactions_says_it_may_pass() {
+fn a_repro_that_needs_calls_to_be_transactions_says_it_passes() {
     let fixture = Path::new(FORGE).join("tests/fixtures/basic");
     let root = tmp_dir().join("fuzz_cli_repro_one_test");
     let _ = std::fs::remove_dir_all(&root);
@@ -9772,12 +9898,12 @@ fn a_repro_that_needs_calls_to_be_transactions_says_it_may_pass() {
         (
             "SelfDestructInvariantTest_invariant_the_last_has_code",
             true,
-            "which this test may not",
+            "test doesn't reproduce.",
         ),
         (
             "InvariantDelaysTest_invariant_the_history_fills_with_the_blocks",
             true,
-            "which this test may not",
+            "test doesn't reproduce.",
         ),
         (
             "InvHandlerCaughtAssertTest_invariant_true",

@@ -103,3 +103,17 @@ contract ReproOriginTest {
         assert(!gate.passed());
     }
 }
+
+/// Its repro has to inherit it, and would declare its test again.
+contract ReproClashTest is ReproSetUpTest {
+    function test_invariant_not_broken() external {}
+}
+
+/// Named as a repro is, but a user's own test: FAIL.
+contract Repro_Vault_drain {
+    function test_drain() external {}
+
+    function check_drain(uint256 x) external pure {
+        assert(x != 5);
+    }
+}

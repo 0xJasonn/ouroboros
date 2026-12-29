@@ -1705,9 +1705,10 @@ fn main() -> ExitCode {
 }
 
 /// Writes `repro`, a FAIL of `artifact` in a run with `options`, as a forge test in `dir`:
-/// `Repro_<contract>_<function>.t.sol`. Runs it in forge, on the
-/// fork at `fork_url` if the run was on one, and gives the line that says how it
-/// ended there, as the file's first lines do.
+/// `Repro_<contract>_<function>.t.sol`, with a number after the name where a file there is of
+/// another test or isn't a repro. Runs it in forge, on the fork at `fork_url` if the run was on
+/// one, and gives the line that says how it ended there, as the file's first lines do. One that
+/// doesn't compile would break the project's build, so it is kept as `.t.sol.txt`.
 fn write_repro(
     dir: &Path,
     (root, fork_url): (&Path, Option<&str>),
@@ -1723,15 +1724,22 @@ fn write_repro(
     } else {
         natspec::inline_isolate(&[], &artifact.natspec.contract_config, &options.profile)?
     };
-    let origin = repro::Origin {
+    let mut origin = repro::Origin {
         source: &artifact.source,
         contract: &artifact.name,
         function,
         pragma: &repro::pragma(&source),
         isolate: isolate.map(|isolate| (options.profile.as_str(), isolate)),
+        signature: &result.signature,
+        fork: options.fork.as_ref().map(|fork| fork.block().number),
+        copy: 1,
     };
     std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
-    let path = dir.join(format!("{}.t.sol", origin.name()));
+    let mut path = dir.join(format!("{}.t.sol", origin.name()));
+    while path.exists() && !std::fs::read_to_string(&path).is_ok_and(|text| origin.wrote(&text)) {
+        origin.copy += 1;
+        path = dir.join(format!("{}.t.sol", origin.name()));
+    }
     let write = |claim| {
         std::fs::write(&path, repro::forge_test(origin, repro, claim))
             .map_err(|error| format!("{}: {error}", path.display()))
@@ -1753,20 +1761,29 @@ fn write_repro(
     let claim = match ended {
         InForge::Fails => repro::Claim::Fails,
         InForge::Passes | InForge::Diverges(_) => repro::Claim::Passes,
-        InForge::NotRun(_) => expected,
+        InForge::NotCompiled(_) | InForge::NotRun(_) => repro::Claim::NotRun,
     };
     if claim != expected {
         write(claim)?;
     }
+    let mut kept = path.clone();
+    if let InForge::NotCompiled(_) = ended {
+        kept.as_mut_os_string().push(".txt");
+        std::fs::rename(&path, &kept).map_err(|error| format!("{}: {error}", kept.display()))?;
+    }
+    let on_fork = origin.fork.map_or_else(String::new, |block| {
+        format!(" on the fork at block {block}, which it needs `--fork-url` for")
+    });
     let note = match ended {
-        InForge::Fails => String::from("`forge test` fails it"),
+        InForge::Fails => format!("`forge test` fails it{on_fork}"),
         InForge::Passes => String::from("`forge test` passes it: see its first lines"),
         InForge::Diverges(how) => {
             format!("doesn't reproduce in `forge test`, where {how}: see its first lines")
         }
+        InForge::NotCompiled(why) => format!("forge doesn't compile it, so it isn't a .sol: {why}"),
         InForge::NotRun(why) => format!("not run in forge: {why}"),
     };
-    Ok(format!("    repro: {} ({note})", path.display()))
+    Ok(format!("    repro: {} ({note})", kept.display()))
 }
 
 #[cfg(test)]

@@ -17,6 +17,7 @@ use ouroboros_concrete::Template;
 use ouroboros_evm::forge_env::CREATE2_DEPLOYER;
 
 use crate::layout::{self, Layout};
+use crate::repro;
 use crate::sources;
 
 #[derive(Debug, thiserror::Error)]
@@ -122,6 +123,8 @@ pub struct Natspec {
     /// The `forge-config:` lines of each of the contract's own functions' doc comments, by
     /// name, as forge keys them.
     pub function_config: BTreeMap<String, Vec<String>>,
+    /// Whether the contract's own doc comment has the tag of a repro ouroboros wrote.
+    pub repro: bool,
 }
 
 /// What a build compiled, for compiling it again ([`crate::reach`]): its import remappings, as
@@ -390,6 +393,7 @@ fn attach(artifact: &mut Artifact, source: &sources::Source) {
     if let Some(text) = &docs.contract {
         natspec.contract = halmos_tags(text);
         natspec.contract_config = forge_config(text);
+        natspec.repro = text.contains(repro::TAG);
     }
     natspec.function_config = docs
         .functions

@@ -1,4 +1,4 @@
-//! A confirmed counterexample written as a forge test (`fuzzer-tasks.md` 3.3): a test that
+//! A confirmed counterexample written as a forge test: a test that
 //! makes the counterexample's calls and ends as it does. `forge test` failing that test is
 //! the bug reproduced outside ouroboros.
 //!
@@ -78,12 +78,38 @@ pub struct Origin<'a> {
     pub pragma: &'a str,
     /// The `isolate` the contract sets inline, with the profile the run used.
     pub isolate: Option<(&'a str, bool)>,
+    /// The function with its parameter types, which tells overloads apart.
+    pub signature: &'a str,
+    /// The block of the fork the run was on.
+    pub fork: Option<u64>,
+    /// Which file of its name it goes to, from 1: tests of the same name in two files, or two
+    /// overloads, have a repro each.
+    pub copy: usize,
 }
 
 impl Origin<'_> {
     /// The repro's contract, which its file is named after.
     pub fn name(&self) -> String {
-        format!("{PREFIX}{}_{}", self.contract, self.function)
+        let name = format!("{PREFIX}{}_{}", self.contract, self.function);
+        if self.copy > 1 {
+            format!("{name}_{}", self.copy)
+        } else {
+            name
+        }
+    }
+
+    /// The line of its file that says which test it is of.
+    fn line(&self) -> String {
+        format!("{OF}{}:{}.{}", self.source, self.contract, self.signature)
+    }
+
+    /// Whether the file `text` was written for this test, by this version or by one that
+    /// didn't say which test its files are of, so that writing it again loses nothing.
+    pub fn wrote(&self, text: &str) -> bool {
+        text.lines().any(|line| line.starts_with(WRITTEN))
+            && (text.lines())
+                .find(|line| line.starts_with(OF))
+                .is_none_or(|line| line == self.line())
     }
 }
 
@@ -93,8 +119,10 @@ pub enum Claim {
     Fails,
     /// It passes, or fails before it gets to the bug.
     Passes,
-    /// It fails in no [`Form`] when replayed, and forge didn't run it.
+    /// It fails in no [`Form`] when replayed, and forge hasn't run it.
     MayPass,
+    /// forge couldn't run it.
+    NotRun,
 }
 
 /// How `forge test` ended a repro.
@@ -104,6 +132,8 @@ pub enum InForge {
     Passes,
     /// It failed for this reason, on the way to the bug.
     Diverges(String),
+    /// It doesn't compile, for this reason.
+    NotCompiled(String),
     /// forge didn't run it, for this reason.
     NotRun(String),
 }
@@ -185,6 +215,16 @@ const BUBBLE: &str = "        if (!ok) {
 /// How the name of a repro's contract starts.
 const PREFIX: &str = "Repro_";
 
+/// What a repro's doc comment has that tells it from a user's test contract. Not a `@custom:`
+/// tag, which compilers before 0.8 refuse.
+pub const TAG: &str = "@dev ouroboros-repro";
+
+/// How the line starts that says ouroboros wrote a file.
+const WRITTEN: &str = "// Written by ouroboros: ";
+
+/// How the line starts that says which test a repro is of.
+const OF: &str = "// Repro of ";
+
 /// How the reason starts when a repro fails on the way to the bug.
 const DIVERGED: &str = "repro diverged: ";
 
@@ -194,7 +234,8 @@ const UNFAITHFUL: &str =
 // forge's `isolate` raises an account's nonce with each call it makes, but not in a call a
 // test makes. Without `isolate`, transient storage lasts from call to call. An account that
 // selfdestructs stays until the test ends, and `vm.roll` fills the EIP-2935 block history,
-// which a fuzzer's wait doesn't.";
+// which a fuzzer's wait doesn't. forge deploys from foundry.toml's `sender` where ouroboros
+// uses the default one, and `vm.random*` draws other values each time.";
 
 /// What the first lines say of a repro whose failure is a caught panic.
 const CAUGHT: &str = "which passes in
@@ -253,6 +294,9 @@ pub fn forge_test(origin: Origin<'_>, repro: &Repro, claim: Claim) -> String {
         function,
         pragma,
         isolate,
+        signature: _,
+        fork,
+        copy: _,
     } = origin;
     let name = origin.name();
     let mut out = String::new();
@@ -264,11 +308,21 @@ pub fn forge_test(origin: Origin<'_>, repro: &Repro, claim: Claim) -> String {
         }
         Claim::Passes => format!("which this\n// test doesn't reproduce.\n{UNFAITHFUL}"),
         Claim::MayPass => format!("which this\n// test may not reproduce.\n{UNFAITHFUL}"),
+        Claim::NotRun => String::from("which `forge test`\n// couldn't run when this was written."),
     };
     let _ = writeln!(
         out,
-        "// Written by ouroboros: the counterexample to {contract}.{function}, {ends}"
+        "{WRITTEN}the counterexample to {contract}.{function}, {ends}"
     );
+    let _ = writeln!(out, "{}", origin.line());
+    if let Some(block) = fork {
+        let _ = writeln!(
+            out,
+            "// It needs the fork the run was on: `forge test --fork-url <URL> --fork-block-number {block}`."
+        );
+    }
+    // Its waits read the clock again after moving it, which forge's linter warns of.
+    let _ = writeln!(out, "// forge-lint: disable-start");
     let _ = writeln!(out, "{pragma}");
     let _ = writeln!(out);
     let _ = writeln!(out, "import {{{contract}}} from \"{source}\";");
@@ -299,6 +353,7 @@ pub fn forge_test(origin: Origin<'_>, repro: &Repro, claim: Claim) -> String {
     if let Some((profile, isolate)) = isolate {
         let _ = writeln!(out, "/// forge-config: {profile}.isolate = {isolate}");
     }
+    let _ = writeln!(out, "/// {TAG}");
     if inherits {
         let _ = writeln!(out, "contract {name} is {contract} {{");
     } else {
@@ -398,17 +453,11 @@ pub fn forge_test(origin: Origin<'_>, repro: &Repro, claim: Claim) -> String {
     out
 }
 
-/// Whether `artifact` is a repro [`forge_test`] wrote: `Repro_<contract>_<function>`, with a
-/// `test_<function>()`. One that inherits its test contract has its invariants too, which the
-/// test contract itself is run for.
+/// Whether `artifact` is a repro [`forge_test`] wrote, by its [`TAG`]: a name like a repro's
+/// may be a user's own test contract. One that inherits its test contract has its invariants
+/// too, which the test contract itself is run for.
 pub fn is_repro(artifact: &Artifact) -> bool {
-    artifact.name.strip_prefix(PREFIX).is_some_and(|rest| {
-        artifact.abi.functions().any(|function| {
-            function.name.strip_prefix("test").is_some_and(|function| {
-                function.starts_with('_') && rest.ends_with(function) && rest != function
-            })
-        })
-    })
+    artifact.natspec.repro
 }
 
 /// How `forge`, a `forge test` command that builds the project as the run did, ends the repro
@@ -446,8 +495,17 @@ pub fn run(forge: &mut Command, root: &Path, path: &Path, origin: Origin<'_>) ->
 fn in_forge(stdout: &[u8], stderr: &[u8], name: &str, test: &str) -> InForge {
     let Ok(printed) = serde_json::from_slice::<serde_json::Value>(stdout) else {
         let text = String::from_utf8_lossy(stderr);
-        let line = text.lines().find(|line| line.contains("rror"));
-        return InForge::NotRun(line.unwrap_or("forge printed no result").trim().to_owned());
+        let mut errors = text.lines().filter(|line| line.contains("rror"));
+        let Some(first) = errors.next() else {
+            return InForge::NotRun(String::from("forge printed no result"));
+        };
+        let failed = ["Compiler run failed", "incompatible versions"];
+        return if failed.iter().any(|how| text.contains(how)) {
+            // The first line only says that it failed.
+            InForge::NotCompiled(errors.next().unwrap_or(first).trim().to_owned())
+        } else {
+            InForge::NotRun(first.trim().to_owned())
+        };
     };
     let suite = printed.as_object().and_then(|suites| {
         let mut suites = suites.iter();
@@ -480,7 +538,9 @@ fn in_forge(stdout: &[u8], stderr: &[u8], name: &str, test: &str) -> InForge {
 pub fn pragma(text: &str) -> String {
     text.lines()
         .map(str::trim)
-        .find(|line| line.starts_with("pragma solidity") && line.ends_with(';'))
+        .filter(|line| line.starts_with("pragma solidity"))
+        // A comment may follow it.
+        .find_map(|line| line.get(..=line.find(';')?))
         .map_or_else(|| String::from("pragma solidity ^0.8.0;"), str::to_owned)
 }
 
@@ -499,6 +559,9 @@ mod tests {
             function,
             pragma: "",
             isolate: None,
+            signature: function,
+            fork: None,
+            copy: 1,
         }
     }
 
@@ -689,6 +752,52 @@ mod tests {
         assert!(test(I256::MIN).contains("abi.decode(out, (int256)) < type(int256).min,"));
     }
 
+    /// The first lines name the test, by which a later run knows the file for its own, and the
+    /// fork it needs.
+    #[test]
+    fn the_first_lines_name_the_test_and_its_fork() {
+        let repro = Repro {
+            form: Some(Form::Deploys),
+            start: StartBlock::FORGE,
+            balances: Vec::new(),
+            calls: Vec::new(),
+            single_pranks: Vec::new(),
+            set_up: false,
+            ending: Ending::Invariant {
+                check: Call::test(vec![0xcd, 0x02]),
+            },
+            failure: Failure::Assertion,
+        };
+        let fork = Origin {
+            signature: "invariant_x()",
+            fork: Some(123),
+            ..origin("invariant_x")
+        };
+        let text = forge_test(fork, &repro, Claim::Fails);
+        assert!(
+            text.contains("// Repro of test/A.t.sol:ATest.invariant_x()\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("--fork-url <URL> --fork-block-number 123"),
+            "{text}"
+        );
+        assert!(!forge_test(origin("invariant_x"), &repro, Claim::Fails).contains("fork-url"));
+        assert!(fork.wrote(&text));
+        let other = Origin {
+            source: "test/B.t.sol",
+            ..fork
+        };
+        assert!(!other.wrote(&text));
+        assert!(!fork.wrote("contract Repro_ATest_invariant_x {}"));
+        // One from before files named their test.
+        assert!(fork.wrote("// Written by ouroboros: the counterexample to ATest.invariant_x"));
+        assert_eq!(
+            Origin { copy: 2, ..fork }.name(),
+            "Repro_ATest_invariant_x_2"
+        );
+    }
+
     /// Each way `forge test --json` can end, and what it prints when it builds nothing.
     #[test]
     fn what_forge_printed_says_how_a_repro_ended() {
@@ -722,6 +831,21 @@ mod tests {
                 InForge::NotRun(reason.to_owned())
             );
         }
+        for (stderr, reason) in [
+            (
+                "Error: Compiler run failed:\nError (1686): Defined twice.\n",
+                "Error (1686): Defined twice.",
+            ),
+            (
+                "Error: Encountered invalid solc version: incompatible versions\n",
+                "Error: Encountered invalid solc version: incompatible versions",
+            ),
+        ] {
+            assert_eq!(
+                in_forge(b"", stderr.as_bytes(), "R", "test_x"),
+                InForge::NotCompiled(reason.to_owned())
+            );
+        }
         assert_eq!(
             test("Skipped", "null"),
             InForge::NotRun(String::from("forge calls it Skipped"))
@@ -733,6 +857,10 @@ mod tests {
         assert_eq!(
             pragma("// x\npragma solidity >=0.8.13 <0.9.0;\ncontract A {}"),
             "pragma solidity >=0.8.13 <0.9.0;"
+        );
+        assert_eq!(
+            pragma("pragma solidity 0.7.6; // pinned"),
+            "pragma solidity 0.7.6;"
         );
         assert_eq!(pragma("contract A {}"), "pragma solidity ^0.8.0;");
     }

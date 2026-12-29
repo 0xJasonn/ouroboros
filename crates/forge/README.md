@@ -361,8 +361,10 @@ A `--repro` file's test creates the test contract in its own place, so the contr
 address, bytecode, deployer and first block it had in the run, and calls its `setUp()`. Where
 that wouldn't fail under forge's `isolate`, which raises an account's nonce with each call it
 makes, the test inherits the test contract instead, and forge calls `setUp()`. ouroboros runs
-`forge test` on each file it writes, so `DIR` must be in the project, and the output and the
-file's first lines say how the test ended. One that passes doesn't reproduce the bug in forge,
+`forge test` on each file it writes, so `DIR` must be in the project's test folder, and the
+output and the file's first lines say how the test ended. The repro of a run on a fork needs
+the same fork, which its first lines give the block of. A file forge can't compile is kept as
+`.t.sol.txt`, out of the project's build, and one of another test's name gets a number. One that passes doesn't reproduce the bug in forge,
 though the bug is real: that happens when it needs calls to be transactions of their own, such
 as an account gone after it selfdestructs, or when it is a panic that a caller catches, which
 fails no forge test. The test makes the counterexample's calls, with their senders, values, waits and

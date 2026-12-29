@@ -9863,7 +9863,9 @@ fn a_repro_says_how_forge_ended_it() {
     let inline = repros.join("Repro_ReproInlineIsolateTest_invariant_not_broken.t.sol");
     let inline = std::fs::read_to_string(inline).unwrap();
     assert!(
-        inline.contains("/// forge-config: default.isolate = true\ncontract Repro_"),
+        inline.contains(
+            "/// forge-config: default.isolate = true\n/// @dev ouroboros-repro\ncontract Repro_"
+        ),
         "{inline}"
     );
     let ran = fuzz_repro(basic, &root, "ReproOriginTest", &repros, "false");
@@ -9874,6 +9876,12 @@ fn a_repro_says_how_forge_ended_it() {
     assert!(
         ran.contains("(not run in forge: it is outside the project)"),
         "{ran}"
+    );
+    let repro = outside.join("Repro_ReproOriginTest_invariant_not_passed.t.sol");
+    let repro = std::fs::read_to_string(repro).unwrap();
+    assert!(
+        repro.contains("couldn't run when this was written"),
+        "{repro}"
     );
     std::fs::remove_dir_all(&outside).unwrap();
     std::fs::remove_dir_all(&root).unwrap();
@@ -9901,6 +9909,57 @@ fn a_repro_says_how_forge_ended_it() {
         assert!(repro.contains(claim), "{repro}");
     }
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Tests of one name in two files have a repro each, which a later run writes again in
+/// place. One forge can't compile is no `.sol`, which would break the project's build.
+#[test]
+fn a_repro_takes_no_file_of_another_and_breaks_no_build() {
+    let root = tmp_dir().join("fuzz_cli_repro_names");
+    let _ = std::fs::remove_dir_all(&root);
+    let repros = root.join("test/repro");
+    let files = || {
+        let mut names: Vec<_> = (std::fs::read_dir(&repros).unwrap())
+            .map(|file| file.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    let basic = ("basic", "test/Repro.t.sol");
+    let twin = root.join("test/twin");
+    std::fs::create_dir_all(&twin).unwrap();
+    let fixture = Path::new(FORGE).join("tests/fixtures/basic/test/Repro.t.sol");
+    std::fs::copy(fixture, twin.join("Repro.t.sol")).unwrap();
+    for _ in 0..2 {
+        let ran = fuzz_repro(basic, &root, "ReproOriginTest", &repros, "false");
+        assert_eq!(ran.matches("(`forge test` fails it)").count(), 2, "{ran}");
+        assert_eq!(
+            files(),
+            [
+                "Repro_ReproOriginTest_invariant_not_passed.t.sol",
+                "Repro_ReproOriginTest_invariant_not_passed_2.t.sol",
+            ]
+        );
+    }
+    std::fs::remove_dir_all(&twin).unwrap();
+    std::fs::remove_dir_all(&repros).unwrap();
+    for _ in 0..2 {
+        let ran = fuzz_repro(basic, &root, "ReproClashTest", &repros, "true");
+        assert!(ran.contains("(forge doesn't compile it"), "{ran}");
+        assert_eq!(
+            files(),
+            ["Repro_ReproClashTest_invariant_not_broken.t.sol.txt"]
+        );
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A repro is known by the tag ouroboros writes, not its name, which a user's test can have.
+#[test]
+fn a_users_test_named_as_a_repro_runs() {
+    let results = run_fixture("basic", "Repro_Vault_drain");
+    let drain = verdict(&results, "check_drain(uint256)");
+    assert!(matches!(drain, Verdict::Fail { .. }), "{results:?}");
 }
 
 /// A repro that inherits its test contract has the contract's invariants, which later runs

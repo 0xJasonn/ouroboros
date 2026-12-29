@@ -1374,7 +1374,12 @@ fn run() -> Result<bool, String> {
                 print(&result_line(&result))?;
                 if let (Some(dir), Some(repro)) = (&args.repro, &result.repro) {
                     let path = write_repro(dir, &args.root, artifact, &result.signature, repro)?;
-                    print(&format!("    repro: {}", path.display()))?;
+                    let note = if repro.form.is_some() {
+                        ""
+                    } else {
+                        " (may pass in forge: see its first lines)"
+                    };
+                    print(&format!("    repro: {}{note}", path.display()))?;
                 }
                 verdicts.push(result.verdict);
             }

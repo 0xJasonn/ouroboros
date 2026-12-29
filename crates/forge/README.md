@@ -333,8 +333,11 @@ not given. With `--symbolic-worker` or `--domains`, a run doesn't repeat exactly
 seed.
 
 A `--repro` file's test creates the test contract in its own place, so the contract has the
-address, bytecode, deployer and first block it had in the run, and calls its `setUp()`. It
-then makes the counterexample's calls, with their senders, values, waits and calldata, and
+address, bytecode, deployer and first block it had in the run, and calls its `setUp()`. Where
+that wouldn't fail under forge's `isolate`, which raises an account's nonce with each call it
+makes, the test inherits the test contract instead, and forge calls `setUp()`. Each is
+replayed before it is written; if neither fails, the file and the output say that it may
+pass. The test then makes the counterexample's calls, with their senders, values, waits and calldata, and
 ends as the counterexample did:
 
 ```sh

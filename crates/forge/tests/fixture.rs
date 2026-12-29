@@ -9653,6 +9653,76 @@ fn fuzz_writes_each_failure_as_a_forge_test_that_forge_fails() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// forge's `isolate` raises the test contract's nonce with each call `setUp()` makes, which moves
+/// what it creates next. A repro has forge call that `setUp()` itself, so its calls reach the
+/// contracts the fuzzer's did. What a call after `setUp()` creates can't be moved back: the
+/// repro says that it may pass.
+#[test]
+fn a_repro_reaches_what_an_isolated_set_up_creates_or_says_it_may_not() {
+    let fixture = Path::new(FORGE).join("tests/fixtures/basic");
+    let root = tmp_dir().join("fuzz_cli_repro_isolate");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("test")).unwrap();
+    std::fs::copy(fixture.join("foundry.toml"), root.join("foundry.toml")).unwrap();
+    std::fs::copy(
+        fixture.join("test/Repro.t.sol"),
+        root.join("test/Repro.t.sol"),
+    )
+    .unwrap();
+    let repros = root.join("test/repro");
+    let fuzz = |contract: &str, isolate: &str| {
+        let output = binary()
+            .arg("fuzz")
+            .args(["--no-status", "--calls", "2000", "--seed", "1"])
+            .args(["--contract", contract])
+            .arg("--root")
+            .arg(&root)
+            .arg("--repro")
+            .arg(&repros)
+            .env("FOUNDRY_ISOLATE", isolate)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let forge = |test: &str, isolate: &str| {
+        let output = Command::new("forge")
+            .args(["test", "--match-path", "test/repro/*"])
+            .args(["--match-test", test])
+            .env("FOUNDRY_ISOLATE", isolate)
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let read = |name: &str| std::fs::read_to_string(repros.join(name)).unwrap();
+    let set_up = "Repro_ReproSetUpTest_invariant_not_broken.t.sol";
+    for (isolate, inherits) in [("true", true), ("false", false)] {
+        let stdout = fuzz("ReproSetUpTest", isolate);
+        assert!(stdout.contains("[FAIL] invariant_not_broken()"), "{stdout}");
+        assert!(!stdout.contains("may pass in forge"), "{stdout}");
+        assert_eq!(read(set_up).contains(" is ReproSetUpTest {"), inherits);
+        let ran = forge("^test_invariant_not_broken", isolate);
+        assert!(
+            ran.contains("[FAIL: panic: assertion failed (0x01)] test_invariant_not_broken()"),
+            "{ran}"
+        );
+    }
+    let stdout = fuzz("ReproHandlerTest", "true");
+    assert!(
+        stdout.contains("[FAIL] invariant_child_elsewhere()"),
+        "{stdout}"
+    );
+    assert!(stdout.contains(" (may pass in forge: "), "{stdout}");
+    let handler = read("Repro_ReproHandlerTest_invariant_child_elsewhere.t.sol");
+    assert!(handler.contains("which this test may not"), "{handler}");
+    let ran = forge("^test_invariant_child_elsewhere", "true");
+    assert!(
+        ran.contains("[PASS] test_invariant_child_elsewhere()"),
+        "{ran}"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// Morpho's market gate, a hash of the whole struct a call takes, symbolically: `borrow`
 /// takes the struct setUp created a market with, a preimage setUp's concrete hash recorded,
 /// and after a `create` the struct it took, the two hashes equal by their inputs.

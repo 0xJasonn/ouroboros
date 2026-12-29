@@ -22,6 +22,7 @@ use ouroboros_expr::{BinOp, evm};
 use crate::artifacts::Index;
 use crate::env::Vars;
 use crate::natspec::PanicCodes;
+use crate::repro::Form;
 use crate::runner::PANIC;
 
 /// What an svm `create*` cheat returned on the path, in the order the path called them.
@@ -433,6 +434,28 @@ impl<'a> Replayer<'a> {
     /// When the deployment or `setUp()` doesn't succeed, as [`replay`] reports it.
     pub fn new(inputs: &Inputs<'a>) -> Result<Self, Disagreement> {
         Self::with(inputs, ())
+    }
+}
+
+impl<'a> Replayer<'a> {
+    /// A replayer that runs `inputs` as forge runs their repro in `form`: its calls, made in a
+    /// test, have what they call run without `isolate`, and so does `setUp()` where the test
+    /// calls it.
+    ///
+    /// # Errors
+    ///
+    /// When the deployment or `setUp()` doesn't succeed that way.
+    pub(crate) fn as_repro(inputs: &Inputs<'a>, form: Form) -> Result<Self, Disagreement> {
+        let isolate = match form {
+            Form::Deploys => false,
+            Form::Inherits => inputs.isolate,
+        };
+        let mut replayer = Self::new(&Inputs {
+            isolate,
+            ..inputs.clone()
+        })?;
+        replayer.interp.config.isolate = false;
+        Ok(replayer)
     }
 }
 

@@ -50,7 +50,7 @@ use ouroboros_concrete::{
     setup,
 };
 use ouroboros_evm::abi::{self, ArgValue, Scalar, Type};
-use ouroboros_evm::forge_env::{GAS_LIMIT, SENDER, TEST_CONTRACT};
+use ouroboros_evm::forge_env::{GAS_LIMIT, SENDER, StartBlock, TEST_CONTRACT};
 
 use crate::abi::real_selector;
 use crate::artifacts::{Artifact, Index};
@@ -60,7 +60,7 @@ use crate::harness::{self, Filters, Plan, Target, Views, chimera_filters, read_f
 use crate::natspec::PanicCodes;
 use crate::progress::{self, Note};
 use crate::replay::{self, Call, Disagreement, Failure};
-use crate::repro::{Ending, Repro};
+use crate::repro::{Ending, Form, Repro};
 use crate::runner::domain::{Budget, Label};
 use crate::runner::{self, Options, TestResult, Verdict};
 use climb::Setting;
@@ -2404,7 +2404,9 @@ fn confirm(
         },
         End::Target => Ending::Target,
     };
+    let calls = calls_of(&steps, &end);
     let repro = Repro {
+        form: repro_form(context, |replayer| replayer.replay(&calls, failure).is_ok()),
         start: context.inputs.start,
         set_up: context.inputs.set_up.is_some(),
         balances: context.inputs.balances.clone(),
@@ -2417,6 +2419,23 @@ fn confirm(
         counterexample: shown(&steps, &end, context),
     };
     (verdict, Some(repro))
+}
+
+/// The [`Form`] of repro that `fails` holds of, replayed as forge runs it: the test contract
+/// deployed by the test where both do. A repro that inherits it is for forge's own `setUp()`
+/// under `isolate`, which starts in forge's block.
+fn repro_form(
+    context: &Context<'_, '_>,
+    fails: impl Fn(&mut replay::Replayer<'_>) -> bool,
+) -> Option<Form> {
+    let inputs = context.inputs;
+    let inherits = inputs.isolate && inputs.start == StartBlock::FORGE;
+    [Some(Form::Deploys), inherits.then_some(Form::Inherits)]
+        .into_iter()
+        .flatten()
+        .find(|&form| {
+            replay::Replayer::as_repro(inputs, form).is_ok_and(|mut replayer| fails(&mut replayer))
+        })
 }
 
 /// [`Repro::single_pranks`] of `steps`, ended as `end`. They replayed before, so they run again;

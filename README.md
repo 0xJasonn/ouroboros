@@ -298,8 +298,8 @@ $ ouroboros fuzz --seed 1 --repro test/repro
     repro: test/repro/Repro_VaultTest_invariant_assets_cover_shares.t.sol
 ```
 
-`--repro DIR` writes each failure as a forge test that inherits the test contract, so
-`forge test` reproduces the bug without ouroboros:
+`--repro DIR` writes each failure as a forge test, so `forge test` reproduces the bug
+without ouroboros:
 
 ```text
 $ forge test --match-path 'test/repro/*'

@@ -1212,6 +1212,13 @@ pub(crate) fn assumed(path: &Path, from: usize) -> impl Iterator<Item = Limit> +
         })
 }
 
+/// [`assumed`], and the reentry bound `depth` if an `svm.executeFromHere` met it: what `path`
+/// left out from its `from`th created value on, however it ended.
+fn left_out(path: &Path, from: usize, depth: u32) -> impl Iterator<Item = Limit> + '_ {
+    let bounded = reentry_bounded(path, from).then_some(Limit::Reentry(depth));
+    assumed(path, from).chain(bounded)
+}
+
 /// Whether an `svm.executeFromHere` on `path` returned at once at the reentry bound, which
 /// limits the verdict however the path ended. Only what it created after the first `from`
 /// counts.
@@ -2184,8 +2191,8 @@ fn install(
 }
 
 /// Deploys the test contract and runs its `setUp()`: the address, the states the tests
-/// start from, and the lengths `createCalldata` left out on the way, which every test's
-/// verdict holds only within.
+/// start from, and what was left out or assumed on the way, which every test's verdict holds
+/// only within.
 pub fn set_up(
     pool: &mut ExprPool,
     artifact: &Artifact,
@@ -2225,6 +2232,15 @@ pub fn set_up(
     }
     let deploy = from_sender(To::Create { initcode });
     let deployed = explore_tx(pool, &genesis, &deploy, &options.config, host);
+    // What every test's verdict rests on. A path starts from what the one before it made, so
+    // the last ones have the libraries' too.
+    let left_out = |paths: &[Path]| -> Vec<Limit> {
+        paths
+            .iter()
+            .flat_map(|path| left_out(path, 0, options.config.reentry_depth))
+            .collect()
+    };
+    let mut limits = left_out(&deployed.paths);
     let mut deployed = successes(deployed, "the deployment")?;
     // forge then gives the sender the same balance as the test contract, before setUp().
     let balances = balances(artifact, options);
@@ -2240,7 +2256,8 @@ pub fn set_up(
         .function("setUp")
         .and_then(|overloads| overloads.first())
     else {
-        return Ok((address, deployed, host.offered()));
+        limits.extend(host.offered());
+        return Ok((address, deployed, ordered(limits)));
     };
     let call = from_sender(To::Call {
         address,
@@ -2256,9 +2273,11 @@ pub fn set_up(
             &format!("{};setUp()", artifact.name),
             &exploration.paths,
         );
+        limits.extend(left_out(&exploration.paths));
         states.extend(successes(exploration, "setUp()")?);
     }
-    Ok((address, states, host.offered()))
+    limits.extend(host.offered());
+    Ok((address, states, ordered(limits)))
 }
 
 /// One test function, and the contract it is in.

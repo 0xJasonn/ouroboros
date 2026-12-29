@@ -11036,6 +11036,45 @@ fn an_optimize_test_without_a_value_says_what_cut_the_search() {
     );
 }
 
+/// What an invariant, `afterInvariant`, `setUp` or the constructor assumed bounds an invariant
+/// as it does a check test, also where the search closes: forge fails two of these.
+#[test]
+fn an_invariant_names_what_its_own_call_and_the_set_up_assumed() {
+    for (contract, test) in [
+        ("AssumedGasInvariantTest", "invariant_stores()"),
+        ("AssumedGasAfterInvariantTest", "invariant_true()"),
+        ("AssumedGasSetUpTest", "check_stored()"),
+        ("AssumedGasSetUpTest", "invariant_stored()"),
+        ("AssumedGasConstructorTest", "invariant_stored()"),
+    ] {
+        let results = run_fixture("basic", contract);
+        assert!(
+            matches!(
+                verdict(&results, test),
+                Verdict::Bounded { limits, .. } if matches!(limits[..], [Limit::CallGas(_)])
+            ),
+            "{contract}: {results:?}"
+        );
+    }
+    let results = run_fixture("basic", "AssumedPreimageInvariantTest");
+    assert!(
+        matches!(
+            verdict(&results, "invariant_no_preimage()"),
+            Verdict::Bounded { limits, .. }
+                if limits.iter().any(|limit| matches!(limit, Limit::Preimage(_)))
+        ),
+        "{results:?}"
+    );
+    let results = run_fixture("basic", "AssumedReentryInvariantTest");
+    assert!(
+        matches!(
+            verdict(&results, "invariant_shallow()"),
+            Verdict::Bounded { limits, .. } if limits.contains(&Limit::Reentry(1))
+        ),
+        "{results:?}"
+    );
+}
+
 /// REVERT_ALL and VACUOUS name the limits they hold within, as BOUNDED does: a length or a
 /// depth past them may pass.
 #[test]

@@ -10906,6 +10906,20 @@ fn a_rounding_test_reports_its_largest_errors_each_way() {
     );
 }
 
+#[test]
+fn a_helper_named_like_an_optimize_or_rounding_test_is_not_one() {
+    let results = run_fixture("basic", "PrefixedHelpersTest");
+    let mut tests: Vec<&str> = results
+        .iter()
+        .map(|result| result.signature.as_str())
+        .collect();
+    tests.sort_unstable();
+    assert_eq!(
+        tests,
+        ["check_nothing()", "optimizeThree()", "roundingThird(uint8)"]
+    );
+}
+
 /// A search that found no value says REVERT_ALL only if it looked everywhere its limits allow.
 #[test]
 fn an_optimize_test_without_a_value_says_what_cut_the_search() {

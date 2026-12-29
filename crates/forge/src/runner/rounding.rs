@@ -26,9 +26,11 @@ const DRAWS: usize = 10_000;
 /// The digits after the point an error shows.
 const DIGITS: usize = 18;
 
-/// Whether `function` is a `rounding…` test.
+/// Whether `function` is a `rounding…` test: it returns one integer, or is named `rounding_…`,
+/// so one of another type is an error rather than passed over.
 pub(super) fn is_rounding(function: &alloy_json_abi::Function) -> bool {
-    function.name.starts_with("rounding")
+    function.name.starts_with("rounding_")
+        || function.name.starts_with("rounding") && returns_signed(function).is_some()
 }
 
 /// Whether the one integer `function` returns is signed; `None` if it returns anything else.

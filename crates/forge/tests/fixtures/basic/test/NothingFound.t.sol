@@ -59,6 +59,34 @@ contract NothingFoundTest is Cheats {
     }
 }
 
+/// Helpers that share the prefixes but return nothing to measure aren't tests.
+contract PrefixedHelpersTest {
+    uint256 internal route;
+
+    function optimizeRoute(uint256 to) public {
+        route = to;
+    }
+
+    function roundingParts(uint256 a, uint256 b) public pure returns (uint256, uint256) {
+        return (a / b, a % b);
+    }
+
+    function roundingTable(uint256 a) public pure returns (uint256[1] memory) {
+        return [a];
+    }
+
+    function check_nothing() public pure {}
+
+    /// MAX 3: without the underscore, one that returns an int256 is a test.
+    function optimizeThree() public pure returns (int256) {
+        return 3;
+    }
+
+    function roundingThird(uint8 a) public pure returns (uint256) {
+        return uint256(a) / 3;
+    }
+}
+
 contract Gate {
     uint256 public sum;
 

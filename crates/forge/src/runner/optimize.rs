@@ -32,9 +32,12 @@ use crate::replay::{self, Call, Replayer};
 /// Draws, and then mutations, when `--sample` doesn't set how many.
 const DRAWS: usize = 10_000;
 
-/// Whether `function` is an `optimize…` test.
+/// Whether `function` is an `optimize…` test: it returns one `int256`, as a helper that only
+/// shares the name seldom does, or is named `optimize_…`, so one of another type is an error
+/// rather than passed over.
 pub(super) fn is_optimize(function: &alloy_json_abi::Function) -> bool {
-    function.name.starts_with("optimize")
+    function.name.starts_with("optimize_")
+        || function.name.starts_with("optimize") && returns_value(function)
 }
 
 fn returns_value(function: &alloy_json_abi::Function) -> bool {

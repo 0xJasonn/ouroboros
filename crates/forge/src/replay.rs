@@ -921,11 +921,12 @@ fn diverged(divergence: &Divergence) -> Disagreement {
     }
 }
 
-fn unsupported(what: Unsupported) -> String {
+pub(crate) fn unsupported(what: Unsupported) -> String {
     match what {
-        Unsupported::Cheatcode(selector) => {
-            format!("cheat 0x{}", alloy_primitives::hex::encode(selector))
-        }
+        Unsupported::Cheatcode(selector) => match ouroboros_evm::cheat_signature(selector) {
+            Some(signature) => format!("vm.{signature}"),
+            None => format!("cheat 0x{}", alloy_primitives::hex::encode(selector)),
+        },
         Unsupported::Svm(selector) => {
             format!("svm cheat 0x{}", alloy_primitives::hex::encode(selector))
         }

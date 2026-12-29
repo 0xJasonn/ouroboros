@@ -592,7 +592,7 @@ struct RunArgs {
 /// `ouroboros fuzz`'s own options.
 #[derive(clap::Args)]
 struct FuzzArgs {
-    /// Calls for each contract, and for each objective [default: 50000].
+    /// Calls per contract and objective [default: 50000].
     #[arg(long, value_name = "N", value_parser = whole_number, help_heading = "Fuzzer")]
     calls: Option<u64>,
     /// Seed of the first campaign [default: the time].
@@ -601,7 +601,7 @@ struct FuzzArgs {
     /// Campaigns at once, sharing calls [default: CPUs - 1, 1 with --seed].
     #[arg(long, value_name = "N", value_parser = count_above_zero, help_heading = "Fuzzer")]
     jobs: Option<usize>,
-    /// Stop starting calls after S seconds, for each contract and objective [default: none].
+    /// Stop calls after S seconds, per contract and objective [default: none].
     #[arg(long, value_name = "S", value_parser = whole_number, help_heading = "Fuzzer")]
     timeout: Option<u64>,
     /// Replays spent shrinking a failure [default: 5000].

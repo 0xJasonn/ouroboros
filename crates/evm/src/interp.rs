@@ -22,7 +22,7 @@ mod arbitrary;
 mod block;
 mod cheat;
 pub use cheat::table as cheats;
-pub use cheat::table::cheat_args_overrun;
+pub use cheat::table::{cheat_args_overrun, cheat_signature};
 mod crypto;
 pub(crate) mod expect;
 mod hook;

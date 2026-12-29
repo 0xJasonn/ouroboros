@@ -5,7 +5,7 @@
 use std::sync::LazyLock;
 
 use alloy_primitives::{Address, U256, hex, keccak256};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 use crate::forge_env::{CHEATCODES, SVM};
 use crate::layout::{self, Param, Stop, params};
@@ -54,7 +54,7 @@ pub fn route(to: Address, selector: [u8; 4], len: usize) -> Route {
     // A selector that is no cheat comes here when a symbolic address may be the cheat
     // account: `EXTCODESIZE` sees its one byte of code, as in forge, so a callback such
     // as `onERC721Received` follows, which forge reverts.
-    if !FORGE_CHEATS.contains(&selector) {
+    if !FORGE_CHEATS.contains_key(&selector) {
         let hex = hex::encode(selector);
         return Route::Revert(format!(
             "unknown cheatcode with selector 0x{hex}; you may have a mismatch between the \
@@ -677,17 +677,22 @@ static ASSERT_SIGNATURES: LazyLock<FxHashMap<[u8; 4], String>> = LazyLock::new(|
         .collect()
 });
 
-/// The selectors of every cheat in forge's `Vm` interface (1.9.0's
+/// The signature of every cheat in forge's `Vm` interface, by selector (1.9.0's
 /// `crates/cheatcodes/assets/cheatcodes.json`, regenerated with `jq -r
 /// '.cheatcodes[].func.signature' cheatcodes.json | sort`). A call to the cheat address
 /// with any other selector reverts in forge, so it is a revert here too, not a cheat the
 /// engine can't run.
-static FORGE_CHEATS: LazyLock<FxHashSet<[u8; 4]>> = LazyLock::new(|| {
+static FORGE_CHEATS: LazyLock<FxHashMap<[u8; 4], &str>> = LazyLock::new(|| {
     include_str!("../forge_cheats.txt")
         .lines()
-        .map(selector)
+        .map(|signature| (selector(signature), signature))
         .collect()
 });
+
+/// The signature of the cheat at `selector` in forge's `Vm` interface, if it has one.
+pub fn cheat_signature(selector: [u8; 4]) -> Option<&'static str> {
+    FORGE_CHEATS.get(&selector).copied()
+}
 
 /// The parameter types of each cheat in [`HEVM`], by selector, which forge decodes its
 /// arguments as before it runs the cheat.

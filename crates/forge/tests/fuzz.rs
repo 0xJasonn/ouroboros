@@ -590,7 +590,7 @@ fn a_handler_takes_snapshots_and_draws_at_random() {
         panic!("{:?}", ran.warnings);
     };
     assert!(
-        warning.contains(" of Simulator.back's ") && warning.contains("cheat 0xc2527405"),
+        warning.contains(" of Simulator.back's ") && warning.contains("vm.revertToState(uint256)"),
         "{warning}"
     );
     let ran = run("HandlerRandomTest");

@@ -19,7 +19,7 @@ use ouroboros_concrete::{Halt, Outcome};
 use serde::{Deserialize, Serialize};
 
 use crate::artifacts::Index;
-use crate::replay::Disagreement;
+use crate::replay::{Disagreement, unsupported};
 use crate::runner::coverage::escape;
 
 /// How a fuzzed call's arguments were chosen.
@@ -66,7 +66,7 @@ impl Reason {
             Outcome::Halted(Halt::Revert(data)) => data,
             Outcome::Halted(halt) => return Some(Self::Other(format!("{halt:?}"))),
             Outcome::Unsupported { what, .. } => {
-                return Some(Self::Unsupported(format!("{what:?}")));
+                return Some(Self::Unsupported(unsupported(*what)));
             }
             Outcome::JumpLimit => return Some(Self::Other(String::from("jump limit"))),
             Outcome::Rejected(rejected) => {

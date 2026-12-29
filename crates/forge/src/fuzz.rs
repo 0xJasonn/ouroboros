@@ -2491,8 +2491,8 @@ fn shrink(steps: &mut Vec<Step>, end: &End, failure: Failure, context: &Context<
 /// Shrinks `steps` while `fails` holds of them, within `limit` replays: drops the
 /// calls it can ([`drop_steps`]; a failing target call stays last), simplifies each call's
 /// arguments, value and wait, lowers its numbers ([`minimize_numbers`]) and gives calls one
-/// sender where it can ([`unify_senders`]), until a round changes nothing. A sequence of
-/// calls tried once is never replayed again.
+/// sender where it can ([`unify_senders`]), until a round changes nothing or no replay is
+/// left. A sequence of calls tried once is never replayed again.
 fn shrink_with(
     steps: &mut Vec<Step>,
     end: &End,
@@ -2505,38 +2505,49 @@ fn shrink_with(
         End::Invariant { .. } => steps.len(),
         End::Target => steps.len().saturating_sub(1),
     };
-    loop {
-        let mut changed = drop_steps(steps, droppable, wait_with, &mut still_fails);
-        for at in 0..steps.len() {
-            'simpler: while let Some(step) = steps.get(at) {
-                for candidate in simpler(step, context) {
-                    let mut trial = steps.clone();
-                    if let Some(slot) = trial.get_mut(at) {
-                        *slot = candidate;
-                    }
-                    if still_fails(&trial) {
-                        *steps = trial;
-                        changed = true;
-                        continue 'simpler;
-                    }
+    while shrink_round(steps, droppable, context, &mut still_fails) == Some(true) {}
+}
+
+/// One round of [`shrink_with`]'s passes. Whether it changed any step; `None` once
+/// `still_fails` has no replay left.
+fn shrink_round(
+    steps: &mut Vec<Step>,
+    droppable: impl Fn(&[Step]) -> usize,
+    context: &Context<'_, '_>,
+    still_fails: &mut impl FnMut(&[Step]) -> Option<bool>,
+) -> Option<bool> {
+    let mut changed = drop_steps(steps, droppable, wait_with, still_fails)?;
+    for at in 0..steps.len() {
+        'simpler: while let Some(step) = steps.get(at) {
+            for candidate in simpler(step, context) {
+                let mut trial = steps.clone();
+                if let Some(slot) = trial.get_mut(at) {
+                    *slot = candidate;
                 }
-                break;
+                if still_fails(&trial)? {
+                    *steps = trial;
+                    changed = true;
+                    continue 'simpler;
+                }
             }
-        }
-        changed |= minimize_numbers(steps, context, &mut still_fails);
-        changed |= unify_senders(steps, &mut still_fails);
-        if !changed {
             break;
         }
     }
+    changed |= minimize_numbers(steps, context, still_fails)?;
+    changed |= unify_senders(steps, still_fails)?;
+    Some(changed)
 }
 
 /// Sends each call of `steps` from the lowest of their senders, one at a time, where
 /// `still_fails` still holds, as Echidna's shrinker pulls senders down: a counterexample
-/// that one account can run reads as one. Whether it moved any.
-fn unify_senders(steps: &mut Vec<Step>, still_fails: &mut impl FnMut(&[Step]) -> bool) -> bool {
+/// that one account can run reads as one. Whether it moved any; `None` once `still_fails` has
+/// no replay left.
+fn unify_senders(
+    steps: &mut Vec<Step>,
+    still_fails: &mut impl FnMut(&[Step]) -> Option<bool>,
+) -> Option<bool> {
     let Some(lowest) = steps.iter().map(|step| step.call.sender).min() else {
-        return false;
+        return Some(false);
     };
     let mut changed = false;
     for at in 0..steps.len() {
@@ -2548,12 +2559,12 @@ fn unify_senders(steps: &mut Vec<Step>, still_fails: &mut impl FnMut(&[Step]) ->
             continue;
         }
         step.call.sender = lowest;
-        if still_fails(&trial) {
+        if still_fails(&trial)? {
             *steps = trial;
             changed = true;
         }
     }
-    changed
+    Some(changed)
 }
 
 /// The shrink's replays: at most `left` more, and what each sequence of calls replayed to,
@@ -2576,34 +2587,34 @@ impl Trials {
     }
 
     /// Whether `trial` fails: what it replayed to before, else `fails`, one of the replays
-    /// left; false once none is.
-    fn fails(&mut self, trial: &[Step], fails: &mut impl FnMut(&[Step]) -> bool) -> bool {
+    /// left. `None` once none is, so the shrink ends there: a long failure has millions of
+    /// candidates, and building and hashing them for nothing took most of a campaign.
+    fn fails(&mut self, trial: &[Step], fails: &mut impl FnMut(&[Step]) -> bool) -> Option<bool> {
+        let fewer = self.left.checked_sub(1)?;
         let mut hasher = DefaultHasher::new();
         for step in trial {
             step.call.hash(&mut hasher);
         }
         let key = hasher.finish();
         if let Some(&failed) = self.seen.get(&key) {
-            return failed;
+            return Some(failed);
         }
-        let Some(fewer) = self.left.checked_sub(1) else {
-            return false;
-        };
         self.left = fewer;
         let failed = fails(trial);
         self.seen.insert(key, failed);
-        failed
+        Some(failed)
     }
 }
 
 /// Lowers each integer argument of `steps`, keeping its sign, then the value each call
 /// sends and the seconds and blocks it waits, in turn, to the least magnitude at which
-/// `still_fails` holds that [`lowest_failing`] finds. Whether it lowered any.
+/// `still_fails` holds that [`lowest_failing`] finds. Whether it lowered any; `None` once
+/// `still_fails` has no replay left.
 fn minimize_numbers(
     steps: &mut Vec<Step>,
     context: &Context<'_, '_>,
-    still_fails: &mut impl FnMut(&[Step]) -> bool,
-) -> bool {
+    still_fails: &mut impl FnMut(&[Step]) -> Option<bool>,
+) -> Option<bool> {
     let mut changed = false;
     for at in 0..steps.len() {
         let Some(step) = steps.get(at) else {
@@ -2637,7 +2648,7 @@ fn minimize_numbers(
                     callee: step.callee,
                     args,
                 })
-            });
+            })?;
         }
         let Some(call) = steps.get(at).map(|step| step.call.clone()) else {
             continue;
@@ -2650,7 +2661,7 @@ fn minimize_numbers(
                 },
                 ..step.clone()
             })
-        });
+        })?;
         changed |= lower(steps, at, call.delay.0, still_fails, |step, seconds| {
             Some(Step {
                 call: Call {
@@ -2659,7 +2670,7 @@ fn minimize_numbers(
                 },
                 ..step.clone()
             })
-        });
+        })?;
         changed |= lower(steps, at, call.delay.1, still_fails, |step, blocks| {
             Some(Step {
                 call: Call {
@@ -2668,35 +2679,36 @@ fn minimize_numbers(
                 },
                 ..step.clone()
             })
-        });
+        })?;
     }
-    changed
+    Some(changed)
 }
 
 /// Lowers one number of step `at`, now `magnitude`, with [`lowest_failing`]: `with` gives the
-/// step with it set to a candidate. Whether it lowered it.
+/// step with it set to a candidate. Whether it lowered it; `None` once `still_fails` has no
+/// replay left.
 fn lower(
     steps: &mut Vec<Step>,
     at: usize,
     magnitude: U256,
-    still_fails: &mut impl FnMut(&[Step]) -> bool,
+    still_fails: &mut impl FnMut(&[Step]) -> Option<bool>,
     with: impl Fn(&Step, U256) -> Option<Step>,
-) -> bool {
+) -> Option<bool> {
     let lowest = lowest_failing(magnitude, |candidate| {
         let Some(lowered) = steps.get(at).and_then(|step| with(step, candidate)) else {
-            return false;
+            return Some(false);
         };
         let mut trial = steps.clone();
         if let Some(slot) = trial.get_mut(at) {
             *slot = lowered;
         }
-        let fails = still_fails(&trial);
+        let fails = still_fails(&trial)?;
         if fails {
             *steps = trial;
         }
-        fails
-    });
-    lowest != magnitude
+        Some(fails)
+    })?;
+    Some(lowest != magnitude)
 }
 
 /// The least value below `value`, at which `fails_at` holds, that the search reaches. First
@@ -2705,8 +2717,8 @@ fn lower(
 /// `value` where it holds. Then a bisection between the greatest value seen where it doesn't
 /// hold and the least where it does, as Foundry's shrinker lowers an integer. Halving alone
 /// stops at the first half that no longer fails: yETH's unbacked first deposits come in
-/// bands. `value` itself where nothing below holds.
-fn lowest_failing(value: U256, mut fails_at: impl FnMut(U256) -> bool) -> U256 {
+/// bands. `value` itself where nothing below holds; `None` once `fails_at` gives no answer.
+fn lowest_failing(value: U256, mut fails_at: impl FnMut(U256) -> Option<bool>) -> Option<U256> {
     let mut high = value;
     let mut low = None;
     let jumps = [
@@ -2720,24 +2732,24 @@ fn lowest_failing(value: U256, mut fails_at: impl FnMut(U256) -> bool) -> U256 {
         if candidate >= high {
             continue;
         }
-        if fails_at(candidate) {
+        if fails_at(candidate)? {
             high = candidate;
         } else if low.is_none_or(|low| candidate > low) {
             low = Some(candidate);
         }
     }
     let Some(mut low) = low else {
-        return high;
+        return Some(high);
     };
     while high - low > U256::from(1u8) {
         let middle = low + ((high - low) >> 1usize);
-        if fails_at(middle) {
+        if fails_at(middle)? {
             high = middle;
         } else {
             low = middle;
         }
     }
-    high
+    Some(high)
 }
 
 /// Drops the runs of `steps` that `still_fails` holds without, among the first
@@ -2745,7 +2757,7 @@ fn lowest_failing(value: U256, mut fails_at: impl FnMut(U256) -> bool) -> U256 {
 /// steps, as delta debugging does. `fold` gives each dropped step to the step after the run,
 /// if there is one: a call's wait would go with it, and the calls after it would run earlier
 /// than the failure needs, as Foundry and Medusa carry a removed call's delay. Whether it
-/// dropped any.
+/// dropped any; `None` once `still_fails` has no replay left.
 ///
 /// A failure is found at the end of a long chain, and most often needs few of its calls: one
 /// at a time, each replay of all the rest, dropping 830 calls before a yETH first deposit
@@ -2754,8 +2766,8 @@ fn drop_steps<T: Clone>(
     steps: &mut Vec<T>,
     droppable: impl Fn(&[T]) -> usize,
     fold: impl Fn(&mut T, &T),
-    still_fails: &mut impl FnMut(&[T]) -> bool,
-) -> bool {
+    still_fails: &mut impl FnMut(&[T]) -> Option<bool>,
+) -> Option<bool> {
     let mut changed = false;
     let mut run = (droppable(steps) / 2).max(1);
     loop {
@@ -2769,7 +2781,7 @@ fn drop_steps<T: Clone>(
                     fold(next, step);
                 }
             }
-            if still_fails(&trial) {
+            if still_fails(&trial)? {
                 *steps = trial;
                 changed = true;
             } else {
@@ -2777,7 +2789,7 @@ fn drop_steps<T: Clone>(
             }
         }
         if run == 1 {
-            return changed;
+            return Some(changed);
         }
         run /= 2;
     }
@@ -3488,9 +3500,10 @@ mod tests {
             |_, _| {},
             &mut |trial: &[usize]| {
                 trials += 1;
-                needed.iter().all(|step| trial.contains(step))
+                Some(needed.iter().all(|step| trial.contains(step)))
             },
-        );
+        )
+        .unwrap();
         (steps, trials, changed)
     }
 
@@ -3501,8 +3514,9 @@ mod tests {
         let lowest = lowest_failing(U256::from(value), |candidate| {
             let candidate = candidate.to::<u128>();
             tried.push(candidate);
-            fails(candidate)
-        });
+            Some(fails(candidate))
+        })
+        .unwrap();
         (lowest.to::<u128>(), tried)
     }
 
@@ -3568,11 +3582,13 @@ mod tests {
             <[(u32, u32)]>::len,
             |next, dropped| next.0 += dropped.0,
             &mut |trial: &[(u32, u32)]| {
-                trial.iter().any(|&(_, id)| id == 3)
-                    && trial.iter().map(|&(wait, _)| wait).sum::<u32>() >= 60
+                Some(
+                    trial.iter().any(|&(_, id)| id == 3)
+                        && trial.iter().map(|&(wait, _)| wait).sum::<u32>() >= 60,
+                )
             },
         );
-        assert!(changed);
+        assert_eq!(changed, Some(true));
         assert_eq!(steps, [(60, 3)]);
     }
 
@@ -3600,14 +3616,19 @@ mod tests {
         // The failure needs the last call from 3.
         let mut steps = vec![from(2), from(1), from(3), from(3)];
         let changed = unify_senders(&mut steps, &mut |trial: &[Step]| {
-            trial
-                .last()
-                .is_some_and(|step| step.call.sender == Address::with_last_byte(3))
+            Some(
+                trial
+                    .last()
+                    .is_some_and(|step| step.call.sender == Address::with_last_byte(3)),
+            )
         });
-        assert!(changed);
+        assert_eq!(changed, Some(true));
         let senders: Vec<u8> = steps.iter().map(|step| step.call.sender[19]).collect();
         assert_eq!(senders, [1, 1, 1, 3]);
-        assert!(!unify_senders(&mut Vec::new(), &mut |_: &[Step]| true));
+        assert_eq!(
+            unify_senders(&mut Vec::new(), &mut |_: &[Step]| Some(true)),
+            Some(false)
+        );
     }
 
     #[test]
@@ -3619,22 +3640,66 @@ mod tests {
 
     #[test]
     fn a_sequence_tried_once_is_never_replayed_again() {
-        let mut trials = Trials::new(2);
+        let mut trials = Trials::new(3);
         let mut replays = 0;
         let mut fails = |trial: &[Step]| {
             replays += 1;
             trial.len() == 1
         };
         let (one, two) = ([waiting((1, 0))], [waiting((1, 0)), waiting((2, 0))]);
-        assert!(trials.fails(&one, &mut fails));
-        assert!(trials.fails(&one, &mut fails));
-        assert!(!trials.fails(&two, &mut fails));
-        // No replay left: a new sequence isn't replayed, a known one keeps its answer.
-        assert!(!trials.fails(&[waiting((3, 0))], &mut fails));
-        assert!(trials.fails(&one, &mut fails));
+        assert_eq!(trials.fails(&one, &mut fails), Some(true));
+        assert_eq!(trials.fails(&one, &mut fails), Some(true));
+        assert_eq!(trials.fails(&two, &mut fails), Some(false));
+        assert_eq!(trials.fails(&two, &mut fails), Some(false));
         assert_eq!(replays, 2);
-        // Nor is it kept: a long failure has more trials than replays, each as long.
-        assert_eq!(trials.seen.len(), 2);
+    }
+
+    #[test]
+    fn no_replay_left_gives_no_answer() {
+        let mut trials = Trials::new(1);
+        let one = [waiting((1, 0))];
+        assert_eq!(trials.fails(&one, &mut |_| true), Some(true));
+        assert_eq!(trials.fails(&one, &mut |_| unreachable!()), None);
+        assert_eq!(Trials::new(0).fails(&one, &mut |_| unreachable!()), None);
+    }
+
+    /// Each pass ends at the first trial without an answer, and keeps what it did before it.
+    #[test]
+    fn a_pass_ends_once_no_replay_is_left() {
+        let mut left = 1;
+        let mut spent = |_: &[usize]| {
+            let fewer = usize::checked_sub(left, 1)?;
+            left = fewer;
+            Some(true)
+        };
+        // Drops the first half of 16, and has no answer for the second.
+        let mut steps: Vec<usize> = (0..16).collect();
+        assert_eq!(
+            drop_steps(&mut steps, <[usize]>::len, |_, _| {}, &mut spent),
+            None
+        );
+        assert_eq!(steps, (8..16).collect::<Vec<_>>());
+
+        let mut asked = 0;
+        let mut never = |_: &[Step]| {
+            asked += 1;
+            None
+        };
+        let from = |sender: u8| Step {
+            call: Call {
+                sender: Address::with_last_byte(sender),
+                ..waiting((0, 0)).call
+            },
+            ..waiting((0, 0))
+        };
+        let mut steps = vec![from(1), from(2), from(3)];
+        assert_eq!(unify_senders(&mut steps, &mut never), None);
+        let lowered = lower(&mut steps, 1, U256::from(9u8), &mut never, |step, _| {
+            Some(step.clone())
+        });
+        assert_eq!(lowered, None);
+        assert_eq!(asked, 2);
+        assert_eq!(steps[1].call.sender, Address::with_last_byte(2));
     }
 
     #[test]

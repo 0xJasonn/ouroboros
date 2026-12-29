@@ -569,6 +569,32 @@ fn an_objective_dips_before_it_rises_and_grows_by_repeats() {
     assert!((50..=200).contains(&calls.len()), "{taken}");
 }
 
+/// A block of calls whose amounts and gains grow each round is found, though it first costs three
+/// ether and then gains single wei, and what it needs posted is posted in full.
+#[test]
+fn a_block_whose_gains_compound_is_repeated_with_its_amounts_worked_out_again() {
+    let (root, index) = build_fixture("basic", "fuzz_objective_ledger");
+    let mut options = Options::default();
+    ouroboros_forge::settings::load(&root, &mut options).unwrap();
+    let values: Vec<I256> = (1..=3)
+        .map(|seed| {
+            let settings = Settings {
+                seed,
+                calls: 150_000,
+                // Most of the time otherwise goes to a sequence of 350 calls.
+                shrink_limit: 100,
+                ..SETTINGS
+            };
+            let found = largest(&index, &options, "LedgerTest", settings);
+            let (value, calls) = &found["optimize_worth()"];
+            assert!(calls.len() <= 512, "seed {seed}: {}", calls.len());
+            *value
+        })
+        .collect();
+    let good = values.iter().filter(|&&value| value > ether(100)).count();
+    assert!(good >= 2, "{values:?}");
+}
+
 /// With the symbolic worker, a climb that has stopped asks the engine for a call's inputs,
 /// through the calls after it: a payment behind two equations over two arguments, which
 /// the search alone doesn't find.

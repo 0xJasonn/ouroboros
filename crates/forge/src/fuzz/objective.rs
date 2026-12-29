@@ -21,13 +21,15 @@ use std::cmp::Reverse;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
-use alloy_primitives::{I256, U256};
+use alloy_primitives::{Address, I256, U256};
 use ouroboros_concrete::input::Rng;
 use ouroboros_concrete::{Interp, State, Trace, Tree};
 use rustc_hash::FxHashMap;
 
 use super::climb::{Climb, LONGEST, Moves, Setting, Tuned, dusted, measure};
+use super::compound::{Compound, Found, LONGEST_COMPOUND, Lead};
 use super::{Check, Context, End, Step, shown, shrink_with, single_pranks, steps_to};
+use crate::diagnose;
 use crate::replay::{self, Call, Failure};
 use crate::repro::{Ending, Repro};
 use crate::runner::Verdict;
@@ -35,6 +37,14 @@ use crate::runner::Verdict;
 /// The percentage of the campaign's calls that climb sequences found, once there is one.
 /// Verite splits its time about in half between its mutations and its gradient steps.
 const CLIMB_PERCENT: u64 = 50;
+
+/// The percentage of the campaign's calls that look for blocks whose gains compound
+/// ([`super::compound`]).
+const COMPOUND_PERCENT: u64 = 20;
+
+/// The calls before the first such search: one takes thousands, and a campaign shorter than this
+/// finds more with all its calls on the rest.
+const COMPOUND_FROM: u64 = 50_000;
 
 /// The percentage of other chains that start from a state on the way to the best one.
 const BEST_PERCENT: usize = 25;
@@ -108,6 +118,10 @@ pub(super) struct Search {
     climbs: Moves,
     /// The calls climbs have made.
     climbed: u64,
+    /// The calls the searches for compounding blocks have made.
+    compounded: u64,
+    /// The best of them, for the searches after it.
+    lead: Lead,
     /// The best sequence, to run in the campaign's own tree next, if it isn't there.
     waiting: Option<Vec<Step>>,
     /// How many changes to the run's best this worker has seen.
@@ -138,6 +152,8 @@ impl Search {
             elites: Vec::new(),
             climbs: Moves::default(),
             climbed: 0,
+            compounded: 0,
+            lead: Lead::default(),
             waiting: None,
             seen: 0,
         }
@@ -203,7 +219,10 @@ impl Search {
                 self.improved(value, steps, &format!("at call {run_calls} of the run"));
             }
         }
-        if self.top.is_none_or(|(.., top)| value > top)
+        // A state worth what the one before is may be one its call left unchanged, which the
+        // campaign drops: past the longest sequence, that one isn't `top` itself.
+        if before != Some(value)
+            && self.top.is_none_or(|(.., top)| value > top)
             && let Some(serial) = tree.serial(state)
         {
             released.extend(self.top.map(|(state, serial, _)| (state, serial)));
@@ -347,6 +366,50 @@ impl Search {
             Tuned::Fully
         };
         self.place(value, steps, (tuned, idle));
+    }
+
+    /// Whether the campaign, with `calls` made, should look for a block that compounds before
+    /// its next chain.
+    pub(super) fn compounds(&self, calls: u64) -> bool {
+        self.waiting.is_none()
+            && self.compounded * 100 < calls.saturating_sub(COMPOUND_FROM) * COMPOUND_PERCENT
+    }
+
+    /// Looks for a block of calls whose gains compound after those `made` tells led to the state
+    /// `from`; the sequence it ends is kept to climb.
+    pub(super) fn compound(
+        &mut self,
+        campaign: (&mut Interp<'_, Trace>, &mut Tree),
+        setting: (&Context<'_, '_>, &[Address]),
+        (from, made): (State, &[Option<Step>]),
+        rng: &mut Rng,
+        take: &mut dyn FnMut() -> bool,
+    ) {
+        let steps = steps_to(campaign.1, made, from);
+        let (calls, found) = Compound::run(
+            campaign,
+            setting,
+            (from, steps),
+            (&self.call, &mut self.lead),
+            (rng, take),
+        );
+        // A state no call can be made from would otherwise be drawn for ever.
+        self.compounded += calls.max(1);
+        let ends = found.as_ref().map(|found| found.value);
+        let fields: [&dyn std::fmt::Display; 3] = [
+            &calls,
+            &found.as_ref().map_or(0, |found| found.steps.len()),
+            &ends.map_or_else(|| String::from("-"), |value| value.to_string()),
+        ];
+        diagnose::event("compound", &fields);
+        let Some(Found { steps, value, .. }) = found else {
+            return;
+        };
+        if self.best.as_ref().is_none_or(|best| value > best.value) {
+            self.improved(value, steps.clone(), "compounding");
+            self.waiting = Some(steps.clone());
+        }
+        self.place(value, steps, (Tuned::No, 0));
     }
 
     /// The best sequence, if it isn't in the campaign's tree yet: its chain to run next.
@@ -524,8 +587,8 @@ impl Search {
             set_up: context.inputs.set_up.is_some(),
             failure: Failure::Assertion,
         };
-        let open = if best_calls == LONGEST {
-            format!("{open}, and the best has {LONGEST}, the most a sequence may")
+        let open = if best_calls == LONGEST || best_calls == LONGEST_COMPOUND {
+            format!("{open}, and the best has {best_calls}, the most a sequence may")
         } else {
             open
         };
@@ -544,7 +607,7 @@ impl Search {
 }
 
 /// Whether `value` is above `old` by more than this power of two smaller part of it.
-fn rose(old: I256, value: I256) -> bool {
+pub(super) fn rose(old: I256, value: I256) -> bool {
     let rise = value.into_raw().wrapping_sub(old.into_raw());
     value > old && rise > value.unsigned_abs() >> RISE
 }
@@ -571,6 +634,8 @@ mod tests {
             elites: Vec::new(),
             climbs: Moves::default(),
             climbed: 0,
+            compounded: 0,
+            lead: Lead::default(),
             waiting: None,
             seen: 0,
         }

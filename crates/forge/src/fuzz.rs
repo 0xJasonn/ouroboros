@@ -16,6 +16,7 @@
 
 pub(crate) mod climb;
 mod closest;
+mod compound;
 mod descent;
 pub(crate) mod dictionary;
 pub mod domains;
@@ -926,6 +927,33 @@ fn campaign(
                     chimera: options.chimera.as_ref(),
                     solving: solving.as_mut(),
                 },
+                &mut rng,
+                &mut || {
+                    let within = in_time()
+                        && match hub {
+                            Some((hub, _)) => hub.reserve(settings.calls),
+                            None => calls < settings.calls,
+                        };
+                    calls += u64::from(within);
+                    within
+                },
+            );
+            progress::fuzz_calls(spent(calls));
+            continue;
+        }
+        if let Some(search) = &mut search
+            && search.compounds(calls)
+        {
+            // The root, or a state chains start from.
+            let from = pickable
+                .ones()
+                .nth(rng.below(pickable.count_ones(..)))
+                .and_then(|index| tree.state(index))
+                .unwrap_or(State::ROOT);
+            search.compound(
+                (&mut interp, &mut tree),
+                (&context, &senders),
+                (from, &made),
                 &mut rng,
                 &mut || {
                     let within = in_time()

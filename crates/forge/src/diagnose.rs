@@ -70,6 +70,9 @@
 //!     coverage, states it made, the tree's size, the states to pick and the tree's bytes;
 //!     and each state taken out of the states to pick, by why (`picks` or `bytes`), with
 //!     how many states that evicted from the tree.
+//!   - `compound`: a fuzz campaign's search for a block of calls whose gains compound: the
+//!     calls it took, and the calls of the best sequence it found and the value that ends at
+//!     (`0` and `-` for none).
 //!   - `domains-ask`, `domains-request`, `domains-found` and `domains-lookups`: a fuzz
 //!     campaign's input domains (`--domains`). As a request starts, written at once: callee
 //!     and request number. Each request as it ends: callee, request number, the milliseconds in all,

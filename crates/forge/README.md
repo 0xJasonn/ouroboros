@@ -375,10 +375,18 @@ assertion counts as a revert there and doesn't end it.
   with, and each answer is run before it counts. It reaches what no step toward it hints at,
   such as the pair two equations allow. Where steps do lead there, the same time spent on
   more `--calls` found more on the protocols tried.
+- **Compounding.** A fifth of the calls after the first 50,000 look for a block of one or two
+  calls that gains more each round, as rounding in the caller's favour does when it moves the
+  price the next round uses. The amounts are worked out again every round, as the edge of a
+  rounding the call makes (the least or the most with the same quotient), and rounds are
+  compared with each other, not with what the calls before them cost. Those calls are made
+  with the largest amounts that lose nothing, and tried again with others once a block has
+  compounded.
 - **The verdict** is `MAX`, the largest value found with its calls, returned again after a
   fresh deployment and shrunk. It is never proven the largest. More calls are made only for
-  more than a millionth of the value, and a sequence has 200 at most: the verdict says when
-  the best one is that long, as an objective that rises with every call has no largest value.
+  more than a millionth of the value, and a sequence has 200 at most, or 512 if a block
+  compounds: the verdict says when the best one is that long, as an objective that rises with
+  every call has no largest value.
 - With `--repro DIR` the calls become a forge test that fails while they still return that
   much.
 

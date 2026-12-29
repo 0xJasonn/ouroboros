@@ -4264,7 +4264,12 @@ impl<R: Recorder> Interp<'_, R> {
                 Op::Add => bin!(word::add),
                 Op::Mul => bin!(|a: U256, b| a.wrapping_mul(b)),
                 Op::Sub => compare!(Cmp::Sub, |a, b| word::sub(a, b)),
-                Op::Div => bin!(arith::div),
+                Op::Div => bin!(|a, b| {
+                    if R::COMPARE {
+                        self.rec.quotient(a, b);
+                    }
+                    arith::div(a, b)
+                }),
                 Op::SDiv => bin!(arith::sdiv),
                 Op::Mod => bin!(|a, b| {
                     if R::COMPARE {

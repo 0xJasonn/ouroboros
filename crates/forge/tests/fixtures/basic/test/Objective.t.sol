@@ -298,3 +298,59 @@ contract LockTest {
         return lock.paid();
     }
 }
+
+/// Debts kept as shares of a total, a borrower's rounded down: at a price of many units a share
+/// one borrows almost two shares' worth for one. It pays once the price has been taken from two
+/// wei a share to more than an ether, by a part of itself each round, after a loss of all but a
+/// few wei of what the others owe.
+contract Ledger {
+    uint256 constant MOST = 1000 ether;
+
+    uint256 public owed = 3 ether;
+    uint256 public shares = 2 ether;
+    uint256 others = 2 ether;
+    uint256 own;
+    uint256 posted;
+    int256 cash;
+
+    /// Worth what it was before, and what is borrowed needs it.
+    function post(uint256 amount) external {
+        require(posted + amount <= MOST, "holds");
+        posted += amount;
+    }
+
+    function borrow(uint256 amount) external {
+        uint256 part = amount * shares / owed;
+        require(part != 0, "none");
+        own += part;
+        shares += part;
+        owed += amount;
+        cash += int256(amount);
+        require(own * owed / shares <= posted, "health");
+    }
+
+    function repay(uint256 amount, bool forOthers) external {
+        uint256 part = amount * shares / owed;
+        if (forOthers) others -= part;
+        else own -= part;
+        shares -= part;
+        owed -= amount;
+        cash -= int256(amount);
+    }
+
+    function worth() external view returns (int256) {
+        return shares == 0 ? cash : cash - int256((own * owed + shares - 1) / shares);
+    }
+}
+
+contract LedgerTest {
+    Ledger ledger;
+
+    function setUp() public {
+        ledger = new Ledger();
+    }
+
+    function optimize_worth() public view returns (int256) {
+        return ledger.worth();
+    }
+}

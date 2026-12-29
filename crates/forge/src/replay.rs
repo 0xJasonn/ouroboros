@@ -846,7 +846,7 @@ pub(crate) fn run_call<R: Recorder>(
         gas_limit: GAS_LIMIT,
         lists: TxLists::default(),
     };
-    let outcome = interp.transact(&tx);
+    let outcome = interp.transact_free(&tx);
     if let Some(nonce) = nonce {
         interp.set_nonce(call.sender, nonce);
     }

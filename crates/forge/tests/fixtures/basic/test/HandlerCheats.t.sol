@@ -55,6 +55,47 @@ contract QuotedPrice {
     }
 }
 
+contract FeeMover is Cheats {
+    uint256 public raised;
+
+    function raise(uint64 to) external {
+        vm.fee(to);
+    }
+
+    function read() external {
+        if (block.basefee > 5 gwei) raised++;
+    }
+}
+
+/// Fails only after a handler's `vm.fee`, though `setUp` set a base fee too, which no
+/// transaction of a test pays. The constructor's reaches `setUp`.
+contract HandlerFeeTest is Cheats {
+    FeeMover internal mover;
+
+    constructor() {
+        vm.fee(3 gwei);
+    }
+
+    function setUp() public {
+        assert(block.basefee == 3 gwei);
+        mover = new FeeMover();
+        vm.fee(1 gwei);
+    }
+
+    function targetContracts() public view returns (address[] memory targets) {
+        targets = new address[](1);
+        targets[0] = address(mover);
+    }
+
+    function check_the_fee_is_set_ups() public view {
+        assert(block.basefee == 1 gwei);
+    }
+
+    function invariant_never_raised() public view {
+        assert(mover.raised() < 2);
+    }
+}
+
 interface MockVm {
     function mockCall(address callee, bytes calldata data, bytes calldata answer) external;
 }

@@ -2064,6 +2064,13 @@ impl<R: Recorder> Interp<'_, R> {
         self.world.set_nonce_at(id, nonce);
     }
 
+    /// [`Interp::transact`], as forge starts each transaction of a test, which offers nothing
+    /// for its gas: with a base fee of zero, whatever `vm.fee` set, which `BASEFEE` still reads.
+    pub fn transact_free(&mut self, tx: &Tx) -> Outcome {
+        self.block.basefee = U256::ZERO;
+        self.transact(tx)
+    }
+
     /// A transaction, as evm2 runs one: the sender pays for its gas up front and gets back what
     /// it didn't use, and the block's coinbase gets the tip. A halted transaction keeps that
     /// payment and the sender's nonce even when the halt undoes everything else; any other

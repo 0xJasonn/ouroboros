@@ -190,7 +190,7 @@ impl<R: Recorder> Views for TreeViews<'_, '_, R> {
             gas_limit: GAS_LIMIT,
             lists: TxLists::default(),
         };
-        let outcome = self.interp.transact(&tx);
+        let outcome = self.interp.transact_free(&tx);
         self.tree.discard(self.interp);
         match outcome {
             Outcome::Halted(Halt::Return(data)) => Ok(data),

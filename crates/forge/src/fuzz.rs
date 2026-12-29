@@ -499,13 +499,9 @@ pub fn run(artifact: &Artifact, index: &Index, options: &Options, settings: Sett
         })
         .collect();
     // forge calls it once a run has made its `depth` calls. The campaign's sequences have no
-    // set length, so it is checked in each state, as if a run ended there.
+    // set length, so it is checked in each state a call made, as if a run ended there.
     if chimera.is_none() && !invariants.is_empty() {
-        let after = artifact
-            .abi
-            .function("afterInvariant")
-            .into_iter()
-            .flatten();
+        let after = artifact.abi.function(AFTER).into_iter().flatten();
         let after = after.filter(|function| function.inputs.is_empty());
         invariants.extend(after.map(Check::new));
     }
@@ -2351,6 +2347,10 @@ fn check(
         .iter_mut()
         .filter(|inv| inv.open() && inv.target.is_none() && inv.objective.is_none());
     for invariant in open {
+        // No run of forge's ends before its first call.
+        if invariant.function.name == AFTER && tree.loaded() == State::ROOT {
+            continue;
+        }
         let mut check = Call::test(invariant.function.selector().to_vec());
         if let Some((_, sender)) = invariant.property {
             check.sender = sender;
@@ -2522,17 +2522,32 @@ fn calls_of(steps: &[Step], end: &End) -> Vec<Call> {
 fn shrink(steps: &mut Vec<Step>, end: &End, failure: Failure, context: &Context<'_, '_>) {
     let original = steps.clone();
     let mut limit = context.shrink_limit;
+    // A failing target call sets ds-test's flag itself: a trial whose earlier call sets it is
+    // that call's failure. One that `setUp()` set was there in the original too.
+    let set_before = |trial: &[Step], replays: &mut dyn FnMut(&[Step]) -> bool| {
+        matches!((end, failure), (End::Target, Failure::DsTest))
+            && (trial.split_last()).is_some_and(|(_, before)| !before.is_empty() && replays(before))
+    };
+    let after =
+        matches!(end, End::Invariant { name, .. } if name.strip_suffix("()") == Some(AFTER));
+    let same = |trial: &[Step], replays: &mut dyn FnMut(&[Step]) -> bool, shared: bool| {
+        !(after && trial.is_empty()) && replays(trial) && (shared || !set_before(trial, replays))
+    };
     if let Ok(mut replayer) = replay::Replayer::new(context.inputs) {
+        let mut replays = |trial: &[Step]| replayer.replay(&calls_of(trial, end), failure).is_ok();
+        let shared = set_before(steps, &mut replays);
         limit = shrink_with(steps, end, (context, limit), |trial| {
-            replayer.replay(&calls_of(trial, end), failure).is_ok()
+            same(trial, &mut replays, shared)
         });
         if fails(steps, end, failure, context).is_ok() {
             return;
         }
         *steps = original;
     }
+    let mut replays = |trial: &[Step]| fails(trial, end, failure, context).is_ok();
+    let shared = set_before(steps, &mut replays);
     shrink_with(steps, end, (context, limit), |trial| {
-        fails(trial, end, failure, context).is_ok()
+        same(trial, &mut replays, shared)
     });
 }
 
@@ -2931,6 +2946,9 @@ fn shown(steps: &[Step], end: &End, context: &Context<'_, '_>) -> Vec<(String, S
     }
     out
 }
+
+/// What forge calls once an invariant run's calls are made.
+const AFTER: &str = "afterInvariant";
 
 /// The most calls a chain makes, a long chain's longest.
 pub const MAX_CHAIN: usize = 100;

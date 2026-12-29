@@ -5416,6 +5416,17 @@ contract FlagTester {
     }
 
     function invariant_innocent() external pure {}
+
+    uint256 internal level;
+
+    function sets(uint256 to) external {
+        level = to;
+        if (to == 0) fail();
+    }
+
+    function reads() external {
+        if (level > 1000) fail();
+    }
 }
 ",
     )
@@ -5438,6 +5449,10 @@ contract FlagTester {
     ] {
         assert!(stdout.contains(line), "{line}: {stdout}");
     }
+    // `sets(0)` is simpler, but then the flag is its own.
+    let (_, reads) = stdout.split_once("[FAIL] reads()").unwrap();
+    let first = reads.lines().find(|line| line.contains("1) ")).unwrap();
+    assert!(first.contains("FlagTester.sets(1001)"), "{stdout}");
     std::fs::remove_dir_all(&root).unwrap();
 }
 

@@ -344,8 +344,8 @@ How a campaign works:
 
 An invariant fails on an assertion, as in the invariant search: one that reverts with a
 message or a custom error counts as holding, though forge fails it. `afterInvariant()` is
-checked in every state too, as if a run ended there, with a result of its own; forge calls it
-only after `depth` calls.
+checked in every state a call made too, as if a run ended there, with a result of its own;
+forge calls it only after `depth` calls.
 
 `vm.random*` gives a handler values that depend only on the calls before it, so a failure
 replays with the same ones, but forge draws others. A handler can revert to a snapshot it took

@@ -564,6 +564,29 @@ fn an_after_invariant_is_fuzzed_beside_the_invariants() {
     assert!(after.repro.is_some());
 }
 
+/// `afterInvariant()` isn't checked before a call, nor its failure shrunk to none, where one
+/// that needs a call would fail though no run of forge's gets there.
+#[test]
+fn an_after_invariant_fails_only_after_a_call() {
+    let (_, index) = build_fixture("basic", "after_invariant_called");
+    let run = |contract| {
+        let artifact = (index.artifacts().iter())
+            .find(|artifact| artifact.name == contract)
+            .unwrap();
+        let ran = fuzz::run(artifact, &index, &Options::default(), SETTINGS);
+        let after = ran.results.into_iter().next_back().unwrap();
+        assert_eq!(after.signature, "afterInvariant()");
+        after
+    };
+    let called = run("InvAfterInvariantCalledTest");
+    assert!(
+        matches!(called.verdict, Verdict::NoFailure { .. }),
+        "{called:?}"
+    );
+    let never = run("InvAfterInvariantNeverTest");
+    assert_eq!(calls(&never.verdict).len(), 1, "{never:?}");
+}
+
 /// A handler that reverts to a snapshot it took, or draws at random, runs, and its failure
 /// replays with the same draws. One that reverts to an earlier call's snapshot doesn't, and a
 /// warning names it.

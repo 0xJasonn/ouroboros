@@ -290,7 +290,7 @@ impl Search<'_, '_> {
             succeeded: false,
             further: false,
         };
-        let Some(mut look) = self.look(&reached.first, &reached.goal) else {
+        let Some(mut look) = self.look(&reached.first, &reached.goal, None) else {
             return reached;
         };
         let mut passed: Vec<Site> = Vec::new();
@@ -341,7 +341,7 @@ impl Search<'_, '_> {
             }
             let mut first = at.first.clone();
             first.extend(made.clone());
-            let new = self.look(&first, &goal)?;
+            let new = self.look(&first, &goal, Some(look.conds))?;
             if further(&new) {
                 return Some((first, goal, new));
             }
@@ -359,7 +359,7 @@ impl Search<'_, '_> {
                 continue;
             }
             let first = own.sequence();
-            let new = self.look(&first, &at.goal)?;
+            let new = self.look(&first, &at.goal, Some(look.conds))?;
             if further(&new) {
                 return Some((first, at.goal.clone(), new));
             }
@@ -368,8 +368,10 @@ impl Search<'_, '_> {
     }
 
     /// Runs `goal` after `first` from the base and undoes them; `None` once the pursuit or the
-    /// campaign has no calls left for them.
-    fn look(&mut self, first: &[Step], goal: &Step) -> Option<Look> {
+    /// campaign has no calls left for them. What stopped `goal` is looked for only where it
+    /// ran more branches than `least`: a run that got no further is dropped, and tagging one
+    /// takes several times what running it does.
+    fn look(&mut self, first: &[Step], goal: &Step, least: Option<usize>) -> Option<Look> {
         let calls = u64::try_from(first.len()).ok()? + 1;
         if self.made + calls > FUEL || !(self.known.within)(self.made, calls) {
             return None;
@@ -386,10 +388,8 @@ impl Search<'_, '_> {
         // The states made on the way, each undone in turn.
         let mut kept = 0;
         for step in first {
-            self.probe.rec = Origins::new();
-            let (succeeded, waited) = self.call(step);
-            kept += usize::from(waited);
-            if !succeeded {
+            kept += usize::from(self.wait(step));
+            if !self.call(step, Origins::counting()) {
                 self.tree.discard(self.probe);
                 look.broke = true;
                 break;
@@ -398,15 +398,16 @@ impl Search<'_, '_> {
             kept += 1;
         }
         if !look.broke {
-            self.probe.rec = Origins::with_formulas();
-            let (succeeded, waited) = self.call(goal);
-            kept += usize::from(waited);
+            kept += usize::from(self.wait(goal));
+            look.succeeded = self.call(goal, Origins::counting());
+            look.conds = self.probe.rec.branches();
             // Back to the state the call ran from, which its fixes are for.
             self.tree.discard(self.probe);
-            let origins = std::mem::take(&mut self.probe.rec);
-            look.succeeded = succeeded;
-            look.conds = origins.conds.len();
-            if !succeeded {
+            if !look.succeeded && least.is_none_or(|least| look.conds > least) {
+                self.call(goal, Origins::with_formulas());
+                self.tree.discard(self.probe);
+                let origins = std::mem::take(&mut self.probe.rec);
+                debug_assert_eq!(origins.branches(), look.conds, "both runs of a call");
                 (look.site, look.fixes) = self.stop(&origins, goal);
             }
         }
@@ -416,17 +417,23 @@ impl Search<'_, '_> {
         Some(look)
     }
 
-    /// Makes `step`'s call, its wait first as a state of its own: whether it succeeded, and
-    /// whether it waited.
-    fn call(&mut self, step: &Step) -> (bool, bool) {
-        let mut call = step.call.clone();
-        let (time, blocks) = std::mem::take(&mut call.delay);
+    /// Waits what `step` does before its call, as a state of its own: whether it does.
+    fn wait(&mut self, step: &Step) -> bool {
+        let (time, blocks) = step.call.delay;
         let waits = !(time.is_zero() && blocks.is_zero());
         if waits {
             self.tree.wait(self.probe, time, blocks);
         }
+        waits
+    }
+
+    /// Makes `step`'s call, without its wait, into `rec`: whether it succeeded.
+    fn call(&mut self, step: &Step, rec: Origins) -> bool {
+        self.probe.rec = rec;
+        let mut call = step.call.clone();
+        call.delay = Default::default();
         let outcome = replay::run_call(self.probe, &call);
-        (outcome.as_ref().is_ok_and(replay::succeeded), waits)
+        outcome.as_ref().is_ok_and(replay::succeeded)
     }
 
     /// The last branch of `goal` something known decided, and what may turn it and the few
@@ -844,7 +851,7 @@ mod tests {
         };
         // Slot 0 is then 500 more than the time, which the wait made 1,010.
         let first = [step(1, 500, 10)];
-        let look = search.look(&first, &step(2, 5, 20)).unwrap();
+        let look = search.look(&first, &step(2, 5, 20), None).unwrap();
         assert!(!look.succeeded && !look.broke && look.site.is_some());
         let aimed: Vec<Vec<U256>> = look
             .fixes
@@ -855,11 +862,45 @@ mod tests {
             })
             .collect();
         assert_eq!(aimed.first(), Some(&vec![word(1510)]), "{aimed:?}");
-        assert!(search.look(&first, &step(2, 1510, 20)).unwrap().succeeded);
+        assert!(
+            search
+                .look(&first, &step(2, 1510, 20), None)
+                .unwrap()
+                .succeeded
+        );
         // A call before it that reverts is told apart.
-        let look = search.look(&[step(3, 0, 0)], &step(2, 5, 0)).unwrap();
+        let look = search.look(&[step(3, 0, 0)], &step(2, 5, 0), None).unwrap();
         assert!(look.broke && look.fixes.is_empty());
         assert_eq!(search.made, 6);
+        assert_eq!((tree.len(), tree.loaded()), (1, State::ROOT));
+        assert_eq!(probe.block.timestamp, word(1000));
+    }
+
+    /// What stops a call is looked for only where it ran more branches than it must.
+    #[test]
+    fn a_run_that_got_no_further_is_not_looked_into() {
+        let (interp, mut tree) = target();
+        let (mut probe, _) = interp.with_recorder(Origins::new());
+        let (writers, keys) = (Writers::default(), Keys::default());
+        let known = known((&writers, &keys), &|_, _| true);
+        let mut search = Search {
+            probe: &mut probe,
+            tree: &mut tree,
+            known: &known,
+            base: State::ROOT,
+            made: 0,
+        };
+        let goal = step(2, 5, 20);
+        let conds = search.look(&[], &goal, None).unwrap().conds;
+        assert!(conds > 0);
+        let further = search.look(&[], &goal, Some(conds - 1)).unwrap();
+        assert!(further.site.is_some() && !further.fixes.is_empty());
+        let same = search.look(&[], &goal, Some(conds)).unwrap();
+        assert!(same.site.is_none() && same.fixes.is_empty());
+        assert_eq!(
+            (same.conds, same.succeeded, same.broke),
+            (conds, false, false)
+        );
         assert_eq!((tree.len(), tree.loaded()), (1, State::ROOT));
         assert_eq!(probe.block.timestamp, word(1000));
     }
@@ -887,7 +928,7 @@ mod tests {
                 base: State::ROOT,
                 made: 0,
             };
-            let look = search.look(&[], &step(2, 5, 0)).unwrap();
+            let look = search.look(&[], &step(2, 5, 0), None).unwrap();
             assert_eq!(look.site.is_some(), sent.is_some(), "{most}");
             let values: Vec<U256> = look
                 .fixes
@@ -927,7 +968,7 @@ mod tests {
             base: State::ROOT,
             made: 0,
         };
-        let look = search.look(&[step(1, 7, 0)], &step(2, 5, 0)).unwrap();
+        let look = search.look(&[step(1, 7, 0)], &step(2, 5, 0), None).unwrap();
         let first: Vec<Vec<U256>> = look
             .fixes
             .iter()
@@ -994,7 +1035,7 @@ mod tests {
                 made: 0,
             };
             let before = vec![deposit.clone(); first];
-            let look = search.look(&before, &step(2, 5, 0)).unwrap();
+            let look = search.look(&before, &step(2, 5, 0), None).unwrap();
             let amounts: Vec<U256> = look
                 .fixes
                 .iter()
@@ -1012,7 +1053,7 @@ mod tests {
                 } else {
                     paid(missing)
                 });
-                assert!(search.look(&all, &step(2, 5, 0)).unwrap().succeeded);
+                assert!(search.look(&all, &step(2, 5, 0), None).unwrap().succeeded);
             }
         }
     }

@@ -395,6 +395,11 @@ pub trait Recorder {
     /// Whether [`Recorder::step`] is called. It runs every frame in the careful loop, so it
     /// is for reruns, never a campaign.
     const STEP: bool = false;
+    /// Whether a recorder with [`Recorder::STEP`] sees this run's steps: one that doesn't has
+    /// its frames run in the fast loop, at a campaign's speed.
+    fn steps(&self) -> bool {
+        Self::STEP
+    }
     /// An instruction about to run, after its gas and stack checks: a fused `PUSH` and jump
     /// come as two, the jump with the stack from before the push.
     fn step(&mut self, _: &Executing<'_>) {}

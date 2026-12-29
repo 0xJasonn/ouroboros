@@ -146,6 +146,10 @@ struct Formulas {
 }
 
 pub struct Origins {
+    /// Whether the run is only counted ([`Origins::counting`]).
+    counting: bool,
+    /// The `JUMPI`s a counted run ran.
+    counted: usize,
     /// What arithmetic and comparisons were of, for [`Origins::with_formulas`] alone.
     formulas: Option<Formulas>,
     nodes: Vec<Node>,
@@ -178,6 +182,8 @@ impl Default for Origins {
 impl Origins {
     pub fn new() -> Self {
         Self {
+            counting: false,
+            counted: 0,
             formulas: None,
             nodes: vec![Node::Unknown, Node::Const],
             frames: Vec::new(),
@@ -199,6 +205,24 @@ impl Origins {
         Self {
             formulas: Some(Formulas::default()),
             ..Self::new()
+        }
+    }
+
+    /// A recorder that only counts the `JUMPI`s run ([`Origins::branches`]), in the fast loop:
+    /// for a caller that first asks whether a run is worth tagging.
+    pub fn counting() -> Self {
+        Self {
+            counting: true,
+            ..Self::new()
+        }
+    }
+
+    /// How many `JUMPI`s the run ran.
+    pub fn branches(&self) -> usize {
+        if self.counting {
+            self.counted
+        } else {
+            self.conds.len()
         }
     }
 
@@ -827,7 +851,15 @@ impl Recorder for Origins {
     const COMPARE: bool = false;
     const STEP: bool = true;
 
+    fn steps(&self) -> bool {
+        !self.counting
+    }
+
     fn branch(&mut self, _: Address, pc: u32, taken: bool) {
+        if self.counting {
+            self.counted += 1;
+            return;
+        }
         if let Some((code, at, cond)) = self.pending.take()
             && at == pc
         {
@@ -845,12 +877,17 @@ impl Recorder for Origins {
     fn hash(&mut self, _: Address, _: &[u8], _: U256) {}
 
     fn enter(&mut self, code_address: Address) {
+        if self.counting {
+            return;
+        }
         self.entered.insert(code_address);
         self.start();
     }
 
     fn enter_init(&mut self, _: Address) {
-        self.start();
+        if !self.counting {
+            self.start();
+        }
     }
 
     fn exit(&mut self, _: bool) {

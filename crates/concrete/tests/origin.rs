@@ -53,6 +53,7 @@ const CALL: u8 = 0xf1;
 const RETURN: u8 = 0xf3;
 const DELEGATECALL: u8 = 0xf4;
 const STATICCALL: u8 = 0xfa;
+const REVERT: u8 = 0xfd;
 
 #[derive(Clone, Copy)]
 enum Item {
@@ -530,4 +531,30 @@ fn a_balance_is_an_operation_on_its_account() {
         assert_eq!((made.op, made.values.0), (BALANCE, word(account)));
         assert_eq!(origins.node(made.operands.0), node);
     }
+}
+
+/// A counted run counts the branches a tagged one records, those of the frames it calls and of
+/// one that reverts among them, and tags nothing.
+#[test]
+fn a_counted_run_counts_what_a_tagged_one_records() {
+    // B branches on its slot 5, and then reverts; A calls it and branches twice.
+    let b = assemble(&[
+        Push(5),
+        Op(SLOAD),
+        PushLabel(0),
+        Op(JUMPI),
+        Label(0),
+        Op(PUSH0),
+        Op(PUSH0),
+        Op(REVERT),
+    ]);
+    let mut items = call(B).to_vec();
+    items.extend([PushLabel(1), Op(JUMPI), Label(1), Push(4), Op(CALLDATALOAD)]);
+    let a = branch_on(&items);
+    let tagged = run(&a, &b, 7, 1);
+    assert_eq!((tagged.branches(), tagged.conds.len()), (3, 3));
+    let counted = run_with(Origins::counting(), &a, &b, 7, 1);
+    assert_eq!(counted.branches(), 3);
+    assert_eq!(counted.conds, []);
+    assert_eq!(counted.entered.len(), 0);
 }

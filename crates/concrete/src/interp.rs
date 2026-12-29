@@ -2288,7 +2288,7 @@ impl<R: Recorder> Interp<'_, R> {
             };
             let exit = if let Some(data) = self.hook_reverted.take() {
                 Exit::Halt(Halt::Revert(data))
-            } else if R::STEP || self.carried.hooks.any() {
+            } else if R::STEP && self.rec.steps() || self.carried.hooks.any() {
                 // A frame stops only at the start of a section, so either loop can go on.
                 self.run::<true>(frame)
             } else {
@@ -4082,7 +4082,7 @@ impl<R: Recorder> Interp<'_, R> {
                 // Code the careful loop has now run enough of to pay for its translation: on
                 // at the target in the fast loop, unless every instruction must be stepped.
                 if CAREFUL
-                    && !R::STEP
+                    && !(R::STEP && self.rec.steps())
                     && !self.carried.hooks.any()
                     && code.careful_jump(self.config.translate_after)
                 {
@@ -4239,7 +4239,7 @@ impl<R: Recorder> Interp<'_, R> {
                     }
                 }
                 gas -= cost;
-                if R::STEP {
+                if R::STEP && self.rec.steps() {
                     let pc = code.pcs.get(i).copied().unwrap_or(NONE);
                     let mut at = Executing {
                         address: frame.address,

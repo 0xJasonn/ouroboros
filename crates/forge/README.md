@@ -351,8 +351,10 @@ A `--repro` file's test creates the test contract in its own place, so the contr
 address, bytecode, deployer and first block it had in the run, and calls its `setUp()`. Where
 that wouldn't fail under forge's `isolate`, which raises an account's nonce with each call it
 makes, the test inherits the test contract instead, and forge calls `setUp()`. Each is
-replayed before it is written; if neither fails, the file and the output say that it may
-pass. The test then makes the counterexample's calls, with their senders, values, waits and calldata, and
+replayed as forge runs it before it is written; if neither fails, the file and the output say
+that it may pass. That happens when the bug needs calls to be transactions of their own, such
+as an account gone after it selfdestructs. A panic that a caller catches fails no forge test
+either. The test then makes the counterexample's calls, with their senders, values, waits and calldata, and
 ends as the counterexample did:
 
 ```sh

@@ -2,11 +2,13 @@
 //! makes the counterexample's calls and ends as it does. `forge test` failing that test is
 //! the bug reproduced outside ouroboros.
 //!
-//! forge's `isolate` runs what a call it makes itself calls as transactions of their own, each
-//! raising its sender's nonce, but not what a call in a test does. So a repro can't always run
-//! as the counterexample did: a contract the test contract creates after a call then gets
-//! another address. Each [`Form`] is replayed as forge would run it, and the first that fails
-//! is written, or the repro says that none does.
+//! forge runs a repro as one test, which a counterexample's calls aren't, so a repro can't
+//! always run as the counterexample did. forge's `isolate` runs what a call it makes itself
+//! calls as transactions of their own, each raising its sender's nonce, but not what a call in
+//! a test does: a contract the test contract creates after a call then gets another address.
+//! An account that selfdestructs stays until the test ends, and `vm.roll` fills the EIP-2935
+//! block history, which a fuzzer's wait doesn't. Each [`Form`] is replayed as forge would run
+//! it, and the first that fails is written, or the repro says that none does.
 //!
 //! In [`Form::Deploys`] the test runs on the test contract itself, its own bytecode at its own address, since
 //! addresses it derives from bytecode, its own included, depend on both. forge deploys the
@@ -82,6 +84,12 @@ pub enum Ending {
 }
 
 impl Repro {
+    /// Whether `forge test` fails the repro, as far as replaying it as forge would run it
+    /// tells. A caught panic fails a fuzzer's run but no test.
+    pub fn fails_in_forge(&self) -> bool {
+        self.form.is_some() && !matches!(self.failure, Failure::NestedPanic(_))
+    }
+
     /// The lines that wait and send `call`, the counterexample's at `index`, under the kind of
     /// prank it makes itself, with what it returns bound to `results`.
     fn send(&self, index: usize, call: &Call, results: &str) -> String {
@@ -131,8 +139,14 @@ const BUBBLE: &str = "        if (!ok) {
 
 /// How a repro that fails in neither [`Form`] ends its first line.
 const UNFAITHFUL: &str = "which this test may not
-// reproduce: forge's `isolate` raises an account's nonce with each call it makes, but not in a
-// call a test makes, so a contract created after such a call has another address here.";
+// reproduce, as forge runs it as one test. A contract created after a call can have another
+// address: forge's `isolate` raises an account's nonce with each call it makes, but not in a
+// call a test makes. An account that selfdestructs stays until the test ends, and `vm.roll`
+// fills the EIP-2935 block history, which a fuzzer's wait doesn't.";
+
+/// What the first lines say of a repro whose failure is a caught panic.
+const CAUGHT: &str = "which passes in
+// `forge test`: a panic that a caller catches fails a fuzzer's run but no test.";
 
 /// The lines that give accounts what they hold before `setUp()`, by the cheatcodes `vm`.
 fn deals(vm: &str, repro: &Repro) -> String {
@@ -191,7 +205,9 @@ pub fn forge_test(
     let name = format!("Repro_{contract}_{function}");
     let mut out = String::new();
     let _ = writeln!(out, "// SPDX-License-Identifier: UNLICENSED");
-    let ends = if repro.form.is_some() {
+    let ends = if matches!(repro.failure, Failure::NestedPanic(_)) {
+        CAUGHT
+    } else if repro.form.is_some() {
         "which `forge test` fails."
     } else {
         UNFAITHFUL

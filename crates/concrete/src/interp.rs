@@ -2091,6 +2091,9 @@ impl<R: Recorder> Interp<'_, R> {
             }
             None => outcome,
         };
+        if self.config.one_test {
+            self.world.spare_destroyed();
+        }
         let delete = !self.gas().empty_is_absent;
         self.world.commit(&self.empty, delete);
         outcome

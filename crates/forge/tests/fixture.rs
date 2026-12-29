@@ -9729,6 +9729,83 @@ fn a_repro_reaches_what_an_isolated_set_up_creates_or_says_it_may_not() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// A repro runs as one forge test, where an account that selfdestructs keeps its code, waiting
+/// fills the block history, and a caught panic fails nothing: each repro says it may pass, and
+/// does. One that waits with nothing reading the history still fails.
+#[test]
+fn a_repro_that_needs_calls_to_be_transactions_says_it_may_pass() {
+    let fixture = Path::new(FORGE).join("tests/fixtures/basic");
+    let root = tmp_dir().join("fuzz_cli_repro_one_test");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("test")).unwrap();
+    for file in [
+        "foundry.toml",
+        "test/Cheats.sol",
+        "test/SelfDestruct.t.sol",
+        "test/InvariantDelays.t.sol",
+        "test/Invariant.t.sol",
+    ] {
+        std::fs::copy(fixture.join(file), root.join(file)).unwrap();
+    }
+    let output = binary()
+        .arg("fuzz")
+        .args(["--no-status", "--calls", "2000", "--seed", "1"])
+        .args([
+            "--match-test",
+            "the_last_has_code|the_history_fills|blocks_stay|invariant_true$",
+        ])
+        .arg("--root")
+        .arg(&root)
+        .arg("--repro")
+        .arg("test/repro")
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let output = Command::new("forge")
+        .args(["test", "--match-path", "test/repro/*"])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    let ran = String::from_utf8_lossy(&output.stdout).into_owned();
+    for (repro, passes, why) in [
+        (
+            "SelfDestructInvariantTest_invariant_the_last_has_code",
+            true,
+            "which this test may not",
+        ),
+        (
+            "InvariantDelaysTest_invariant_the_history_fills_with_the_blocks",
+            true,
+            "which this test may not",
+        ),
+        (
+            "InvHandlerCaughtAssertTest_invariant_true",
+            true,
+            "a panic that a caller catches",
+        ),
+        (
+            "InvariantDelaysTest_invariant_blocks_stay",
+            false,
+            "which `forge test` fails.",
+        ),
+    ] {
+        let line = stdout
+            .lines()
+            .find(|line| line.contains(repro))
+            .unwrap_or_else(|| panic!("no {repro} in {stdout}"));
+        assert_eq!(line.ends_with("see its first lines)"), passes, "{line}");
+        let text =
+            std::fs::read_to_string(root.join(format!("test/repro/Repro_{repro}.t.sol"))).unwrap();
+        assert!(text.contains(why), "{text}");
+        let (_, suite) = ran
+            .split_once(&format!(":Repro_{repro}\n"))
+            .unwrap_or_else(|| panic!("no {repro} in {ran}"));
+        assert_eq!(suite.starts_with("[PASS]"), passes, "{repro}: {suite}");
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// Morpho's market gate, a hash of the whole struct a call takes, symbolically: `borrow`
 /// takes the struct setUp created a market with, a preimage setUp's concrete hash recorded,
 /// and after a `create` the struct it took, the two hashes equal by their inputs.

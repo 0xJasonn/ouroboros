@@ -173,6 +173,7 @@ fn ours(code: &[u8], callee: &[u8], tx: &Tx) -> Option<Ended> {
         cheatcodes: false,
         tx_gas_cap: true,
         isolate: false,
+        one_test: false,
         semantics: Semantics::Forge,
         // The fast loop from the first run, so these compare its translation.
         translate_after: 0,

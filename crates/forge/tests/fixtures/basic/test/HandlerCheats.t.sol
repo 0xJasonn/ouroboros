@@ -181,6 +181,7 @@ contract HandlerRandomTest {
 interface SimVm {
     function snapshotState() external returns (uint256);
     function revertToState(uint256 id) external returns (bool);
+    function deleteStateSnapshot(uint256 id) external returns (bool);
     function randomUint(uint256 min, uint256 max) external returns (uint256);
     function randomBytes(uint256 length) external view returns (bytes memory);
 }
@@ -219,5 +220,35 @@ contract HandlerMockTest {
 
     function invariant_price_stays() public view {
         assert(mover.last() < 2);
+    }
+}
+
+contract Deleter is Cheats {
+    uint256 internal immutable taken = SimVm(address(vm)).snapshotState();
+    bool public missing;
+    bool internal done;
+
+    function discard() external {
+        if (done) return;
+        done = true;
+        missing = !SimVm(address(vm)).deleteStateSnapshot(taken);
+    }
+}
+
+/// Holds: `setUp`'s snapshot is there to delete, though the fuzzer doesn't keep it.
+contract HandlerDeletesSnapshotTest {
+    Deleter internal deleter;
+
+    function setUp() public {
+        deleter = new Deleter();
+    }
+
+    function targetContracts() public view returns (address[] memory targets) {
+        targets = new address[](1);
+        targets[0] = address(deleter);
+    }
+
+    function invariant_was_there() public view {
+        assert(!deleter.missing());
     }
 }

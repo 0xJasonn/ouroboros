@@ -603,6 +603,22 @@ fn a_handler_takes_snapshots_and_draws_at_random() {
         "{range:?}"
     );
     assert!(ran.warnings.is_empty(), "{:?}", ran.warnings);
+    // Deleting a snapshot an earlier transaction took would be `false` here and isn't in forge.
+    let ran = run("HandlerDeletesSnapshotTest");
+    let [there] = &ran.results[..] else {
+        panic!("{:?}", ran.results);
+    };
+    assert!(
+        matches!(there.verdict, Verdict::NoFailure { .. }),
+        "{there:?}"
+    );
+    let [warning] = &ran.warnings[..] else {
+        panic!("{:?}", ran.warnings);
+    };
+    assert!(
+        warning.contains("vm.deleteStateSnapshot(uint256)"),
+        "{warning}"
+    );
 }
 
 /// An objective's campaign climbs from a sequence it finds to its best amounts and repeats:

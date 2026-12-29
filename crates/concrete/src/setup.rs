@@ -165,7 +165,7 @@ pub fn deploy<R: Recorder>(
             }
         }
     }
-    let outcome = interp.transact(&tx(SENDER, To::Create, deployment.initcode.to_vec()));
+    let outcome = interp.transact_free(&tx(SENDER, To::Create, deployment.initcode.to_vec()));
     if !succeeded(&outcome) {
         return Err(SetUpError::Deployment(outcome));
     }

@@ -9,7 +9,7 @@
 
 use alloy_primitives::{Address, U256, address, hex};
 use ouroboros_concrete::setup::{Deployment, SetUpError, genesis, set_up};
-use ouroboros_concrete::{Config, Halt, Interp, Outcome, Unsupported};
+use ouroboros_concrete::{Config, Halt, Interp, Outcome, Semantics, To, Tx, TxLists, Unsupported};
 use ouroboros_evm::HISTORY;
 use ouroboros_evm::forge_env::{
     CHEATCODES, CREATE2_DEPLOYER, INITIAL_BALANCE, LIBRARY_DEPLOYER, SENDER, StartBlock,
@@ -263,4 +263,59 @@ fn a_set_up_calling_a_cheat_not_answered_names_its_selector() {
         (what, address),
         (Unsupported::Cheatcode(hex!("89160467")), TEST_CONTRACT)
     );
+}
+
+/// `vm.fee(7)`, then STOP.
+fn sets_the_fee() -> Vec<u8> {
+    // PUSH4 fee(uint256) PUSH1 0xe0 SHL PUSH0 MSTORE PUSH1 7 PUSH1 4 MSTORE, then
+    // CALL(GAS, cheats, 0, 0, 36, 0, 0)
+    let mut code = hex!("6339b37ab060e01b5f5260076004525f5f60245f5f73").to_vec();
+    code.extend_from_slice(CHEATCODES.as_slice());
+    code.extend(hex!("5af100"));
+    code
+}
+
+/// No transaction pays a base fee that a contract installed before the test contract set.
+#[test]
+fn a_test_contract_deploys_after_an_install_that_set_the_fee() {
+    let installs = [(LIBRARY, sets_the_fee())];
+    let initcode = initcode(&RUNTIME);
+    let interp = run(&Deployment {
+        chimera: true,
+        installs: &installs,
+        deployer: DEPLOYER,
+        ..deployment(&initcode, &[])
+    })
+    .unwrap();
+    assert_eq!(interp.block.basefee, U256::from(7u8));
+}
+
+/// The block keeps `setUp`'s base fee between transactions, where the fuzzer hands it to the
+/// engine, so its workers see the fee too.
+#[test]
+fn the_block_keeps_the_fee_between_transactions() {
+    // With calldata of over 4 bytes it stops at once.
+    let mut runtime = hex!("60043611600057").to_vec();
+    runtime.extend(sets_the_fee());
+    runtime[5] = u8::try_from(runtime.len()).unwrap();
+    runtime.extend(hex!("5b00"));
+    let initcode = initcode(&runtime);
+    let config = Config {
+        cheatcodes: true,
+        semantics: Semantics::Engine,
+        ..Config::default()
+    };
+    let mut interp = set_up(&deployment(&initcode, &[]), config, ()).unwrap();
+    let outcome = interp.transact_free(&Tx {
+        to: To::Call(TEST_CONTRACT),
+        input: vec![0; 5],
+        caller: SENDER,
+        origin: SENDER,
+        value: U256::ZERO,
+        gas_price: U256::ZERO,
+        gas_limit: 1_000_000,
+        lists: TxLists::default(),
+    });
+    assert_eq!(outcome, Outcome::Halted(Halt::Stop));
+    assert_eq!(interp.block.basefee, U256::from(7u8));
 }

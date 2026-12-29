@@ -1070,6 +1070,13 @@ impl<R: Recorder> Interp<'_, R> {
                     }
                     StateSnapshot::Delete => {
                         let deleted = id.is_some_and(|id| self.release(id));
+                        // Taken in an earlier transaction of a campaign, or deleted already.
+                        if !deleted
+                            && campaign
+                            && id.is_some_and(|id| id < self.carried.next_snapshot)
+                        {
+                            return Err(unsupported());
+                        }
                         returns(U256::from(u8::from(deleted)))
                     }
                     StateSnapshot::DeleteAll => {
@@ -2099,10 +2106,13 @@ impl<R: Recorder> Interp<'_, R> {
     }
 
     /// [`Interp::transact`], as forge starts each transaction of a test, which offers nothing
-    /// for its gas: with a base fee of zero, whatever `vm.fee` set, which `BASEFEE` still reads.
+    /// for its gas: with a base fee of zero, whatever `vm.fee` set, which `BASEFEE` still reads
+    /// and the block has again between transactions.
     pub fn transact_free(&mut self, tx: &Tx) -> Outcome {
         self.block.basefee = U256::ZERO;
-        self.transact(tx)
+        let outcome = self.transact(tx);
+        self.block.basefee = self.carried.basefee_override.unwrap_or(U256::ZERO);
+        outcome
     }
 
     /// A transaction, as evm2 runs one: the sender pays for its gas up front and gets back what

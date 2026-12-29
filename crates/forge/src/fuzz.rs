@@ -94,7 +94,7 @@ pub struct Settings {
     /// call further (`unblock`) makes those besides.
     pub max_chain: usize,
     /// How long the campaign's calls may run, as Echidna's `timeout`: no call starts once
-    /// it has passed.
+    /// it has passed, and shrinking ends soon after.
     pub timeout: Option<Duration>,
     /// The most bytes the tree of states may hold ([`Tree::bytes`]): past it, the weakest
     /// state that is a leaf leaves the states to pick and the tree, as Agamotto bounds its
@@ -416,6 +416,9 @@ struct Context<'c, 'a> {
     /// What draws take, which grows as calls show new words.
     domain: Domain,
     shrink_limit: u64,
+    /// When shrinking ends, with [`Settings::timeout`]: a tenth of it after the last call, for
+    /// a failure found just before then.
+    shrink_by: Option<Instant>,
 }
 
 /// Whether `artifact` has code to deploy, linked or not, and an invariant or an objective that
@@ -848,11 +851,15 @@ fn campaign(
     // call `closest` keeps reverted.
     let mut kept = kept::Kept::new(runner::corpus::enabled(), runner::coverage::enabled());
     let worker = hub.map(|(_, worker)| worker);
+    let started = Instant::now();
     let mut context = Context {
         inputs: &inputs,
         callees: &callees,
         domain,
         shrink_limit: settings.shrink_limit,
+        shrink_by: settings
+            .timeout
+            .map(|limit| started + limit + limit / SHRINK_TIME),
     };
     check(&mut interp, &tree, invariants, &made, (&context, 0));
     // An objective has its campaign to itself.
@@ -900,7 +907,7 @@ fn campaign(
     let open = |invariants: &[Check<'_>]| invariants.iter().any(Check::open);
     // Every worker's calls count against the budget.
     let spent = |calls: u64| hub.map_or(calls, |(hub, _)| hub.calls());
-    let deadline = settings.timeout.map(|limit| Instant::now() + limit);
+    let deadline = settings.timeout.map(|limit| started + limit);
     let in_time = || deadline.is_none_or(|deadline| Instant::now() < deadline);
     progress::fuzz_started(invariants.len(), settings.calls);
     // This worker's calls that reverted, for the status line's rate.
@@ -2499,11 +2506,13 @@ fn calls_of(steps: &[Step], end: &End) -> Vec<Call> {
 
 /// Shrinks `steps` while they still fail as `failure`, within the context's replays, each
 /// after one deployment ([`replay::Replayer`]). A result that a replay after a deployment of
-/// its own doesn't confirm, as the counterexample's own was, is shrunk again that way.
+/// its own doesn't confirm, as the counterexample's own was, is shrunk again that way, within
+/// the replays left.
 fn shrink(steps: &mut Vec<Step>, end: &End, failure: Failure, context: &Context<'_, '_>) {
     let original = steps.clone();
+    let mut limit = context.shrink_limit;
     if let Ok(mut replayer) = replay::Replayer::new(context.inputs) {
-        shrink_with(steps, end, (context, context.shrink_limit), |trial| {
+        limit = shrink_with(steps, end, (context, limit), |trial| {
             replayer.replay(&calls_of(trial, end), failure).is_ok()
         });
         if fails(steps, end, failure, context).is_ok() {
@@ -2511,7 +2520,7 @@ fn shrink(steps: &mut Vec<Step>, end: &End, failure: Failure, context: &Context<
         }
         *steps = original;
     }
-    shrink_with(steps, end, (context, context.shrink_limit), |trial| {
+    shrink_with(steps, end, (context, limit), |trial| {
         fails(trial, end, failure, context).is_ok()
     });
 }
@@ -2519,21 +2528,23 @@ fn shrink(steps: &mut Vec<Step>, end: &End, failure: Failure, context: &Context<
 /// Shrinks `steps` while `fails` holds of them, within `limit` replays: drops the
 /// calls it can ([`drop_steps`]; a failing target call stays last), simplifies each call's
 /// arguments, value and wait, lowers its numbers ([`minimize_numbers`]) and gives calls one
-/// sender where it can ([`unify_senders`]), until a round changes nothing or no replay is
-/// left. A sequence of calls tried once is never replayed again.
+/// sender where it can ([`unify_senders`]), until a round changes nothing, or no replay or no
+/// time ([`Context::shrink_by`]) is left. A sequence of calls tried once is never replayed
+/// again. Gives the replays left.
 fn shrink_with(
     steps: &mut Vec<Step>,
     end: &End,
     (context, limit): (&Context<'_, '_>, u64),
     mut fails: impl FnMut(&[Step]) -> bool,
-) {
-    let mut trials = Trials::new(limit);
+) -> u64 {
+    let mut trials = Trials::new(limit, context.shrink_by);
     let mut still_fails = |trial: &[Step]| trials.fails(trial, &mut fails);
     let droppable = |steps: &[Step]| match end {
         End::Invariant { .. } => steps.len(),
         End::Target => steps.len().saturating_sub(1),
     };
     while shrink_round(steps, droppable, context, &mut still_fails) == Some(true) {}
+    trials.left
 }
 
 /// One round of [`shrink_with`]'s passes. Whether it changed any step; `None` once
@@ -2603,13 +2614,15 @@ fn unify_senders(
 /// which [`shrink`]'s last replay catches.
 struct Trials {
     left: u64,
+    by: Option<Instant>,
     seen: FxHashMap<u64, bool>,
 }
 
 impl Trials {
-    fn new(left: u64) -> Self {
+    fn new(left: u64, by: Option<Instant>) -> Self {
         Self {
             left,
+            by,
             seen: FxHashMap::default(),
         }
     }
@@ -2626,6 +2639,9 @@ impl Trials {
         let key = hasher.finish();
         if let Some(&failed) = self.seen.get(&key) {
             return Some(failed);
+        }
+        if self.by.is_some_and(|by| Instant::now() >= by) {
+            return None;
         }
         self.left = fewer;
         let failed = fails(trial);
@@ -3025,6 +3041,9 @@ pub(crate) const SYMBOLIC_BUDGET: Budget = Budget {
     time: Duration::from_secs(2),
     query_time: Duration::from_secs(1),
 };
+
+/// How many times as long as shrinking may go on past it [`Settings::timeout`] is.
+const SHRINK_TIME: u32 = 10;
 
 /// How many calls at least between two lineups of the closest calls ([`closest`]).
 const REFRESH_CALLS: u64 = 512;
@@ -3668,7 +3687,7 @@ mod tests {
 
     #[test]
     fn a_sequence_tried_once_is_never_replayed_again() {
-        let mut trials = Trials::new(3);
+        let mut trials = Trials::new(3, None);
         let mut replays = 0;
         let mut fails = |trial: &[Step]| {
             replays += 1;
@@ -3684,11 +3703,17 @@ mod tests {
 
     #[test]
     fn no_replay_left_gives_no_answer() {
-        let mut trials = Trials::new(1);
+        let mut trials = Trials::new(1, None);
         let one = [waiting((1, 0))];
         assert_eq!(trials.fails(&one, &mut |_| true), Some(true));
         assert_eq!(trials.fails(&one, &mut |_| unreachable!()), None);
-        assert_eq!(Trials::new(0).fails(&one, &mut |_| unreachable!()), None);
+        assert_eq!(
+            Trials::new(0, None).fails(&one, &mut |_| unreachable!()),
+            None
+        );
+        // Nor once its time is up.
+        let mut late = Trials::new(1, Some(Instant::now()));
+        assert_eq!(late.fails(&one, &mut |_| unreachable!()), None);
     }
 
     /// Each pass ends at the first trial without an answer, and keeps what it did before it.

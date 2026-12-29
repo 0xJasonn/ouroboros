@@ -1,4 +1,4 @@
-//! A run's path ids (`cfg-design.md`, "A run's path id", option a): the [`Record`] of a run
+//! A run's path ids: the [`Record`] of a run
 //! walked over each frame's contextual graph after the run.
 //!
 //! A frame starts in the graph from block 0, which follows the dispatcher until the run

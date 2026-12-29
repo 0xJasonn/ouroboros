@@ -1,6 +1,4 @@
-//! Targets, relevant branches, and the numbering pruned to them
-//! (`cfg-design.md`, "Targets and relevant branches" and "Numbering over relevant branches
-//! only").
+//! Targets, relevant branches, and the numbering pruned to them.
 //!
 //! A target is a node whose block changes state another frame can see: `SSTORE`,
 //! `TSTORE`, a call, `CREATE`, `CREATE2` or `SELFDESTRUCT`. A branch (a node with two

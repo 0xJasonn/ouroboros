@@ -202,8 +202,9 @@ function check_withdraw_never_exceeds_balance(address user, uint256 amount) exte
 
 Invariants use forge's harness:
 
-- `targetContract`, `targetSelector`, `targetSender`, `targetInterface`, `targetArtifact`
-  and their `exclude*` forms;
+- `targetContract`, `targetSelector`, `targetSender` and their `exclude*` forms
+  (`targetInterface`, `targetArtifact`, `targetArtifactSelector` and `excludeArtifact` aren't
+  supported: a test contract that uses one is an `ERROR`);
 - `setUp()` runs once.
 
 The search is breadth-first. From each kept state it explores one symbolic call of every

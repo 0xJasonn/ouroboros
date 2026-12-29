@@ -1,9 +1,9 @@
-//! The words a campaign's draws favour (`fuzzer-tasks.md` 5.1): the values its storage holds
+//! The words a campaign's draws favour: the values its storage holds
 //! where the campaign starts, and the constants the code of the contracts deployed there can
 //! reach ([`crate::reach`]), each with its neighbours as Echidna expands Slither's constants
 //! (`makeNumAbiValues`: n-3 to n+3 and -n-3 to -n+3). The bytecode's `PUSH` constants are
 //! left out: selectors and masks outnumber the literals, and on the fixture they found a
-//! strict subset of the failures (`fuzzer-tasks.md` 5.1).
+//! strict subset of the failures.
 //!
 //! As the campaign runs it adds what calls show, as Echidna does after each sequence
 //! (`returnValues` and `extractEventValues`) and Foundry does typed: the values a target

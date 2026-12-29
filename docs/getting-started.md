@@ -245,30 +245,27 @@ The same invariants can be fuzzed on the concrete interpreter, with the buggy `t
 back in place:
 
 ```text
-$ ouroboros fuzz --calls 2000 --seed 1 --repro test/repro
+$ ouroboros fuzz --seed 1 --repro test/repro
 Running test/Token.t.sol:TokenInvariants
-fuzz: 0:00:00 invariant_holders_within_supply() failed after 4 calls, at call 796 of the run: shrinking
+fuzz: 0:00:00 invariant_holders_within_supply() failed after 1 call, at call 5186 of the run: shrinking
 fuzz: 0:00:00 invariant_holders_within_supply() shrunk to 1 call
 fuzz: 0:00:00 every check failed: stopping
 ...
 [FAIL] invariant_holders_within_supply()
   Call sequence (1 call):
-    1) Token.transfer(0x30000, 1) sender=0x30000
+    1) Token.transfer(0x10000, 1) sender=0x10000
   then invariant_holders_within_supply() fails
 ```
 
 `--repro DIR` writes each failure as an ordinary forge test,
-`test/repro/Repro_TokenInvariants_invariant_holders_within_supply.t.sol`, which inherits
+`test/repro/Repro_TokenInvariants_invariant_holders_within_supply.t.sol`, which deploys
 the invariant contract, makes the calls, and checks the invariant. `forge test` fails it
 the same way:
 
 ```text
 $ forge test --match-path 'test/repro/*'
-[FAIL: assertion failed: 3000000000000000000001 > 3000000000000000000000] test_invariant_holders_within_supply() (gas: 83427)
+[FAIL: assertion failed: 3000000000000000000001 > 3000000000000000000000] test_invariant_holders_within_supply() (gas: 2209624)
 ```
-
-The generated contract also inherits the invariant itself, so forge's own invariant fuzzer
-runs it too and reports a second failure.
 
 ## 9. Coming from halmos or `forge test --symbolic`
 

@@ -429,7 +429,8 @@ impl Memory {
     /// them at once, since a check for each write and place is what a load would cost. A
     /// side where one did land on it gives the offset a value ([`Memory::collapse`]), and
     /// the side where all missed reads what was there before. What is neither reads the
-    /// exact choice, as without a split, so no side is cut.
+    /// exact choice, as without a split, so no side is cut. Sides may overlap, a copy too short
+    /// to reach the word being on two, which only runs some inputs twice.
     pub(crate) fn landing(
         &self,
         pool: &mut ExprPool,

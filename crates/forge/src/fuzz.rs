@@ -36,6 +36,7 @@ mod worker;
 mod writers;
 
 use std::collections::{BTreeSet, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
@@ -2557,10 +2558,13 @@ fn unify_senders(steps: &mut Vec<Step>, still_fails: &mut impl FnMut(&[Step]) ->
 
 /// The shrink's replays: at most `left` more, and what each sequence of calls replayed to,
 /// so no sequence is replayed twice, as Foundry's and Hypothesis's shrinkers skip a
-/// candidate they tried.
+/// candidate they tried. A sequence is known by a hash of its calls: a failure hundreds of
+/// calls long has thousands of trials as long, gigabytes if each were kept. Two sequences with
+/// one hash could at worst keep a call that isn't needed, or end in one that doesn't fail,
+/// which [`shrink`]'s last replay catches.
 struct Trials {
     left: u64,
-    seen: FxHashMap<Vec<Call>, bool>,
+    seen: FxHashMap<u64, bool>,
 }
 
 impl Trials {
@@ -2574,18 +2578,21 @@ impl Trials {
     /// Whether `trial` fails: what it replayed to before, else `fails`, one of the replays
     /// left; false once none is.
     fn fails(&mut self, trial: &[Step], fails: &mut impl FnMut(&[Step]) -> bool) -> bool {
-        let key = trial.iter().map(|step| step.call.clone()).collect();
-        let left = &mut self.left;
-        *self
-            .seen
-            .entry(key)
-            .or_insert_with(|| match left.checked_sub(1) {
-                Some(fewer) => {
-                    *left = fewer;
-                    fails(trial)
-                }
-                None => false,
-            })
+        let mut hasher = DefaultHasher::new();
+        for step in trial {
+            step.call.hash(&mut hasher);
+        }
+        let key = hasher.finish();
+        if let Some(&failed) = self.seen.get(&key) {
+            return failed;
+        }
+        let Some(fewer) = self.left.checked_sub(1) else {
+            return false;
+        };
+        self.left = fewer;
+        let failed = fails(trial);
+        self.seen.insert(key, failed);
+        failed
     }
 }
 
@@ -3626,6 +3633,8 @@ mod tests {
         assert!(!trials.fails(&[waiting((3, 0))], &mut fails));
         assert!(trials.fails(&one, &mut fails));
         assert_eq!(replays, 2);
+        // Nor is it kept: a long failure has more trials than replays, each as long.
+        assert_eq!(trials.seen.len(), 2);
     }
 
     #[test]

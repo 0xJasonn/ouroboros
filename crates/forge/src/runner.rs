@@ -324,9 +324,6 @@ impl Options {
         if let Some(merge) = overrides.merge_diamonds {
             options.config.merge_diamonds = merge;
         }
-        if let Some(runs) = overrides.sample {
-            options.sample = runs;
-        }
         if let Some(first) = overrides.concrete_first {
             options.concrete_first = first;
         }

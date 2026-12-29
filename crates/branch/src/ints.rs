@@ -651,8 +651,6 @@ impl<'a, B: Backend> Lifter<'a, B> {
         Some(self.remainder(&value, &upper, &modulus, pool.const_value(n)))
     }
 
-    /// The magnitude of `x`, a `bits`-wide two's-complement word, and whether `x` is negative:
-    /// `2^bits − x` when it is, else `x`.
     /// `x = d·q + r` with `0 ≤ r < d`, for `x` in `[0, upper]` and `d > 0`. A sum divided before
     /// by a divisor or a multiple of `d` gets `q` and `r` from that division, so all of one
     /// word's shifts are exact linear functions of each other.

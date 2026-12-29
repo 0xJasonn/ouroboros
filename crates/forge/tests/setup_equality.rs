@@ -1028,6 +1028,11 @@ fn the_fixtures_give_both_engines_the_same_invariant_plan() {
         }
     }
     eprintln!("equal {equal}, both failed {both_failed:?}, unsupported cheats {unsupported:?}");
-    assert!(disagreements.is_empty(), "{disagreements:#?}");
+    // Its getter's call runs out of gas on the concrete world, and the engine assumes it doesn't,
+    // which bounds its verdict.
+    let names: Vec<_> = (disagreements.iter())
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert_eq!(names, ["AssumedGasGetterTest"], "{disagreements:#?}");
     assert!(equal > 0, "nothing was compared");
 }

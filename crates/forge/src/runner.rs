@@ -1482,7 +1482,7 @@ pub fn run_target_reporting(
 
 /// A `--target <addr>` run: fork at the pinned block, read the address's code, and run the
 /// profit search against it with the default senders as attackers, its ABI from
-/// [`fork_abi`].
+/// `fork_abi`.
 pub fn run_target(
     pool: &mut ExprPool,
     address: Address,

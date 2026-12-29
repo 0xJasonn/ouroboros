@@ -16,6 +16,12 @@ priority = 100
 filter = 'test(six_steps_from_below_the_root_need_tight_bounds)'
 slow-timeout = { period = "60s", terminate-after = 10 }
 
+# Runs every fixture contract twice, one run with Bitwuzla held back 0.3 s a query: 212 s alone
+# with 1,128 fixture tests, and past 300 s beside the rest of the suite.
+[[profile.default.overrides]]
+filter = 'test(racing_changes_no_result_and_bitwuzla_agrees_with_every_rival_unsat)'
+slow-timeout = { period = "60s", terminate-after = 10 }
+
 # The racer's tests time solver stand-ins against each other, with margins of half a
 # second to a few seconds, and count this process's children: they run one at a time so
 # other tests' load can't push them past a margin.

@@ -219,7 +219,7 @@ fn rate(part: u64, whole: u64) -> Option<f64> {
         clippy::cast_precision_loss,
         reason = "call counts stay far below 2^52, and the rate is rounded anyway"
     )]
-    let ratio = (whole != 0).then(|| part as f64 / whole as f64)?;
+    let ratio = (whole != 0).then_some(part as f64 / whole as f64)?;
     Some((ratio * 10_000.0).round() / 10_000.0)
 }
 

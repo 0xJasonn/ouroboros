@@ -6544,8 +6544,9 @@ impl Machine {
         }
         // Decided before the call changes anything, as a split runs it again. A mock
         // answers whatever gas the call names.
-        let starved = if mock.is_none() && !is_gas_left(pool, gas) {
-            match self.starved(pool, code_to, &input, gas, value, pc) {
+        let starved = mock.is_none()
+            && !is_gas_left(pool, gas)
+            && match self.starved(pool, code_to, &input, gas, value, pc) {
                 Ok(starved) => starved,
                 Err(cond) => {
                     for word in popped {
@@ -6553,10 +6554,7 @@ impl Machine {
                     }
                     return Ok(Next::Split { cond });
                 }
-            }
-        } else {
-            false
-        };
+            };
         self.count_calls(&met);
         self.frame.returndata = ReturnData::empty();
         let ret = Ret {

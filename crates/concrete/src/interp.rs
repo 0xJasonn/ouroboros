@@ -1337,11 +1337,8 @@ impl<R: Recorder> Interp<'_, R> {
             Cheat::AttachDelegation { cross_chain_arg } => {
                 let parity = u8::try_from(word(0)).map_err(|_| unsupported())?;
                 let nonce = u64::try_from(word(3)).map_err(|_| unsupported())?;
-                let cross_chain = if cross_chain_arg {
-                    cheats::bool_arg(word(5)).ok_or_else(unsupported)?
-                } else {
-                    false
-                };
+                let cross_chain =
+                    cross_chain_arg && cheats::bool_arg(word(5)).ok_or_else(unsupported)?;
                 let chain_id = self.delegation_chain(cross_chain);
                 match self.write_delegation(
                     "attachDelegation",

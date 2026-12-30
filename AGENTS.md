@@ -22,6 +22,7 @@ cargo clippy --workspace --all-targets               # Lint Rust code
 cargo doc --workspace --no-deps                      # Check doc links (rustdoc lints warn)
 ast-grep scan                                        # Structural style rules (sgconfig.yml)
 ast-grep test --skip-snapshot-tests                  # Check those rules against their examples
+cargo deny --locked check                            # Advisories, licenses and sources (deny.toml)
 cargo nextest run -p ouroboros-concrete --test differential  # Interpreter against evm2
 scripts/bench.py run                                 # Benchmark HEAD against its parent
 scripts/bench.py compare                             # HEAD against evm2 and forge --symbolic
@@ -113,6 +114,8 @@ performance. Plain, factual words. End with the `Co-Authored-By` line.
 
 - Shipping is a local commit. The remote, `github` (github.com/0xJasonn/ouroboros), is public:
   push or open a PR only when the user asks. No crate is published.
+- Dependabot opens weekly PRs for `Cargo.lock` and the GitHub Actions; `.github/workflows/ci.yml`
+  checks every PR, and `deny.toml` says which advisories, licenses and sources are accepted.
 - `~/ouroboros` has `main` checked out, which trails the work in the `wt` worktrees
   (`~/ouroboros.<branch>`). Before reading code, run
   `git for-each-ref --sort=-committerdate refs/heads` and read the newest branch's worktree,

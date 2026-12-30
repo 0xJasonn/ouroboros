@@ -36,6 +36,7 @@ cargo clippy --workspace --all-targets
 cargo fmt --all
 cargo doc --workspace --no-deps
 ast-grep scan
+cargo deny --locked check                                 # after a dependency change
 ```
 
 The forge fixture tests grow `target/tmp` to about 40 GB: run the two `nextest` steps

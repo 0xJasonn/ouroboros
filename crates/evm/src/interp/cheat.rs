@@ -1188,15 +1188,12 @@ impl Machine {
             }
             Cheat::SetArbitraryStorage { overwrite_arg } => {
                 let account = address_arg(pool, args, 0)?;
-                let overwrite = if overwrite_arg {
-                    match concrete_arg(pool, args, 1)? {
+                let overwrite = overwrite_arg
+                    && match concrete_arg(pool, args, 1)? {
                         U256::ZERO => false,
                         U256::ONE => true,
                         _ => return Err(Exit::Stuck(StuckReason::InvalidCheatArgument)),
-                    }
-                } else {
-                    false
-                };
+                    };
                 self.mark_arbitrary(account, overwrite);
             }
             Cheat::SymbolicStorage => {

@@ -233,11 +233,8 @@ impl Machine {
         let nonce = u64::try_from(concrete_arg(pool, args, 3)?).map_err(|_| unsupported())?;
         let implementation =
             narrow_address(concrete_arg(pool, args, 4)?).ok_or_else(&unsupported)?;
-        let cross_chain = if cross_chain_arg {
-            table::bool_arg(concrete_arg(pool, args, 5)?).ok_or_else(&unsupported)?
-        } else {
-            false
-        };
+        let cross_chain = cross_chain_arg
+            && table::bool_arg(concrete_arg(pool, args, 5)?).ok_or_else(&unsupported)?;
         let chain_id = self.delegation_chain(cross_chain)?;
         let written = self.write_delegation(
             pool,

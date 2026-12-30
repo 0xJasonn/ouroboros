@@ -237,7 +237,7 @@ impl State {
     /// Whether every concrete state this one holds is one `parent` holds too, by SmarTrim's
     /// NoModify rule (Song, Han and So, FSE 2026), for a state that transactions from
     /// `parent` left, whose constraints therefore imply the parent's: it holds the same of
-    /// everything but storage, balances and the nonces no code can read ([`World::usable_nonces`]),
+    /// everything but storage, balances and the nonces no code can read (`World::usable_nonces`),
     /// and the branch checker
     /// proves within `budget` that no slot or balance either wrote can read differently
     /// under its constraints. Such a state adds nothing to a search that has the parent,

@@ -654,6 +654,7 @@ pub(in crate::interp) fn nonce_use(selector: [u8; 4]) -> NonceUses {
         creates: matches!(cheat, Some(Cheat::DeployCode { .. })),
         pranks: matches!(cheat, Some(Cheat::Prank { .. })),
         delegates: false,
+        hashes: false,
         reads: matches!(
             cheat,
             Some(

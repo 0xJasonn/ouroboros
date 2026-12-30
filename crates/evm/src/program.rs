@@ -60,6 +60,8 @@ pub(crate) struct NonceUses {
     /// A `DELEGATECALL` or `CALLCODE`, which runs another account's code in this one, whose
     /// nonce a create there reads.
     pub(crate) delegates: bool,
+    /// An `EXTCODEHASH`, which reads whether an account without code has a nonce.
+    pub(crate) hashes: bool,
     /// A cheat that reads any account's nonce, or gives any account code that may.
     pub(crate) reads: bool,
 }
@@ -84,6 +86,7 @@ impl NonceUses {
         creates: true,
         pranks: true,
         delegates: true,
+        hashes: true,
         reads: true,
     };
 }
@@ -171,10 +174,10 @@ impl Program {
         self.flow.get_or_init(|| Flow::new(self))
     }
 
-    /// Whether the code can create, prank, delegate or read a nonce, `cheat` telling what a
-    /// selector pushed as a constant would call: code with an instruction that isn't known, or
-    /// a symbolic 4-byte push, may do all of it. The compiler's metadata doesn't count: its
-    /// bytes, which follow names and comments, would have the search order follow them.
+    /// Whether the code can create, prank, delegate, hash code or read a nonce, `cheat`
+    /// telling what a selector pushed as a constant would call: code with an instruction that
+    /// isn't known, or a symbolic 4-byte push, may do all of it. The compiler's metadata doesn't
+    /// count: its bytes, which follow names and comments, would have the search order follow them.
     pub(crate) fn nonce_uses(&self, cheat: impl Fn([u8; 4]) -> NonceUses) -> NonceUses {
         *self.nonce_uses.get_or_init(|| {
             if self.undetermined().is_some() {
@@ -193,6 +196,11 @@ impl Program {
                         delegates: true,
                         ..NonceUses::default()
                     }
+                } else if matches!(instr.op, Opcode::ExtCodeHash) {
+                    NonceUses {
+                        hashes: true,
+                        ..NonceUses::default()
+                    }
                 } else if let Opcode::Push { size: 4, value } = instr.op {
                     if self.symbolic_push(instr.pc, 4).is_some() {
                         NonceUses::ALL
@@ -205,6 +213,7 @@ impl Program {
                 uses.creates |= found.creates;
                 uses.pranks |= found.pranks;
                 uses.delegates |= found.delegates;
+                uses.hashes |= found.hashes;
                 uses.reads |= found.reads;
             }
             uses

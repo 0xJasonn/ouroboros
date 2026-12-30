@@ -248,6 +248,32 @@ fn a_delegating_accounts_nonce_counts_where_code_can_create() {
     assert!(!same(CREATES, &metadata));
 }
 
+/// An `EXTCODEHASH`, or a create there, tells an account without code that has a nonce from one
+/// that has none, but not one nonce from another.
+#[test]
+fn a_codeless_accounts_nonce_counts_as_none_or_some_where_code_can_hash_or_create() {
+    const SOMEONE: Address = address!("0x00000000000000000000000000000000000000dd");
+    // PUSH0 EXTCODEHASH STOP
+    const HASHES: &[u8] = &[0x5f, 0x3f, 0x00];
+    // PUSH0 PUSH0 PUSH0 CREATE STOP
+    const CREATES: &[u8] = &[0x5f, 0x5f, 0x5f, 0xf0, 0x00];
+    let same = |target: &[u8], nonces: [u64; 2]| {
+        let mut pool = ExprPool::new();
+        let before = start(&mut pool, target);
+        let [first, second] = nonces.map(|nonce| {
+            let mut state = before.clone();
+            state.set_nonce(SOMEONE, nonce);
+            state.identity(&mut pool, true).unwrap()
+        });
+        first.same_as(&second)
+    };
+    for reads in [HASHES, CREATES] {
+        assert!(!same(reads, [0, 1]));
+        assert!(same(reads, [1, 2]));
+    }
+    assert!(same(GUARD, [0, 1]), "no code can hash or create");
+}
+
 /// Merging keeps exactly the concrete states of the siblings: each one's witness satisfies
 /// the merged constraints, which are the common ones and one disjunction of the rest.
 #[test]

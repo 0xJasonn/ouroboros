@@ -2175,10 +2175,12 @@ impl World {
     }
 
     /// The nonces that can change what code does. Only a create, as its sender's, and some
-    /// cheats (`cheat::nonce_use`) read a nonce, so an account's counts if its own code can
+    /// cheats (`cheat::nonce_use`) read a nonce's value, so an account's counts if its own code can
     /// create, or can delegate where any code can create, as a proxy's. Every account's counts
     /// if some code can both prank and create, which picks any account as the sender, or can
-    /// call one of those cheats.
+    /// call one of those cheats. An `EXTCODEHASH` reads whether an account without code has a
+    /// nonce at all, and so does a create at its address, which fails if it has one: where some
+    /// code can do either, such an account's counts as 1.
     fn usable_nonces(&self) -> OrdMap<Address, u64> {
         let uses = |program: &Program| program.nonce_uses(cheat::nonce_use);
         let any_sender = self.code.values().any(|program| {
@@ -2189,15 +2191,23 @@ impl World {
             return self.nonces.clone();
         }
         let any_creates = self.code.values().any(|program| uses(program).creates);
+        let any_hashes = self.code.values().any(|program| uses(program).hashes);
+        let any_sees = any_creates || any_hashes;
         self.nonces
             .iter()
-            .filter(|&(address, _)| {
-                self.code.get(address).is_some_and(|program| {
+            .filter_map(|(&address, &nonce)| {
+                let program = self.code.get(&address);
+                let used = program.is_some_and(|program| {
                     let uses = uses(program);
                     uses.creates || (uses.delegates && any_creates)
-                })
+                });
+                let no_code = program.is_none_or(|program| program.code().is_empty());
+                if used {
+                    Some((address, nonce))
+                } else {
+                    (any_sees && no_code && nonce != 0).then_some((address, 1))
+                }
             })
-            .map(|(&address, &nonce)| (address, nonce))
             .collect()
     }
 
@@ -6155,9 +6165,13 @@ impl Machine {
 
     /// The address on top of the stack, resolved for an `EXTCODE*` opcode, or the
     /// condition to split on first.
-    fn code_address(&mut self, pool: &mut ExprPool) -> Result<Result<Resolved, ExprId>, Exit> {
+    fn code_address(
+        &mut self,
+        pool: &mut ExprPool,
+        lookup: Lookup,
+    ) -> Result<Result<Resolved, ExprId>, Exit> {
         let address = self.peek(0).ok_or(Exit::Halt(Halt::StackUnderflow))?;
-        self.resolve(pool, address, Lookup::Code)
+        self.resolve(pool, address, lookup)
     }
 
     /// `EXTCODEHASH`: zero for an account that doesn't exist or is empty (EIP-161: no code,
@@ -6172,9 +6186,9 @@ impl Machine {
                 return Ok(empty_unless_funded(pool, balance, hash));
             }
         };
-        let Some(program) = self.world.code.get(&address) else {
-            return Ok(Word::Concrete(U256::ZERO));
-        };
+        // An account may have a nonce or wei and no entry here, as a pranked sender's.
+        let program = (self.world.code.get(&address).cloned())
+            .unwrap_or_else(|| Rc::new(Program::decode(&[])));
         // The cheat accounts' hashes don't follow from their code; halmos gives svm's as zero.
         if address == CHEATCODES {
             return Ok(Word::Concrete(U256::from_be_bytes(
@@ -7929,7 +7943,7 @@ impl Machine {
                     self.push(size)?;
                     return Ok(Next::Continue);
                 }
-                let address = match self.code_address(pool)? {
+                let address = match self.code_address(pool, Lookup::Code)? {
                     Ok(address) => address,
                     Err(cond) => return Ok(Next::Split { cond }),
                 };
@@ -7941,7 +7955,7 @@ impl Machine {
                 Ok(Next::Continue)
             }
             Opcode::ExtCodeHash => {
-                let address = match self.code_address(pool)? {
+                let address = match self.code_address(pool, Lookup::Nonce)? {
                     Ok(address) => address,
                     Err(cond) => return Ok(Next::Split { cond }),
                 };
@@ -7951,7 +7965,7 @@ impl Machine {
                 Ok(Next::Continue)
             }
             Opcode::ExtCodeCopy => {
-                let address = match self.code_address(pool)? {
+                let address = match self.code_address(pool, Lookup::Code)? {
                     Ok(address) => address,
                     Err(cond) => return Ok(Next::Split { cond }),
                 };

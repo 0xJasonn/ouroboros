@@ -955,7 +955,7 @@ impl Machine {
             Cheat::GetNonce => {
                 // As `load`: an address that is no account's has nonce zero.
                 let address = arg(pool, args, 0);
-                let nonce = match self.resolve(pool, address, Lookup::Code)? {
+                let nonce = match self.resolve(pool, address, Lookup::Nonce)? {
                     Ok(Resolved::Account(account)) => self.world.nonce(account),
                     Ok(Resolved::Fresh(_)) => 0,
                     Err(cond) => return Ok(Next::Split { cond }),
@@ -974,7 +974,7 @@ impl Machine {
                         selector,
                     })
                 })?;
-                let account = match self.resolve(pool, address, Lookup::Code)? {
+                let account = match self.resolve(pool, address, Lookup::Nonce)? {
                     Ok(Resolved::Account(account)) => account,
                     Ok(Resolved::Fresh(address)) => {
                         let id = self.world.next_id();
@@ -993,7 +993,7 @@ impl Machine {
             Cheat::ResetNonce => {
                 // As `getNonce`: an address that is no account's keeps nonce zero.
                 let address = arg(pool, args, 0);
-                let account = match self.resolve(pool, address, Lookup::Code)? {
+                let account = match self.resolve(pool, address, Lookup::Nonce)? {
                     Ok(Resolved::Account(account)) => Some(account),
                     Ok(Resolved::Fresh(_)) => None,
                     Err(cond) => return Ok(Next::Split { cond }),
@@ -1674,11 +1674,11 @@ impl Machine {
         args: &[Byte],
     ) -> Result<Result<(Address, Address), ExprId>, Exit> {
         let (first, second) = (arg(pool, args, 0), arg(pool, args, 1));
-        let first = match self.resolve(pool, first, Lookup::Code)? {
+        let first = match self.resolve(pool, first, Lookup::Nonce)? {
             Ok(first) => first,
             Err(cond) => return Ok(Err(cond)),
         };
-        let second = match self.resolve(pool, second, Lookup::Code)? {
+        let second = match self.resolve(pool, second, Lookup::Nonce)? {
             Ok(second) => second,
             Err(cond) => return Ok(Err(cond)),
         };

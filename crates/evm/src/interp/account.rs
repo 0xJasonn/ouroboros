@@ -92,9 +92,12 @@ pub(super) enum CreateTarget {
 /// What an address is looked up for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Lookup {
-    /// `EXTCODESIZE` at a concrete address, `EXTCODEHASH`, `EXTCODECOPY`, a create's target,
-    /// or the account most cheats name.
+    /// `EXTCODESIZE` at a concrete address, `EXTCODECOPY`, a create's target, or the account
+    /// most cheats name.
     Code,
+    /// As `Code`, for what tells an account without code by its nonce, as a pranked sender's:
+    /// `EXTCODEHASH` and the cheats that read or change a nonce.
+    Nonce,
     /// A call, which can't reach a special address on a fresh account's side, or `vm.store`
     /// or `vm.etch`, which refuse a precompile.
     Call,
@@ -157,7 +160,13 @@ impl Machine {
             .code
             .keys()
             .copied()
-            .filter(|&account| lookup == Lookup::Code || !special(account, self.hardfork))
+            .chain(self.world.nonces.iter().filter_map(|(&account, &nonce)| {
+                let read = matches!(lookup, Lookup::Nonce | Lookup::Sender) && nonce != 0;
+                (read && !self.world.code.contains_key(&account)).then_some(account)
+            }))
+            .filter(|&account| {
+                matches!(lookup, Lookup::Code | Lookup::Nonce) || !special(account, self.hardfork)
+            })
             .collect();
         for account in accounts {
             let account_word = self.world.account_word(account).expr(pool);

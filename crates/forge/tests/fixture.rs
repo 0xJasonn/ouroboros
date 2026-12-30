@@ -7321,6 +7321,42 @@ fn a_nonce_a_cheat_reads_tells_states_apart() {
     after_b(&runner::run_contract(&mut pool, &index, artifact, &options).unwrap());
 }
 
+/// Under `isolate` a pranked call bumps its sender's nonce, so a sender with no code or wei is
+/// no longer empty, and its code hash no longer zero.
+#[test]
+fn a_pranked_sender_has_a_code_hash() {
+    let results = run_fixture("basic", "SenderHashTest");
+    for (signature, passes) in [
+        ("check_a_pranked_sender_has_a_code_hash()", true),
+        (
+            "check_a_symbolic_pranked_sender_has_a_code_hash(address)",
+            true,
+        ),
+        ("check_no_codeless_account_has_a_code_hash(address)", false),
+        ("check_a_call_leaves_nonces_alone(address)", false),
+        ("check_a_pranked_senders_code_hash_is_zero()", false),
+        ("check_an_untouched_accounts_code_hash_is_zero()", true),
+    ] {
+        let verdict = verdict(&results, signature);
+        assert_eq!(
+            matches!(verdict, Verdict::Pass { .. }),
+            passes,
+            "{signature}: {verdict:?}"
+        );
+        assert_eq!(
+            matches!(verdict, Verdict::Fail { .. }),
+            !passes,
+            "{signature}: {verdict:?}"
+        );
+    }
+    // Two calls that leave the same storage, the second with a nonce where there was none.
+    for contract in ["InvSenderHashTest", "InvCollisionTest"] {
+        let results = run_fixture("basic", contract);
+        let calls = sequence(verdict(&results, "invariant_ok()"));
+        assert!(calls.iter().any(|call| call.contains(".b()")), "{calls:?}");
+    }
+}
+
 /// A state reached again at a shallower depth than where it was kept is still searched to
 /// the full depth: concrete first, the three-call route keeps the state at depth 3 before
 /// the two-call route reaches it at depth 2, and only the two-call route fails in time.

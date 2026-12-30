@@ -608,7 +608,7 @@ proptest! {
 }
 
 /// solc's cleanup check on a `uint8` argument, `x == x & 0xff`, holds only when the high
-/// bits are clear, so it bounds the full word (design item 6, input-domains-design.md).
+/// bits are clear, so it bounds the full word.
 #[test]
 fn a_cleanup_check_bounds_the_argument_by_its_mask() {
     let mut pool = ExprPool::new();

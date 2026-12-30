@@ -608,8 +608,9 @@ pub enum Verdict {
     Fail {
         counterexample: Vec<(String, String)>,
     },
-    /// The engine found a failing path, but the replay doesn't fail with its inputs: an engine
-    /// modelling bug, or a cheat the replay doesn't run.
+    /// The engine found a failing path, but the replay doesn't fail with its inputs: it ran out
+    /// of gas, which the engine doesn't model, or met a cheat it doesn't run or a failed fork
+    /// fetch, or it is an engine modelling bug.
     ReplayMismatch {
         counterexample: Vec<(String, String)>,
         reason: String,
@@ -800,7 +801,7 @@ pub struct TestResult {
     /// counterexample and the counts may differ between runs; or, without
     /// `--solver-race-deterministic`, a failure whose counterexample may.
     pub first_to_finish: bool,
-    /// For a FAIL or REPLAY MISMATCH, the rival solver whose model it is: Bitwuzla reached
+    /// For a FAIL or MISMATCH, the rival solver whose model it is: Bitwuzla reached
     /// its limit on that query.
     pub model_from: Option<SolverKind>,
     /// For an invariant outside Chimera mode, whether its calls came from the default
@@ -2319,7 +2320,7 @@ enum Ending {
     AssumedAway,
 }
 
-/// A test's verdict; for a FAIL or REPLAY MISMATCH whose model a rival gave, that rival
+/// A test's verdict; for a FAIL or MISMATCH whose model a rival gave, that rival
 /// goes in `model_from`.
 fn run_test(
     pool: &mut ExprPool,
@@ -2661,7 +2662,7 @@ enum Judged {
     /// FAIL, confirmed by the replay, with the rival whose model it is when Bitwuzla
     /// reached its limit.
     Fail(Verdict, Option<SolverKind>),
-    /// REPLAY MISMATCH, with the rival whose model it is as for `Fail`.
+    /// MISMATCH, with the rival whose model it is as for `Fail`.
     Mismatch(Verdict, Option<SolverKind>),
     /// UNKNOWN.
     Unknown(Verdict),
@@ -2755,7 +2756,7 @@ fn judge(
 /// dropped, and the query asked again without it: a guard checked it as unsigned, so its words
 /// aren't signed. Unsigned words are often small enough not to wrap as signed ones, so a path that
 /// rules that out says nothing. The wrap is a FAIL only once the test's replay with the model's
-/// inputs returns having wrapped there; otherwise a REPLAY MISMATCH.
+/// inputs returns having wrapped there; otherwise a MISMATCH.
 fn wrapped(
     pool: &mut ExprPool,
     test: &Test<'_>,

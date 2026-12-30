@@ -47,7 +47,7 @@ use rustc_hash::FxHashMap;
 
 use super::{Limit, Options, TestResult, Verdict, limits_text};
 
-/// How often a call's paths are taken up in a series' first round.
+/// How often a call's paths are taken up in the first heavy or deep round.
 const FIRST_WORK: u64 = 256;
 
 /// How often the first call's are in a long round, twice as often each round after.
@@ -106,8 +106,8 @@ const GROWING_QUERY_MS: u64 = 20_000;
 /// How many calls past `--invariant-depth` a growing round's sequences go.
 const LONGER: usize = 6;
 
-/// How long a query may take in a series' first round, in milliseconds, doubled each round
-/// after. A state whose query runs out is kept, so a hard query costs a round little and hides
+/// How long a query may take in the first heavy or deep round, in milliseconds, doubled each
+/// round after. A state whose query runs out is kept, so a hard query costs a round little and hides
 /// nothing.
 const FIRST_QUERY_MS: u64 = 1_000;
 

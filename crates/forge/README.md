@@ -153,6 +153,8 @@ function check_withdraw_never_exceeds_balance(address user, uint256 amount) exte
 
   Other reverts only end the path, checked-arithmetic panics too unless their code is named.
   Vyper's checked arithmetic (0.3.10) reverts with no data, so no code makes it fail.
+- The three below and `--unchecked-wraps` have examples in
+  [Experimental features](../../docs/experimental.md).
 - **`--sample N`** (experimental, also a `@custom:halmos` tag) first runs each check test on
   the concrete interpreter with N argument draws, as the fuzzer draws a call's arguments
   from the constants the deployed code reaches; half the number draws are a digit times a
@@ -327,8 +329,8 @@ How a campaign works:
   against, and from the target's own storage.
 - **Getting past what stops a call.** Up to `--unblock` percent of the calls go to functions
   that mostly revert. A call that reverted is rerun with each word's source recorded, to find
-  the last branch that a storage read, an argument, the sender or the time decided. What may
-  turn that branch is tried: the argument, or the ether sent, where the comparison turns, worked
+  the last branches, up to three, that a storage read, an argument, the sender or the time
+  decided. What may turn one of them is tried: the argument, or the ether sent, where the comparison turns, worked
   back through the arithmetic on it; another sender; a wait; another key of the mapping; or, made first, a
   call seen to write that slot or mapping, its amount raised where the slot holds too little. A try counts if the call then runs further. A call
   made first that reverts is worked on the same way, two deep. The calls that got it further
@@ -483,7 +485,7 @@ The external solvers race each other. Bitwuzla always takes part; `--solver-race
 
 Every `FAIL` is replayed concretely, so a wrong model can't give a false `FAIL`. With
 `--solver-race-deterministic`, a rival's `sat` waits for Bitwuzla's model, so the
-counterexample is Bitwuzla's. Solvers that disagree then give `UNKNOWN`.
+counterexample is Bitwuzla's unless it reaches its limit. Solvers that disagree then give `UNKNOWN`.
 
 A check test's failing paths are judged as their answers come in: the first failure
 confirmed ends the test, while paths whose queries are still racing wait, so a hard query
@@ -596,7 +598,7 @@ It covers forge's `Vm`, halmos's `svm`, and Kontrol's `kevm` symbolic helpers.
 
 | Area | Cheatcodes |
 | --- | --- |
-| Inputs | `assume`, `assumeNoRevert`, `createUint`, `createInt`, `createBytes`, `createBytes4`, `createBytes32`, `createString`, `createBool`, `createAddress`, `createCalldata`, `random*`, `unixTime`, `enableSymbolicStorage`, `setArbitraryStorage`, `symbolicStorage` |
+| Inputs | `assume`, `assumeNoRevert`, `createUint`, `createInt`, `createBytes`, `createBytes4`, `createBytes32`, `createString`, `createBool`, `createAddress`, `createCalldata`, `random*`, `unixTime`, `enableSymbolicStorage`, `setArbitraryStorage`, `symbolicStorage`, Kontrol's `freshUInt`, `freshBool`, `freshBytes`, `freshAddress` |
 | Accounts and storage | `deal`, `etch`, `store`, `load`, `copyStorage`, `cloneAccount`, `setNonce`, `setNonceUnsafe`, `resetNonce`, `getNonce`, `getCode`, `deployCode`, `label`, `computeCreateAddress`, `computeCreate2Address` |
 | Callers | `prank`, `startPrank`, `stopPrank`, `readCallers`, `isIsolateMode` |
 | Block | `warp`, `roll`, `fee`, `chainId`, `coinbase`, `difficulty`, `prevrandao`, `setBlockhash`, `blobhashes`, `getBlobhashes`, `getBlockNumber`, `getBlockTimestamp`, `accessList`, `noAccessList` |
@@ -604,11 +606,12 @@ It covers forge's `Vm`, halmos's `svm`, and Kontrol's `kevm` symbolic helpers.
 | Mocks | `mockCall`, `mockCalls`, `mockCallRevert`, `mockFunction`, `clearMockedCalls` |
 | Recording | `record`, `accesses`, `stopRecord`, `recordLogs`, `getRecordedLogs`, `getRecordedLogsJson`, `registerSloadHook`, `registerSstoreHook`, `registerMappingSstoreHook` |
 | Snapshots | `snapshotStorage`, `snapshotState`, `revertToState`, `revertToStateAndDelete`, `deleteStateSnapshot(s)`, and the older `snapshot`/`revertTo` names |
-| Keys | `addr`, `sign`, `signCompact`, `attachDelegation` |
+| Keys | `addr`, `sign`, `signCompact`, `signDelegation`, `signAndAttachDelegation`, `attachDelegation` |
 | Assertions | forge-std and `vm.assert*`, including `assertApproxEqAbs` and `assertApproxEqAbsDecimal` |
 | Re-entry | `svm.executeFromHere` (ouroboros's own) |
 
-A `Vm` cheat outside the table runs where the host has it. Otherwise it leaves the path
+A few `Vm` cheats outside the table run too: `vm.env*`, `projectRoot`, `isContext` and
+`toString`. Any other leaves the path
 stuck, and the test is `STUCK`, with the cheat named. A call to a selector that isn't in forge's `Vm` reverts
 with `CheatcodeError`, as forge does.
 
@@ -658,7 +661,7 @@ assumption, and nothing checks it.
 | `SELFDESTRUCT` | Modelled per fork. Before Cancun it deletes the account when the transaction ends. From Cancun (EIP-6780) it deletes only an account created in the same transaction; any other only sends its balance. |
 | Call depth | The 1,024-frame limit is modelled: a deeper call fails, as on a node. |
 | Isolation | Under forge's `isolate`, each call from a transaction's own frame is its own transaction: its sender's nonce moves, slots start cold and transient storage is cleared. Chimera mode runs without isolation, as the fuzzers do. |
-| Cheatcodes | The [table](#cheatcodes) lists what runs. Each of these is `STUCK`: a cheat outside it; a symbolic argument where the cheat needs a concrete one; an `expectRevert` whose match depends on undecided revert data; a revert to a state snapshot from a nested frame; and `snapshotStorage` of an account written at a symbolic key. |
+| Cheatcodes | The [table](#cheatcodes) lists what runs. Each of these is `STUCK`: a `Vm` cheat neither in it nor named below it; a symbolic argument where the cheat needs a concrete one; an `expectRevert` whose match depends on undecided revert data; a revert to a state snapshot from a nested frame; and `snapshotStorage` of an account written at a symbolic key. |
 | `assert` before solc 0.8.0 | It compiles to `INVALID`, which counts as a revert (as in halmos), so it never fails a test. |
 | Fork mode | Storage is fetched on demand. A fetch that fails makes the path `STUCK`. In an invariant search, states that only storage the fork doesn't hold could reach are dropped, and the test is `BOUNDED` (fork storage). |
 | Solver time | A final query past `--solver-timeout` gives `UNKNOWN`, never `PASS`. Near the limit, which tests get `UNKNOWN` depends on the machine's load. |

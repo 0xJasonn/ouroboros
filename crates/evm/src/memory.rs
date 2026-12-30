@@ -1270,7 +1270,7 @@ const LANDINGS: usize = 32;
 const SETTLED_COPY: usize = 1 << 16;
 
 /// Where the writes at symbolic offsets a load may see landed ([`Memory::landing`]). What is
-/// on no side here is left to run after every other path.
+/// on no side here is left to a late group, behind the others.
 #[derive(Clone, Debug)]
 pub(crate) struct Landing {
     /// That every one missed the word, unless one is known not to have.

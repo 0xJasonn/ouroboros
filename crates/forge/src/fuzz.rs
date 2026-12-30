@@ -2029,8 +2029,7 @@ fn campaign(
 /// The states chains start from: the root, and from each chain kept, the states of its calls
 /// that added coverage and its last state. A state never picked is picked first, oldest
 /// first (Crucible); then each is drawn in proportion to (1 + votes) / (1 + picks), a vote
-/// being a chain from it that was kept (`concolic-fuzzer-design.md`, "Which pool state to
-/// run from next"), times its rarity. Kept as columns, since a draw reads only the counts.
+/// being a chain from it that was kept, times its rarity. Kept as columns, since a draw reads only the counts.
 struct Picks<T> {
     states: Vec<T>,
     picked: Vec<u32>,
@@ -2979,7 +2978,7 @@ const VALUE_WORD_PERCENT: usize = 25;
 
 /// The percentage of fresh or changed calls that draw their arguments from an input domain
 /// of their handler with `--domains`: the rest stay undirected, so a wrong domain can't
-/// starve a path (input-domains design, 5).
+/// starve a path.
 const DOMAIN_PERCENT: usize = 50;
 
 /// How many kept chains pass between rescoring the states' rarity.
@@ -3157,14 +3156,13 @@ fn state_number(state: State) -> u32 {
     u32::try_from(state.index()).unwrap_or(u32::MAX)
 }
 
-/// `--diagnose`: the frontier of what the campaign's calls ran (`path-coverage-plan.md`, part
-/// 1), over all states (scope `all`), then over the calls from the root alone (scope `0`).
+/// `--diagnose`: the frontier of what the campaign's calls ran over all states (scope `all`), then over the calls from the root alone (scope `0`).
 /// Per function a call entered, `frontier-function` with the scope, the code's index, the
 /// entry, its pruned ids and how many calls ran; then per id none ran, `frontier-gap` with
 /// the id, how it ends, and the closest call: the state it ran from, the id it ran, the pc of
 /// the `JUMPI` where they part, the side the gap needs (`jump` or `fall`) and the relevant
 /// branches they share before it, and what that `JUMPI`'s condition was made of when the
-/// call is run again from its state ([`Origins::describe`]: `path-coverage-plan.md`, part 2).
+/// call is run again from its state ([`Origins::describe`]).
 /// A gap no call came near has `-` for those, and a condition is `-` when its state was
 /// pruned or the rerun didn't run that `JUMPI` the way the call did.
 fn record_frontier(

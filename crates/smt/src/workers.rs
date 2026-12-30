@@ -479,7 +479,7 @@ impl Workers {
     }
 
     /// Puts `ticket`'s race ahead of the prefetched ones, as if a consumer waited on it,
-    /// so its leader may stop a speculative run to start.
+    /// so its leader may stop a rival's run to start, a speculative race's first.
     pub(crate) fn hurry(&self, Ticket(query): &Ticket) {
         let mut queue = lock(&self.shared.queue);
         let Some(race) = queue.races.get_mut(query) else {
@@ -1055,7 +1055,8 @@ fn message(payload: &(dyn Any + Send)) -> &str {
         .unwrap_or("no message")
 }
 
-/// Starts runs as they become due: wakes the workers at each deadline, and stops a rival
+/// Starts runs as they become due: wakes the workers at each deadline, stops runs past their
+/// time, and stops a rival
 /// when a main run escalates with every slot taken.
 fn time(shared: &Shared) {
     let mut queue = lock(&shared.queue);

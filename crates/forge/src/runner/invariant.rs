@@ -2925,7 +2925,7 @@ fn judge_check(
 }
 
 /// One invariant's verdict from what was found at its depth or shallower, and the limits
-/// other than loops it held within. For a FAIL or REPLAY MISMATCH whose model a rival
+/// other than loops it held within. For a FAIL or MISMATCH whose model a rival
 /// gave, that rival goes in `model_from`.
 fn verdict<'a>(
     findings: impl Iterator<Item = &'a Finding>,

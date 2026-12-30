@@ -1,4 +1,4 @@
-//! Where the words a run's branches decide on came from (path-coverage-plan.md, part 2): a
+//! Where the words a run's branches decide on came from: a
 //! recorder that shadows each frame's stack, memory, calldata and return data with tags, and
 //! records each `JUMPI`'s condition as one. A tag names a calldata word, the caller or another
 //! value of the environment, a storage read and its key (a mapping's entry when the key is a

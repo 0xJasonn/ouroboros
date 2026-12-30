@@ -140,7 +140,7 @@ pub struct Overrides {
     /// Ours, not halmos's: how many argument draws a check test runs on the concrete
     /// interpreter before its symbolic run, from `--sample`.
     pub sample: Option<usize>,
-    /// Ours, not halmos's: how many seconds an `optimize…` test's symbolic search may run,
+    /// Ours, not halmos's: how many seconds an `optimize…` test may search, its draws included,
     /// from `--optimize-time`.
     pub optimize_time: Option<u64>,
 }

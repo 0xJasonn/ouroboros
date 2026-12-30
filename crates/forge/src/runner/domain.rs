@@ -89,8 +89,7 @@ pub struct Request<'a> {
     /// A scalar argument a storage key is made of, such as the reserve a `between` clamp picks
     /// keying every mapping read, is fixed ([`Keyed`] says at what) once a path shows one: a
     /// symbolic key aliases every slot it may hit, which took Aave's Spoke handlers past their
-    /// time, where with the reserve fixed they answered in milliseconds (input-domains design,
-    /// 16). The other arguments stay symbolic, so a domain is one argument's range at the
+    /// time, where with the reserve fixed they answered in milliseconds. The other arguments stay symbolic, so a domain is one argument's range at the
     /// others' values, and its box of a fixed argument is that one value.
     pub args: Option<&'a [ArgValue<U256>]>,
     /// The sender and value of the call the request was asked at. With them, and `args`,
@@ -218,8 +217,7 @@ pub struct Answer {
     /// Whether every input the request covers reverts or runs the path of one of `found`:
     /// nothing cut it, every path that returned has a witness, no input was fixed at a value,
     /// and its arguments have one shape, not a sample of lengths. Only then does
-    /// a path no witness runs have no input from this state (input-domains design, section
-    /// 13: refuted).
+    /// a path no witness runs have no input from this state.
     pub complete: bool,
     /// Whether a novelty request's answer is a path that changes storage, none being novel.
     pub fallback: bool,

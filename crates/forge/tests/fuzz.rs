@@ -2833,7 +2833,7 @@ fn the_symbolic_worker_solves_a_shared_gate_again_from_each_new_storage() {
     }
 }
 
-/// Each `DomainGuards` handler's domains from the setUp state (input-domains design, 9):
+/// Each `DomainGuards` handler's domains from the setUp state:
 /// every one of the 256 inputs that succeeds ran the paths of a domain whose box holds it,
 /// every input in an Exact domain's box runs that domain's paths, and the domains have the
 /// shapes the guards give.

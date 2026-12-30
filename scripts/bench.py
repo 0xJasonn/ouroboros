@@ -304,7 +304,7 @@ def parse_perf(text):
 
 
 OUROBOROS_VERDICT = re.compile(
-    r"^\[(PASS|FAIL|VACUOUS|UNKNOWN|STUCK|BOUNDED|MISMATCH|ERROR|TIMEOUT|NO_FAILURE)\] ([^(\s]+)"
+    r"^\[(PASS|FAIL|VACUOUS|UNKNOWN|STUCK|BOUNDED|MISMATCH|ERROR|REVERT_ALL|NO_FAILURE|NOT_FOUND|MAX|ROUNDING)\] ([^(\s]+)"
 )
 STATES_KEPT = re.compile(r", (\d+) states kept,")
 # A failure's reason can hold brackets (`args=[]`), so the name is the word before `(` after the last `] `.

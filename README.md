@@ -277,6 +277,11 @@ ouroboros -vv                             # trace each counterexample's calls
 | `ERROR` | The test couldn't run: its arguments, the deployment or `setUp` failed. |
 | `NO_FAILURE` | `fuzz` only: the fuzzer made its calls and none failed the invariant. Nothing is proven. |
 | `NOT_FOUND` | `--hunt` only: the hunt found no failure. Nothing is proven. |
+| `MAX` | `optimize…` tests only: the largest value returned, proven if the line says no path returns more. |
+| `ROUNDING` | `rounding…` tests only: the largest rounding error found each way. Measured, never proven. |
+
+`MAX` and `ROUNDING` come from [experimental features](docs/experimental.md), which also cover unchecked
+wraps (`--unchecked-wraps`) and drawn inputs before the symbolic run (`--sample`).
 
 ## Fuzzing
 

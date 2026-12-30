@@ -172,11 +172,12 @@ Accepted for a local tool; revisit if ouroboros ever runs as a service on untrus
   explore that side. In order, on the slice of the path that shares variables with the condition:
   the path's witness; stage 1, i.e. constant folding, union-find over expression IDs (congruence
   for keccak and abstracted arithmetic), unsigned ranges and known bits; XOR elimination over
-  GF(2) (Unsat only with a cancellation certificate); witness repair; enumeration when few values
-  are left, of the variables or, for Unsat only, of the lowest terms above them with few values
+  GF(2) (Unsat only with a cancellation certificate); witness repair; bisection of one term's range into
+  pieces stage 1 refutes; enumeration when few values are left, of the variables or, for Unsat only, of the lowest terms above them with few values
   (`x % 5` under a mapping's Keccak), leaving out the conjuncts that read a variable otherwise.
-  Stage 2B: the in-house `ouroboros-arith` solver on an exact integer lifting
-  (`ints.rs`, solved in `lift.rs`; MUL/DIV/MOD/EXP included) under work limits, skipped above 1,000 nodes. Final
+  Stage 2B: the in-house `ouroboros-arith` solver on an integer lifting
+  (`ints.rs`, solved in `lift.rs`; exact for MUL/DIV/MOD, and for EXP where the pool expands it,
+  while an operation it can't lift is a free value, so a model is checked again) under work limits, skipped above 1,000 nodes. Final
   queries try the witness, enumeration, XOR elimination and stage 2B's Unsat before the race.
   The constant sweep runs once each time a path loses its witness (`Machine::swept`), not at
   every fork below: with no witness it costs seconds a fork, and a failed one seldom succeeds

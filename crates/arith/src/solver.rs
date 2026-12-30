@@ -51,7 +51,7 @@ pub struct Limits {
     /// Branch-and-bound splits on fractional integer variables.
     pub branches: u64,
     /// Rounds of theory lemmas: bounds the rows or products imply, and lemmas about products.
-    /// Rounds of cell lemmas, and of only narrow product bounds, don't count.
+    /// Rounds of cell lemmas, of only axioms and of only narrow product bounds don't count.
     pub lemmas: u64,
     /// Big-number arithmetic, in 64-bit words of the operands ([`crate::rat_work`]).
     pub arith: u64,
@@ -903,7 +903,7 @@ impl Arith {
     /// variables. Only bounds worth asserting count, by the rule rows use. Whether any was added.
     ///
     /// A round counts toward the lemma limit only if some new bound leaves its variable a range
-    /// of more than 256 values. Narrower ranges hold finitely many bounds, so those rounds end
+    /// wider than 256. Narrower ranges hold finitely many bounds, so those rounds end
     /// on their own; counted, the case search of OpenZeppelin's InvMod17 steps through factors
     /// below 17 ran past the limit, where creep across a 256-bit range is what the limit is for.
     fn propagate_products(&mut self, acts: &mut TheoryArg<'_>) -> bool {

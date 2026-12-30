@@ -397,7 +397,7 @@ mod tests {
     }
 
     #[test]
-    fn a_fractional_point_next_to_a_root_has_an_empty_cell() {
+    fn a_fractional_point_next_to_a_root_has_a_cell_above_it() {
         // x − 3 at 3.5: the root is in [3, 3.5), so L = 4 > x0, and no root
         // bounds the cell above.
         let line = q(&[-3, 1]);

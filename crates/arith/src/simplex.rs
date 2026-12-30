@@ -82,7 +82,7 @@ pub struct Implied {
 /// The general simplex of Dutertre and de Moura (CAV 2006), as in Yices: rows define slack
 /// variables, bounds are asserted and retracted on a stack, and `check` repairs the assignment
 /// by pivoting. It picks the entering variable as Yices and Z3 do, and falls back to Bland's
-/// rule, which guarantees termination, once leaving variables have repeated 1000 times.
+/// rule, which guarantees termination, once leaving variables have repeated more than 1000 times.
 ///
 /// Retracting bounds keeps the tableau and the assignment: both stay valid for the weaker bounds,
 /// so a later `check` starts from where the last one ended.

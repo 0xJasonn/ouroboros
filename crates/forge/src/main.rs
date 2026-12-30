@@ -271,7 +271,7 @@
 //!
 //! Up to `--solver-threads` solver processes run at once (default: one fewer than the
 //! CPUs, at least 1), on queries the search will ask about, so their answers are ready when
-//! it does. Verdicts and counterexamples are the same for any number. Each process may use
+//! it does. Verdicts are the same for any number. Each process may use
 //! `--solver-memory` MB (default: half the machine's memory shared among them, at least
 //! 256 MB): its address space is capped at twice that, and a Bitwuzla that reaches the cap
 //! answers unknown, as at the timeout.
@@ -484,7 +484,7 @@ struct RunArgs {
     /// Run a check test on N drawn arguments first (experimental).
     #[arg(long, value_name = "N", value_parser = |value: &str| natspec_option("sample", value), help_heading = "Symbolic execution")]
     sample: Option<Overrides>,
-    /// Experimental: seconds an optimize test's symbolic search may run [default: 120].
+    /// Experimental: seconds an optimize test may search, draws included [default: 120].
     #[arg(long, value_name = "S", value_parser = |value: &str| natspec_option("optimize-time", value), help_heading = "Symbolic execution")]
     optimize_time: Option<Overrides>,
 

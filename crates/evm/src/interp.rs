@@ -163,11 +163,11 @@ pub struct Config {
     pub hunt_unwitnessed: bool,
     /// Whether a hunt searches by dives instead: several newest-first searches at once, the first
     /// as a proof would go and the others from forks they left, which take turns that end with a
-    /// path, once they cost enough or once the search has no path left. While both kinds wait, one turn in four goes to the paths
-    /// that `defer_unwitnessed` keeps waiting, the longest first. A call that forks for minutes
-    /// before a path ends then doesn't keep the rest waiting, but it isn't better everywhere:
-    /// used in an invariant hunt's long rounds, it lost the attack on Damn Vulnerable DeFi's
-    /// Climber.
+    /// path, once they cost enough or once the search has no path left. While both kinds wait, one
+    /// turn in four goes to the paths that `defer_unwitnessed` keeps waiting, the longest first. A
+    /// call that forks for minutes before a path ends then doesn't keep the rest waiting, but it
+    /// isn't better everywhere: used in an invariant hunt's long rounds, it lost the attack on
+    /// Damn Vulnerable DeFi's Climber.
     pub hunt_dives: bool,
 }
 
@@ -814,11 +814,12 @@ impl State {
         hasher.finish()
     }
 
-    /// Whether `self` and `other` hold the same set of concrete states: the same world,
-    /// block, state snapshots, `setArbitraryStorage` marks, pending pranks and constraints,
-    /// compared by expression, so two states are the same only when nothing distinguishes
-    /// them. What led to each, and its witness, may differ. Comparing [`State::identity`]s
-    /// instead finds states that are the same up to a renaming of their variables.
+    /// Whether `self` and `other` hold the same set of concrete states: the same world, block,
+    /// constraints and all that cheats left (snapshots, marks, pranks, mocks, hooks, records,
+    /// labels, delegations, block and blob hashes), compared by expression, so two states are the
+    /// same only when nothing distinguishes them. What led to each, and its witness, may differ.
+    /// Comparing [`State::identity`]s instead finds states that are the same up to a renaming of
+    /// their variables.
     pub fn same_as(&self, other: &Self) -> bool {
         self.block == other.block
             && self.history_unknown == other.history_unknown
@@ -1137,7 +1138,7 @@ enum Next {
         cond: ExprId,
     },
     /// Nowhere yet: as [`Next::Split`], but `cond` holds on nearly every real input, so the side
-    /// where it fails waits until every other path has run.
+    /// where it fails waits as a late group: behind the others, but for one turn in `LATE_SHARE`.
     Likely {
         cond: ExprId,
     },
@@ -4179,8 +4180,8 @@ impl Machine {
     ///
     /// Where some of those flags are set, or the key is an id, returns what holds of nearly every
     /// other key, unless the path decides it: that the read gives zero or `key` is one of the
-    /// set ones. The other side, a whitelisted contract or a pool nobody named, waits until every
-    /// other path has run ([`Next::Likely`]): the final query would guess one such address after
+    /// set ones. The other side, a whitelisted contract or a pool nobody named, waits as a
+    /// late group ([`Next::Likely`]): the final query would guess one such address after
     /// another.
     fn fetch_flags(&mut self, pool: &mut ExprPool, key: Word) -> Option<ExprId> {
         let Word::Symbolic(key) = key else {
@@ -5007,8 +5008,8 @@ impl Machine {
 
     /// Before a product or quotient of an operand past [`GUESSED_OPERAND`] nodes: that the
     /// operand has the value the path's witness gives it, for the path to go on with numbers
-    /// instead of terms that grow with every operation. Every other value waits until all other
-    /// paths have run ([`Next::Likely`]), and guesses no more: one value after another would
+    /// instead of terms that grow with every operation. Every other value waits as a late
+    /// group ([`Next::Likely`]), and guesses no more: one value after another would
     /// never end. An operand whose value the path has is replaced by it.
     fn guess_operand(&mut self, pool: &mut ExprPool, operands: usize) -> Option<ExprId> {
         for depth in 0..operands {

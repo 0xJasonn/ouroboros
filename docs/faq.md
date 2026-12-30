@@ -33,14 +33,15 @@ input. Where a row there says "assumed", a `PASS` relies on it.
 ### Why `BOUNDED` and not `PASS`?
 
 A limit left some inputs out, and the line names it: the loop bound (`--loop`, default 2),
-the invariant depth (`--invariant-depth`, default 2), a hash preimage, call gas, or fork
-storage. The test holds for every input within those limits. Raise the named limit to
+the invariant depth (`--invariant-depth`, default 2), dynamic argument lengths, the re-entry
+depth, a hash preimage, signatures, call gas or fork storage, for example. The test holds for every input within those limits. Raise the named limit to
 search further. `BOUNDED` exits with status 0, like `PASS`.
 
 ### What do `STUCK` and `UNKNOWN` mean?
 
 Neither says anything about the test. `STUCK` means some path couldn't be followed to its
-end, and the line says why: a symbolic jump target, an unsupported cheatcode, the step
+end, and the line says why: a symbolic argument to a cheatcode that needs a
+concrete one, an unsupported cheatcode, the step
 limit, too many paths or states. `UNKNOWN` means a final solver query ran past
 `--solver-timeout`. See [Troubleshooting](../crates/forge/README.md#troubleshooting) for
 what to try.
@@ -50,8 +51,8 @@ what to try.
 The verdicts are, with two exceptions on a loaded machine: a solver query near the
 timeout, and an invariant search deciding whether a passing state is reachable. Neither can
 turn a `PASS` into a false `FAIL`. The counterexample printed can differ between runs
-because several solvers race and the first answer wins; `--solver-race-deterministic`
-always takes Bitwuzla's. `--early-exit-fastest`, `fuzz --symbolic-worker` and
+because several solvers race and the first answer wins; `--deterministic` gives the
+same one every run. `--early-exit-fastest`, `fuzz --symbolic-worker` and
 `fuzz --domains` depend on timing by design, and so does `--hunt`: it ends by the clock, so
 whether it finds a failure can differ. A `fuzz` run with a fixed `--seed` repeats exactly,
 without those two `fuzz` flags and with one campaign, which `--seed` alone gives it.
@@ -70,8 +71,9 @@ and assert on the result. To check that a call reverts, make a low-level call an
 
 No. Test parameters are already symbolic, and `vm.assume` narrows them. halmos's `svm`
 cheatcodes (`createUint256`, `createCalldata`, `snapshotStorage`, …) also work, as do
-forge's `Vm` cheatcodes in the [cheatcode table](../crates/forge/README.md#cheatcodes). A
-cheatcode outside the table makes the test `STUCK` and names it.
+forge's `Vm` cheatcodes in the [cheatcode table](../crates/forge/README.md#cheatcodes). Any
+other `Vm` cheatcode makes the test `STUCK` and names it, except `vm.env*`, `projectRoot`,
+`isContext` and `toString`, which also run.
 
 ### How are dynamic arrays and `bytes` parameters handled?
 

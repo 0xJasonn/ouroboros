@@ -39,7 +39,7 @@ const PAIRED_DIVISIONS: usize = 16;
 const PAIRED_PRODUCTS: usize = 64;
 
 /// Runs of ones a constant mask may have for `&`, `|` and `^` to be lifted exactly; each costs
-/// up to two remainders. Masks with more keep the bounds.
+/// up to two remainders. With more, `&` and `|` keep only bounds, and `^` is a free word.
 const MASK_RUNS: usize = 8;
 
 /// What the translation needs from a solver: variables, literals for linear constraints, clauses,

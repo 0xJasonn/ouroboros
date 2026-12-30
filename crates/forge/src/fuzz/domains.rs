@@ -919,7 +919,7 @@ pub(super) fn witness(
 
 /// Adds to `book` the domains of `done`, the answer for `target` (callee `at`) in the loaded
 /// state of `tree`, the one it was asked in, whose witness, rerun, succeeds: each with its
-/// path's pieces and its footprint (design, 3d). A witness that fails is a modelling bug,
+/// path's pieces and its footprint. A witness that fails is a modelling bug,
 /// left out and logged. Returns the interpreter, back in the loaded state, and how many
 /// domains it added.
 pub(super) fn absorb<'a>(
@@ -1076,7 +1076,7 @@ pub(super) fn absorb<'a>(
 
 /// The domains a campaign has learned, by callee, grouped by footprint: one lookup per group
 /// hashes the footprint's values in the loaded state, and an entry with that hash holds
-/// there (design, 4).
+/// there.
 pub(super) struct Book {
     groups: Vec<Vec<Group>>,
     pub(super) stats: Stats,
@@ -1093,8 +1093,7 @@ pub(super) struct Book {
     pub(super) stages: Stages,
 }
 
-/// What the requests showed of the paths of the handlers asked about, for `paths.json`
-/// (input-domains design, section 13).
+/// What the requests showed of the paths of the handlers asked about, for `paths.json`.
 #[derive(Debug, Default)]
 pub(super) struct Stages {
     /// The ids a witness's replay ran, as `(code, function, id)` in
@@ -1512,7 +1511,7 @@ fn shown(pieces: &[Abs]) -> String {
 }
 
 /// Which of `entries` to draw from: one whose path has a piece no kept call ran, else the
-/// one whose rarest piece kept calls ran least, ties to the first (design, 5).
+/// one whose rarest piece kept calls ran least, ties to the first.
 pub(super) fn pick<'e>(entries: &[&'e Entry], coverage: &Coverage) -> Option<&'e Entry> {
     entries.iter().copied().min_by_key(|entry| {
         entry
@@ -1531,8 +1530,7 @@ pub(super) fn pick<'e>(entries: &[&'e Entry], coverage: &Coverage) -> Option<&'e
 /// reach beyond the guard, such as the end of a harness's clamp. `given` in another shape
 /// than the witness's is replaced whole. Each leaf drawn lies inside its box with its known
 /// bits, from an Exact box by [`inside`]'s mix; from a Hint box, its witness's value changed
-/// inside the box, or a value just past it, which tests whether the box is too narrow
-/// (design, 5).
+/// inside the box, or a value just past it, which tests whether the box is too narrow.
 pub(super) fn sample(
     found: &Found,
     given: &[ArgValue<U256>],

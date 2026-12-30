@@ -10,12 +10,12 @@
 //! is neither triggered nor a tail.
 //!
 //! A slot is its account and key, a mapping entry's by the hash that places it, as
-//! [`Keys`](super::keys::Keys) places writes: an entry's fields, up to [`MAX_FIELD`] past it,
+//! [`Keys`](super::keys::Keys) places writes: an entry's fields, up to [`MAX_FIELD`](ouroboros_concrete::MAX_FIELD) past it,
 //! are one slot.
 
 use alloy_primitives::{Address, U256};
 use fixedbitset::FixedBitSet;
-use ouroboros_concrete::{MAX_FIELD, Pair, Write};
+use ouroboros_concrete::{Pairs, Write};
 use rustc_hash::FxHashMap;
 
 /// The most slots a property may read and still be triggered by writes.
@@ -69,7 +69,7 @@ impl Reads {
 
     /// Adds the slots in `reads` to what property `property` reads, mapping entries placed
     /// by `pairs`: past [`MAX_READS`], it is broad.
-    pub(super) fn read(&mut self, property: usize, reads: &[(Address, U256)], pairs: &[Pair]) {
+    pub(super) fn read(&mut self, property: usize, reads: &[(Address, U256)], pairs: &Pairs) {
         if self.broad.contains(property) {
             return;
         }
@@ -130,7 +130,7 @@ impl Reads {
 
     /// The properties one of whose slots `writes` changed, mapping entries placed by
     /// `pairs`.
-    pub(super) fn triggered(&self, writes: &[Write], pairs: &[Pair]) -> FixedBitSet {
+    pub(super) fn triggered(&self, writes: &[Write], pairs: &Pairs) -> FixedBitSet {
         let mut triggered = FixedBitSet::new();
         if self.readers.is_empty() {
             return triggered;
@@ -167,18 +167,17 @@ impl Reads {
 }
 
 /// The slot `key` of `address`, or the entry a hash of `pairs` places it in.
-fn placed(address: Address, key: U256, pairs: &[Pair]) -> Slot {
+fn placed(address: Address, key: U256, pairs: &Pairs) -> Slot {
     pairs
-        .iter()
-        .find(|pair| {
-            pair.address == address && pair.hash <= key && key - pair.hash < U256::from(MAX_FIELD)
-        })
+        .of(address, key)
         .map_or((address, key), |pair| (address, pair.hash))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use ouroboros_concrete::{MAX_FIELD, Pair};
 
     fn at(n: u8) -> Address {
         Address::with_last_byte(n)
@@ -206,26 +205,30 @@ mod tests {
     #[test]
     fn a_write_to_a_read_slot_triggers_its_property() {
         let mut properties = Reads::new(3);
-        properties.read(0, &reads([1, 1, 2]), &[]);
-        properties.read(1, &reads([2, 3]), &[]);
+        properties.read(0, &reads([1, 1, 2]), &Pairs::default());
+        properties.read(1, &reads([2, 3]), &Pairs::default());
         assert!(properties.narrow(0) && properties.narrow(1) && !properties.narrow(2));
-        let one = properties.triggered(&[write(at(1), word(1))], &[]);
+        let one = properties.triggered(&[write(at(1), word(1))], &Pairs::default());
         assert_eq!(one.ones().collect::<Vec<_>>(), [0]);
-        let two = properties.triggered(&[write(at(1), word(2))], &[]);
+        let two = properties.triggered(&[write(at(1), word(2))], &Pairs::default());
         assert_eq!(two.ones().collect::<Vec<_>>(), [0, 1]);
         let unchanged = Write {
             old: word(1),
             ..write(at(1), word(1))
         };
-        assert!(properties.triggered(&[unchanged], &[]).is_clear());
         assert!(
             properties
-                .triggered(&[write(at(1), word(9))], &[])
+                .triggered(&[unchanged], &Pairs::default())
                 .is_clear()
         );
         assert!(
             properties
-                .triggered(&[write(at(2), word(1))], &[])
+                .triggered(&[write(at(1), word(9))], &Pairs::default())
+                .is_clear()
+        );
+        assert!(
+            properties
+                .triggered(&[write(at(2), word(1))], &Pairs::default())
                 .is_clear()
         );
     }
@@ -236,21 +239,29 @@ mod tests {
     #[test]
     fn a_broad_or_acting_property_triggers_nothing() {
         let mut broad = Reads::new(1);
-        broad.read(0, &reads(0..=MAX_READS as u64), &[]);
+        broad.read(0, &reads(0..=MAX_READS as u64), &Pairs::default());
         assert!(!broad.narrow(0) && !broad.sampled(0));
-        assert!(broad.triggered(&[write(at(1), word(0))], &[]).is_clear());
+        assert!(
+            broad
+                .triggered(&[write(at(1), word(0))], &Pairs::default())
+                .is_clear()
+        );
         let mut narrow = Reads::new(1);
-        narrow.read(0, &reads(1..=MAX_READS as u64), &[]);
+        narrow.read(0, &reads(1..=MAX_READS as u64), &Pairs::default());
         assert!(narrow.narrow(0));
         let mut acting = Reads::new(1);
-        acting.read(0, &reads([1]), &[]);
+        acting.read(0, &reads([1]), &Pairs::default());
         assert!(acting.sampled(0));
         assert!(!acting.tail(0));
         acting.acted(0);
         assert!(!acting.narrow(0) && !acting.sampled(0) && !acting.tail(0));
         assert!(broad.tail(0) && Reads::new(1).tail(0));
-        assert!(acting.triggered(&[write(at(1), word(1))], &[]).is_clear());
-        acting.read(0, &reads([1]), &[]);
+        assert!(
+            acting
+                .triggered(&[write(at(1), word(1))], &Pairs::default())
+                .is_clear()
+        );
+        acting.read(0, &reads([1]), &Pairs::default());
         assert!(!acting.narrow(0));
     }
 
@@ -259,12 +270,12 @@ mod tests {
     #[test]
     fn a_mapping_entrys_fields_are_one_slot_and_runs_are_sampled() {
         let hash = word(1 << 40);
-        let pairs = [Pair {
+        let pairs = Pairs::from_iter([Pair {
             address: at(1),
             hash,
             key: word(9),
             base: word(3),
-        }];
+        }]);
         let mut properties = Reads::new(2);
         properties.read(0, &[(at(1), hash), (at(1), hash + word(1))], &pairs);
         assert_eq!(properties.slots[0], [(at(1), hash)]);

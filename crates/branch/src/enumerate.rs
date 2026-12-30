@@ -1,5 +1,6 @@
 //! Small domains: a query whose free variables have few bits between them is decided by
-//! evaluating it at every assignment, with Keccak and secp256k1 as the real functions.
+//! evaluating it at every assignment, with Keccak, secp256k1 and the precompiles as the real
+//! functions.
 //! Bit-blasting solvers can't decide such a query when its arithmetic is wide: Solady's
 //! `powWad` on a `uint8` and an `int8` is 32 multiplications and 11 signed divisions of
 //! 256-bit words, which Bitwuzla, cvc5 and Yices each left `unknown` after 60 s, where
@@ -111,7 +112,7 @@ pub(crate) fn decide_bounded(
 const CUT_VALUES: u64 = 1 << 16;
 
 /// Whether `conjuncts` can't all hold, found by enumerating their small terms: each lowest
-/// term above a variable whose `bounds` leave it at most `CUT_VALUES` values is an input,
+/// term, from a variable up, whose `bounds` leave it at most `CUT_VALUES` values is an input,
 /// tried at each of them, and each conjunct that reads a variable outside every such term is
 /// left out. Leaving conjuncts out and taking the small terms apart from each other only
 /// admits more assignments, so `true` holds for the real query, and `false` says nothing. A
@@ -273,8 +274,8 @@ fn readers_of(
     readers
 }
 
-/// The values `bounds` leave `id`, a variable's term, as `low..=high`, if at most
-/// [`CUT_VALUES`]: a Boolean variable takes two.
+/// The values `bounds` leave `id` as `low..=high`, if at most [`CUT_VALUES`]: a Boolean
+/// variable takes two, and any other Boolean term gives `None`.
 fn small(pool: &ExprPool, bounds: &mut Bounds, id: ExprId) -> Option<(u64, u64)> {
     match pool.sort(id) {
         Sort::Bool => matches!(pool.node(id), Node::Var(_)).then_some((0, 1)),
@@ -296,6 +297,34 @@ struct Input {
     width: Option<Width>,
     low: u64,
     high: u64,
+}
+
+/// The values an [`Input`]'s own conjuncts leave it, ascending.
+enum Domain {
+    /// All of `low..=high`, for an input no conjunct reads alone. Never listed: two free
+    /// `int24`s are 2^25 values, which took 5 s and 1.5 GB to list before the assignments they
+    /// make were counted and found past the budget.
+    Whole {
+        low: u64,
+        high: u64,
+    },
+    Kept(Vec<u64>),
+}
+
+impl Domain {
+    fn len(&self) -> u64 {
+        match self {
+            Self::Whole { low, high } => high - low + 1,
+            Self::Kept(values) => values.len() as u64,
+        }
+    }
+
+    fn get(&self, i: u64) -> Option<u64> {
+        match self {
+            Self::Whole { low, high } => low.checked_add(i).filter(|raw| raw <= high),
+            Self::Kept(values) => values.get(usize::try_from(i).ok()?).copied(),
+        }
+    }
 }
 
 fn enumerate(
@@ -348,42 +377,47 @@ fn enumerate(
     }
     let mut domains = Vec::with_capacity(vars.len());
     for (input, own) in vars.iter().zip(&unary) {
-        let mut domain = Vec::new();
+        if own.is_empty() {
+            domains.push(Domain::Whole {
+                low: input.low,
+                high: input.high,
+            });
+            continue;
+        }
+        let mut kept = Vec::new();
         for raw in input.low..=input.high {
-            let value = value_of(raw, input.width);
-            if own.is_empty() {
-                domain.push(value);
-                continue;
-            }
             let mut model = Model::new();
-            model.assign(pool, input.var, value.clone()).ok()?;
+            model
+                .assign(pool, input.var, value_of(raw, input.width))
+                .ok()?;
             let mut evaluator = Evaluator::new(pool, &model);
             if own
                 .iter()
                 .all(|&conjunct| evaluator.eval(conjunct) == Value::Bool(true))
             {
-                domain.push(value);
+                kept.push(raw);
             }
         }
-        if domain.is_empty() {
+        if kept.is_empty() {
             return Some(Enumerated::Unsat);
         }
-        domains.push(domain);
+        domains.push(Domain::Kept(kept));
     }
     if let Some(work) = work {
-        let assignments = domains.iter().try_fold(1u64, |n, domain| {
-            n.checked_mul(u64::try_from(domain.len()).ok()?)
-        })?;
+        let assignments = domains
+            .iter()
+            .try_fold(1u64, |n, domain| n.checked_mul(domain.len()))?;
         if filtering.checked_add(assignments.checked_mul(rest_nodes.max(1))?)? > work {
             return None;
         }
     }
     // A count in mixed radix over the domains, the first variable fastest.
-    let mut at = vec![0usize; vars.len()];
+    let mut at = vec![0u64; vars.len()];
     loop {
         let mut model = Model::new();
         for ((input, domain), &i) in vars.iter().zip(&domains).zip(&at) {
-            model.assign(pool, input.var, domain.get(i)?.clone()).ok()?;
+            let value = value_of(domain.get(i)?, input.width);
+            model.assign(pool, input.var, value).ok()?;
         }
         let mut evaluator = Evaluator::new(pool, &model);
         if rest

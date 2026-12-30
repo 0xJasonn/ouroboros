@@ -70,7 +70,7 @@ impl Remote {
 struct Known {
     accounts: BTreeMap<Address, Remote>,
     slots: BTreeMap<(Address, U256), U256>,
-    /// Whether something was fetched since the cache file was read.
+    /// Whether something was fetched since the cache file was read or last written.
     fresh: bool,
 }
 
@@ -219,7 +219,8 @@ impl Fork {
         Ok(value)
     }
 
-    /// Slots `keys` of `address`, in their order; the ones not yet known in one batch.
+    /// Slots `keys` of `address`, in their order; the ones not yet known are fetched
+    /// together, in as few requests as the endpoint allows.
     pub fn slots(&self, address: Address, keys: &[U256]) -> Result<Vec<U256>, FetchError> {
         let missing: Vec<U256> = {
             let known = self.known();

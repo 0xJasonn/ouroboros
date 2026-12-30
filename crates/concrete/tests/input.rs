@@ -12,7 +12,8 @@ use alloy_json_abi::Function;
 use alloy_primitives::{Address, U256, address};
 use ouroboros_concrete::input::{
     Domain, MAX_ARRAY, MAX_BYTES, MAX_LEARNED, MAX_TUPLES, Rng, calldata, draw, draw_call,
-    leaf_words, mutate_call, set_leaf, shrink_call, shrinks, uint_leaves, value, word_within,
+    holdings, leaf_words, leaves, magnitude, mutate_call, round, set_leaf, shrink_call, shrinks,
+    uint_leaves, value, word_within,
 };
 use ouroboros_evm::abi::{ArgValue, Scalar, Type};
 use ouroboros_expr::Width;
@@ -655,6 +656,136 @@ fn a_value_stays_within_its_maximum_and_takes_both_ends() {
     );
 }
 
+/// Whether `amount` is a digit from 1 to 9 times a power of ten.
+fn is_round(amount: U256) -> bool {
+    let ten = U256::from(10u8);
+    let mut rest = amount;
+    while !rest.is_zero() && (rest % ten).is_zero() {
+        rest /= ten;
+    }
+    (U256::from(1u8)..=U256::from(9u8)).contains(&rest)
+}
+
+/// A round amount is a digit times a power of ten no more than its maximum, at every
+/// magnitude that fits, and 0 only when the maximum is.
+#[test]
+fn a_round_amount_is_a_digit_times_a_power_of_ten_within_its_maximum() {
+    let mut rng = Rng::new(41);
+    assert!((0..20).all(|_| round(&mut rng, U256::ZERO, U256::ZERO).is_zero()));
+    assert!((0..20).all(|_| round(&mut rng, U256::from(1u8), U256::ZERO) == U256::from(1u8)));
+    for max in [
+        U256::from(5u8),
+        U256::from(250u16),
+        U256::from(200u128 * 10u128.pow(18)),
+        U256::MAX,
+    ] {
+        let amounts: Vec<U256> = (0..2000)
+            .map(|_| round(&mut rng, max, U256::ZERO))
+            .collect();
+        assert!(
+            amounts
+                .iter()
+                .all(|&amount| amount <= max && is_round(amount)),
+            "{max}"
+        );
+    }
+    let ether = U256::from(10u128.pow(18));
+    let wide: Vec<U256> = (0..4000)
+        .map(|_| round(&mut rng, U256::MAX, U256::ZERO))
+        .collect();
+    // 10^0 to 10^77: the largest fits a word, and an ether's worth comes up.
+    assert!(
+        wide.iter()
+            .any(|&amount| amount >= U256::from(10u8).pow(U256::from(77u8)))
+    );
+    assert!(
+        wide.iter()
+            .any(|&amount| amount / ether >= U256::from(1u8) && amount / ether < U256::from(10u8))
+    );
+    assert!(
+        wide.contains(&U256::from(1u8)) || wide.iter().any(|&amount| amount < U256::from(10u8))
+    );
+}
+
+/// Half of the round amounts near an amount are within its power of ten and the three below;
+/// with nothing to be near, few are.
+#[test]
+fn a_round_amount_near_a_holding_keeps_to_its_scale() {
+    let mut rng = Rng::new(53);
+    let near = U256::from(200u128 * 10u128.pow(18));
+    let scale = |amount: &U256| {
+        *amount >= U256::from(10u128.pow(17)) && *amount < U256::from(10u128.pow(21))
+    };
+    let close = (0..2000)
+        .map(|_| round(&mut rng, U256::MAX, near))
+        .filter(scale)
+        .count();
+    assert!(close > 900, "{close}");
+    let anywhere = (0..2000)
+        .map(|_| round(&mut rng, U256::MAX, U256::ZERO))
+        .filter(scale)
+        .count();
+    assert!(anywhere < 200, "{anywhere}");
+}
+
+/// What a sender holds is cut into all of it, a half, a tenth, a hundredth and all but one,
+/// none zero and each once.
+#[test]
+fn a_balance_is_cut_into_its_whole_half_tenth_hundredth_and_all_but_one() {
+    let n = U256::from;
+    assert_eq!(
+        holdings(n(1000u64)),
+        [n(10), n(100), n(500), n(999), n(1000)]
+    );
+    assert_eq!(holdings(n(1u64)), [n(1)]);
+    assert_eq!(holdings(n(2u64)), [n(1), n(2)]);
+    assert_eq!(holdings(U256::ZERO), Vec::<U256>::new());
+}
+
+/// A `msg.value` takes the cuts of its maximum and round amounts within it.
+#[test]
+fn a_value_takes_cuts_of_its_maximum_and_round_amounts() {
+    let mut rng = Rng::new(43);
+    let most = U256::from(200u128 * 10u128.pow(18));
+    let values: Vec<U256> = (0..1200).map(|_| value(&mut rng, most)).collect();
+    assert!(values.iter().all(|&value| value <= most));
+    for cut in holdings(most) {
+        assert!(values.contains(&cut), "{cut}");
+    }
+    let round = values
+        .iter()
+        .filter(|&&value| !value.is_zero() && value != most && is_round(value))
+        .count();
+    assert!(round > 120, "{round}");
+}
+
+/// A `uintN` argument's fresh draw takes the sender's cuts that fit it and round amounts
+/// within its width; a `bytesN` takes neither.
+#[test]
+fn a_uint_argument_draws_what_its_sender_holds_and_round_amounts() {
+    let mut domain = domain();
+    let most = U256::from(200u128 * 10u128.pow(18));
+    domain.holdings = holdings(most);
+    let mut rng = Rng::new(47);
+    let (inputs, _) = signature("f(uint256,uint8,bytes32)");
+    let draws: Vec<Vec<ArgValue<U256>>> = (0..3000)
+        .map(|_| draw_call(&inputs, &[], &domain, &mut rng))
+        .collect();
+    let at = |at: usize| draws.iter().filter_map(move |args| leaf(&args[at]));
+    for cut in holdings(most) {
+        assert!(at(0).any(|leaf| leaf == cut), "{cut}");
+    }
+    // Round amounts past the small numbers' range, none of them a cut.
+    let round = at(0)
+        .filter(|&leaf| {
+            leaf >= U256::from(1000u16) && is_round(leaf) && !holdings(most).contains(&leaf)
+        })
+        .count();
+    assert!(round > 100, "{round}");
+    assert!(at(1).all(|leaf| leaf <= U256::from(255u8)));
+    assert!(!at(2).any(|leaf| holdings(most).contains(&leaf)));
+}
+
 /// A word from the domain reaches a number argument only if its type holds it: an `intN`
 /// takes the negative words its width holds, as its leaf.
 #[test]
@@ -832,4 +963,101 @@ fn uint_leaves_are_the_unsigned_numbers_at_any_depth_in_order() {
     ];
     assert_eq!(uint_leaves(&args), [1u64, 4, 5, 7].map(U256::from));
     assert_eq!(uint_leaves(&[]), Vec::<U256>::new());
+}
+
+/// A leaf's type is its scalar's, inside arrays and structs too, and none for `bytes`.
+#[test]
+fn leaves_come_with_their_types() {
+    let uint = |bits| Scalar::parse(&format!("uint{bits}")).unwrap();
+    let address = Scalar::parse("address").unwrap();
+    let word = |scalar| ArgValue::Scalar(scalar, U256::ZERO);
+    let args = [
+        word(address),
+        ArgValue::Tuple(vec![word(uint(8)), word(uint(256))]),
+        word(address),
+    ];
+    assert_eq!(
+        leaves(&args),
+        [address, uint(8), uint(256), address].map(|scalar| (Some(scalar), U256::ZERO))
+    );
+    let (inputs, _) = signature("f(bytes,uint8)");
+    let mut rng = Rng::new(1);
+    let args: Vec<_> = inputs
+        .iter()
+        .map(|ty| draw(ty, &domain(), &mut rng))
+        .collect();
+    let types: Vec<_> = leaves(&args)
+        .into_iter()
+        .map(|(scalar, _)| scalar)
+        .collect();
+    assert_eq!(types.len(), leaf_words(&args).len());
+    assert_eq!(types.last(), Some(&Some(uint(8))));
+    assert!(types.iter().rev().skip(1).all(Option::is_none), "{types:?}");
+}
+
+/// A draw at a shared scale takes no amount from what the sender holds, which has a scale of
+/// its own.
+#[test]
+fn magnitudes_leave_out_the_senders_holdings() {
+    let held = U256::from(123_456_789u64);
+    let (inputs, _) = signature("f(uint256)");
+    let draws = |magnitudes| {
+        let mut domain = domain();
+        domain.words.clear();
+        domain.holdings = vec![held];
+        domain.magnitudes = magnitudes;
+        let mut rng = Rng::new(11);
+        (0..2000)
+            .filter(|_| leaf(&draw(&inputs[0], &domain, &mut rng)) == Some(held))
+            .count()
+    };
+    assert!(draws(None) > 0);
+    assert_eq!(draws(Some(9)), 0);
+}
+
+/// A magnitude is a digit times a power of ten up to the top, never past the type's range;
+/// each digit and each power up to the top comes up, and an `intN` takes both signs.
+#[test]
+fn magnitudes_are_digits_times_powers_of_ten_up_to_the_top() {
+    let mut rng = Rng::new(7);
+    let ten = U256::from(10u8);
+    let mut powers = [false; 4];
+    let mut digits = [false; 10];
+    for _ in 0..2000 {
+        let value = magnitude(Scalar::Uint(Width::WORD), 3, &mut rng);
+        let (mut digit, mut power) = (value, 0);
+        while digit % ten == U256::ZERO {
+            digit /= ten;
+            power += 1;
+        }
+        assert!(
+            digit >= U256::from(1u8) && digit <= U256::from(9u8),
+            "{value}"
+        );
+        assert!(power <= 3, "{value} past 10^3");
+        powers[power] = true;
+        digits[digit.to::<usize>()] = true;
+    }
+    assert!(powers.iter().all(|&seen| seen), "{powers:?}");
+    assert!(digits[1..].iter().all(|&seen| seen), "{digits:?}");
+    // 10^2 is the largest power a uint8 holds; 9 * 10^2 is clamped to 255.
+    for _ in 0..500 {
+        assert!(magnitude(Scalar::Uint(Width::BYTE), 77, &mut rng) <= U256::from(255u8));
+    }
+    let signed: Vec<U256> = (0..500)
+        .map(|_| magnitude(Scalar::Int(Width::BYTE), 77, &mut rng))
+        .collect();
+    assert!(
+        signed.iter().all(|&word| word <= U256::from(255u8)),
+        "{signed:?}"
+    );
+    assert!(
+        signed.iter().any(|&word| word > U256::from(127u8)),
+        "a negative"
+    );
+    assert!(
+        signed.iter().any(|&word| word <= U256::from(127u8)),
+        "a positive"
+    );
+    assert_eq!(magnitude(Scalar::Address, 5, &mut rng), U256::ZERO);
 }

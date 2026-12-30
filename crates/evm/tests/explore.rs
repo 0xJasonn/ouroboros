@@ -182,6 +182,176 @@ fn stage_2b_drops_a_side_with_a_product_that_stage_1_cannot() {
     assert_eq!(exploration.branches.infeasible, 1);
 }
 
+/// CALLVALUE DUP1 MUL PUSH1 2 EQ ISZERO PUSH1 11 JUMPI INVALID, and at 11: JUMPDEST STOP. The
+/// side that jumps, `x·x ≠ 2`, has a witness; the side that falls through, `x·x = 2`, only
+/// stage 2B refutes.
+const UNLESS_A_SQUARE_IS_TWO: [u8; 13] = [
+    0x34, 0x80, 0x02, 0x60, 0x02, 0x14, 0x15, 0x60, 0x0b, 0x57, 0xfe, 0x5b, 0x00,
+];
+
+/// The side the cheap stages leave open waits, unchecked, behind the side with a witness,
+/// though depth-first order runs it first: stopped at the first path to end, the exploration
+/// never pays stage 2B for it. Followed to the end, stage 2B drops it. Without
+/// [`Config::defer_unwitnessed`], depth-first order checks it at the fork.
+#[test]
+fn a_side_left_to_stage_2b_waits_behind_one_with_a_witness() {
+    let (_, all) = explored(&UNLESS_A_SQUARE_IS_TWO);
+    assert_eq!(outcomes(&all), [Outcome::Halted(Halt::Stop)]);
+    assert_eq!(all.branches.infeasible, 1);
+    let first = |config: &Config| {
+        let mut pool = ExprPool::new();
+        let env = Env::default();
+        let state = State::new(&mut pool, &Program::decode(&UNLESS_A_SQUARE_IS_TWO), &env);
+        explore_tx_until(
+            &mut pool,
+            &state,
+            &TxInput::new(&env),
+            config,
+            &NoArtifacts,
+            &mut |_, paths| !paths.is_empty(),
+        )
+    };
+    let stopped = first(&Config::default());
+    assert_eq!(outcomes(&stopped), [Outcome::Halted(Halt::Stop)]);
+    assert_eq!(stopped.branches.infeasible, 0, "{:?}", stopped.branches);
+    assert_eq!(stopped.branches.stage2.exact, 0, "{:?}", stopped.branches);
+    let in_order = first(&Config {
+        defer_unwitnessed: false,
+        ..Config::default()
+    });
+    assert_eq!(outcomes(&in_order), [Outcome::Halted(Halt::Stop)]);
+    assert_eq!(in_order.branches.infeasible, 1, "{:?}", in_order.branches);
+}
+
+/// Behind eight forks, `x·x = 2` for a word of calldata each, is an `INVALID`, which the checker
+/// can't rule out with stage 2B off; the other sides loop over the rest of the calldata, which
+/// leaves a path waiting at each word. A hunt's paths without a witness take turns all the same,
+/// and one goes on past the next such fork: the hunt is at the `INVALID` within 60 steps, with
+/// paths still waiting.
+#[test]
+fn a_hunt_follows_a_path_without_a_witness_while_others_wait() {
+    for by_dives in [false, true] {
+        follows_a_path_without_a_witness(by_dives);
+    }
+}
+
+fn follows_a_path_without_a_witness(by_dives: bool) {
+    let loop_at = 8 * 12 + 1;
+    let mut code = Vec::new();
+    for word in 0..8u8 {
+        // PUSH1 32·word CALLDATALOAD DUP1 MUL PUSH1 2 EQ ISZERO PUSH1 loop_at JUMPI
+        code.extend([
+            0x60,
+            32 * word,
+            0x35,
+            0x80,
+            0x02,
+            0x60,
+            0x02,
+            0x14,
+            0x15,
+            0x60,
+            loop_at,
+            0x57,
+        ]);
+    }
+    code.push(0xfe);
+    // JUMPDEST PUSH2 256, then: JUMPDEST DUP1 CALLDATALOAD PUSH1 on JUMPI STOP, and at on:
+    // JUMPDEST PUSH1 32 ADD PUSH1 back JUMP
+    code.extend([0x5b, 0x61, 0x01, 0x00]);
+    code.extend([0x5b, 0x80, 0x35, 0x60, loop_at + 11, 0x57, 0x00]);
+    code.extend([0x5b, 0x60, 0x20, 0x01, 0x60, loop_at + 4, 0x56]);
+    let config = Config {
+        branch_budget: Budget {
+            exact: false,
+            ..Budget::default()
+        },
+        hunt: Some(60),
+        hunt_unwitnessed: !by_dives,
+        hunt_dives: by_dives,
+        loop_bound: None,
+        ..Config::default()
+    };
+    let exploration = explore_with(&mut ExprPool::new(), &code, &config);
+    assert!(exploration.dropped > 0);
+    assert!(
+        outcomes(&exploration).contains(&Outcome::Halted(Halt::InvalidOpcode(0xfe))),
+        "{:?}",
+        exploration.paths
+    );
+}
+
+/// Each path of six forks, two of them on what the checker can't decide, returns the sides it took:
+/// a hunt by dives with room for all of them ends the paths a proof does, each once.
+#[test]
+fn a_hunt_by_dives_with_room_for_all_paths_ends_each_once() {
+    // PUSH0, the sides so far
+    let mut code = vec![0x5f];
+    for word in 0..6u8 {
+        // PUSH1 1 SHL PUSH1 32·word CALLDATALOAD
+        code.extend([0x60, 0x01, 0x1b, 0x60, 32 * word, 0x35]);
+        if word % 3 == 1 {
+            // DUP1 MUL PUSH1 2 EQ
+            code.extend([0x80, 0x02, 0x60, 0x02, 0x14]);
+        }
+        // PUSH1 next JUMPI PUSH1 1 ADD, and at next: JUMPDEST
+        let next = u8::try_from(code.len()).unwrap() + 6;
+        code.extend([0x60, next, 0x57, 0x60, 0x01, 0x01, 0x5b]);
+    }
+    // PUSH0 MSTORE PUSH1 32 PUSH0 RETURN
+    code.extend([0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3]);
+    let ended = |hunt: Option<u64>| {
+        let config = Config {
+            branch_budget: Budget {
+                exact: false,
+                ..Budget::default()
+            },
+            hunt,
+            hunt_dives: hunt.is_some(),
+            merge_diamonds: false,
+            ..Config::default()
+        };
+        let exploration = explore_with(&mut ExprPool::new(), &code, &config);
+        assert_eq!(exploration.dropped, 0);
+        let mut ended: Vec<String> = (outcomes(&exploration).iter())
+            .map(|outcome| format!("{outcome:?}"))
+            .collect();
+        ended.sort();
+        ended
+    };
+    let all = ended(None);
+    assert_eq!(all.len(), 64);
+    assert!(all.windows(2).all(|pair| pair[0] != pair[1]), "{all:?}");
+    assert_eq!(ended(Some(10_000)), all);
+}
+
+/// The side that runs first loops over the calldata and forks at each word, both ways on into the
+/// loop, so none of its paths ever ends; the other is an `INVALID`. A hunt that waited for a path
+/// to end would never get there.
+#[test]
+fn a_hunt_leaves_a_side_whose_paths_do_not_end() {
+    // PUSH0 CALLDATALOAD PUSH1 failure JUMPI PUSH1 32
+    let mut code = vec![0x5f, 0x35, 0x60, 21, 0x57, 0x60, 0x20];
+    // JUMPDEST DUP1 CALLDATALOAD PUSH1 on JUMPI, and at on: JUMPDEST PUSH1 32 ADD PUSH1 back JUMP STOP
+    code.extend([0x5b, 0x80, 0x35, 0x60, 13, 0x57]);
+    code.extend([0x5b, 0x60, 0x20, 0x01, 0x60, 7, 0x56, 0x00]);
+    // At failure: JUMPDEST INVALID
+    code.extend([0x5b, 0xfe]);
+    let config = Config {
+        hunt: Some(400),
+        hunt_dives: true,
+        loop_bound: None,
+        merge_diamonds: false,
+        ..Config::default()
+    };
+    let exploration = explore_with(&mut ExprPool::new(), &code, &config);
+    assert!(exploration.dropped > 0);
+    assert_eq!(
+        outcomes(&exploration),
+        [Outcome::Halted(Halt::InvalidOpcode(0xfe))]
+    );
+}
+
 #[test]
 fn a_side_the_checker_cant_decide_is_explored_without_a_witness() {
     // No square is 2 mod 2^256, but stage 1 can't prove that, and stage 2B is off.
@@ -310,6 +480,19 @@ fn the_path_limit_reports_the_sides_it_cuts() {
         outcomes(&exploration),
         [cut(1), cut(2), stop.clone(), cut(1), cut(2), stop]
     );
+}
+
+/// Stage 2B, which runs as the limit cuts the side that jumps, refutes it: the side that falls
+/// through is still followed.
+#[test]
+fn the_path_limit_keeps_the_side_beside_an_infeasible_one() {
+    let config = Config {
+        path_limit: 1,
+        ..Config::default()
+    };
+    let exploration = explore_with(&mut ExprPool::new(), &NO_SQUARE_IS_TWO, &config);
+    assert_eq!(outcomes(&exploration), [Outcome::Halted(Halt::Stop)]);
+    assert_eq!(exploration.branches.infeasible, 1);
 }
 
 #[test]

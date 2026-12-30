@@ -29,6 +29,11 @@ pub(super) struct Mocks {
 }
 
 impl Mocks {
+    /// Whether a call may be answered by a mock, or run another account's code.
+    pub(super) fn any(&self) -> bool {
+        !self.calls.is_empty() || !self.functions.is_empty()
+    }
+
     pub(super) fn map_exprs(&self, f: &mut impl FnMut(ExprId) -> ExprId) -> Self {
         Self {
             calls: self.calls.iter().map(|mock| mock.map_exprs(f)).collect(),

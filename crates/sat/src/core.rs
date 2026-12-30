@@ -568,8 +568,8 @@ impl<Cb: Callbacks> Solver<Cb> {
         self.v.monotone_assumption = b;
     }
 
-    /// Analyzes final conflict calling [`Th::on_final_lit_explanation`] on each clause used.
-    /// This method does not preform garbage collection so it keeps [`ClauseRef`]s stable.
+    /// Analyzes final conflict calling [`Theory::on_final_lit_explanation`] on each clause used.
+    /// This method does not preform garbage collection so it keeps [`ClauseRef`](crate::theory::ClauseRef)s stable.
     ///
     /// Panics if the solver is not in a conflict state
     pub fn analyze_final_conflict<Th: Theory>(&mut self, th: &mut Th) {

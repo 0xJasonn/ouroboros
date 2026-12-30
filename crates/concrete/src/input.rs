@@ -80,7 +80,8 @@ pub struct Domain {
     pub words: Vec<U256>,
     /// `bytes` and `string` values to favour: the literals of the code a run deploys, and
     /// calldata for the functions of code no artifact describes. A `bytes` or `string`
-    /// argument takes one a third of the time, whatever its length.
+    /// argument takes one a third of the time, whatever its length, or a sixth where
+    /// `learned_bytes` has some of its kind.
     pub strings: Vec<Vec<u8>>,
     /// Structs to favour, by type: for each static tuple type an argument has, the values
     /// calls succeeded with and events and returns showed, each once and at most
@@ -98,6 +99,16 @@ pub struct Domain {
     /// `bytes` or `string` argument takes one of its own kind half the time it takes a
     /// dictionary value.
     pub learned_bytes: [Vec<Vec<u8>>; 2],
+    /// What the sender of the call being drawn holds, as [`holdings`] cuts it: a `uintN`
+    /// argument's amounts draw from these half the time, as an amount is most often bounded
+    /// by what its caller holds.
+    pub holdings: Vec<U256>,
+    /// With `Some(top)`, half the number draws that take no dictionary value are a digit
+    /// times a power of ten up to `10^top` ([`magnitude`]): amounts of every size, where
+    /// the other draws give edges, small numbers, powers of two and whole words. A check
+    /// test's `--sample` picks `top` afresh for each call, so its arguments share a scale,
+    /// as a pool's deposits do; the fuzzer leaves it `None`.
+    pub magnitudes: Option<usize>,
 }
 
 /// The longest dynamic array drawn.
@@ -126,6 +137,8 @@ impl Domain {
             tuples: Vec::new(),
             fixed: std::array::from_fn(|_| Vec::new()),
             learned_bytes: [Vec::new(), Vec::new()],
+            holdings: Vec::new(),
+            magnitudes: None,
         }
     }
 
@@ -390,16 +403,71 @@ fn is_static(ty: &Type) -> bool {
     }
 }
 
-/// A `msg.value` from 0 to `max`: 0, `max`, any 64-bit amount or any word, a quarter of the
-/// time each, the last two reduced into the range.
+/// A `msg.value` from 0 to `max`, what the sender may send: 0, `max`, a cut of it
+/// ([`holdings`]), a round amount ([`round`]), any 64-bit amount or any word, a sixth of
+/// the time each, the last two reduced into the range.
 pub fn value(rng: &mut Rng, max: U256) -> U256 {
     let within = |word: U256| max.checked_add(U256::from(1)).map_or(word, |n| word % n);
-    match rng.below(4) {
+    match rng.below(6) {
         0 => U256::ZERO,
         1 => max,
-        2 => within(U256::from(rng.next_u64())),
+        2 => pick(rng, &holdings(max)),
+        3 => round(rng, max, max),
+        4 => within(U256::from(rng.next_u64())),
         _ => within(rng.word()),
     }
+}
+
+/// The cuts of `balance` an amount is most often drawn as: all of it, a half, a tenth, a
+/// hundredth, and all but one, each once and none zero.
+pub fn holdings(balance: U256) -> Vec<U256> {
+    let mut cuts: Vec<U256> = [
+        balance,
+        balance / U256::from(2u8),
+        balance / U256::from(10u8),
+        balance / U256::from(100u8),
+        balance.saturating_sub(U256::from(1u8)),
+    ]
+    .into_iter()
+    .filter(|cut| !cut.is_zero())
+    .collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+    cuts
+}
+
+/// A round amount no more than `max`: `m * 10^k` for a digit `m` from 1 to 9, `k` as likely
+/// as any other that fits, or half the time, when `near` isn't 0, one of `near`'s power of
+/// ten and the three below it. Token amounts and the bounds checked on them are decimal (a
+/// token of 18 decimals, of 6, a cap of a million), which neither a power of two nor a random
+/// word lands on, and an amount a caller can move is near what it holds: of the 78 powers a
+/// word holds, three are an ether's scale. 0 when `max` is.
+pub fn round(rng: &mut Rng, max: U256, near: U256) -> U256 {
+    let ten = U256::from(10u8);
+    let mut powers = 0;
+    let mut power = U256::from(1u8);
+    while power <= max {
+        powers += 1;
+        let Some(next) = power.checked_mul(ten) else {
+            break;
+        };
+        power = next;
+    }
+    if powers == 0 {
+        return U256::ZERO;
+    }
+    let scale = near.min(max).checked_log10().unwrap_or(0);
+    let k = if !near.is_zero() && rng.one_in(2) {
+        scale.saturating_sub(rng.below(4))
+    } else {
+        rng.below(powers)
+    };
+    let power = ten.pow(U256::from(k));
+    let digit = U256::from(1 + rng.below(9));
+    power
+        .checked_mul(digit)
+        .filter(|amount| *amount <= max)
+        .unwrap_or(power)
 }
 
 /// One of `words` (sorted) from `least` to `most`, each as likely, if any is: the dictionary
@@ -496,13 +564,13 @@ fn data(chunks: &[(U256, usize)]) -> Vec<u8> {
 }
 
 /// The largest value of `scalar`, as a leaf: all its bits set.
-fn mask(scalar: Scalar) -> U256 {
+pub fn mask(scalar: Scalar) -> U256 {
     scalar.width().mask()
 }
 
-/// A leaf of `scalar`: an edge of its range, a small number, a power of two, or any value,
-/// always within its width. For `intN` the powers of two include the minimum, so the
-/// edges leave it out.
+/// A leaf of `scalar`: an edge of its range, a small number, a power of two, for a `uintN`
+/// an amount ([`amount`]), or any value, always within its width. For `intN` the powers of
+/// two include the minimum, so the edges leave it out.
 fn draw_scalar(scalar: Scalar, domain: &Domain, rng: &mut Rng) -> U256 {
     let mask = mask(scalar);
     let bits = usize::from(scalar.width().bits());
@@ -521,10 +589,27 @@ fn draw_scalar(scalar: Scalar, domain: &Domain, rng: &mut Rng) -> U256 {
             return word;
         }
     }
+    if let Some(top) = domain.magnitudes
+        && let Scalar::Uint(_) | Scalar::Int(_) = scalar
+        && rng.one_in(2)
+    {
+        return magnitude(scalar, top, rng);
+    }
     match scalar {
         Scalar::Bool => U256::from(rng.next_u64() & 1),
         Scalar::Address => domain.address(rng),
-        Scalar::Uint(_) | Scalar::FixedBytes(_) => match rng.below(5) {
+        // An amount at a scale of its own would only thin out magnitudes, which share one.
+        Scalar::Uint(_) => match rng.below(if domain.magnitudes.is_none() { 6 } else { 5 }) {
+            0 => pick(
+                rng,
+                &[U256::ZERO, U256::from(1u8), mask, mask - U256::from(1u8)],
+            ),
+            1 => U256::from(rng.next_u64() % 1000) & mask,
+            2 => U256::from(1u8) << rng.below(bits),
+            3 if domain.magnitudes.is_none() => amount(mask, domain, rng),
+            _ => rng.word() & mask,
+        },
+        Scalar::FixedBytes(_) => match rng.below(5) {
             0 => pick(
                 rng,
                 &[U256::ZERO, U256::from(1u8), mask, mask - U256::from(1u8)],
@@ -549,6 +634,45 @@ fn draw_scalar(scalar: Scalar, domain: &Domain, rng: &mut Rng) -> U256 {
                 _ => rng.word() & mask,
             }
         }
+    }
+}
+
+/// An amount no more than `mask`: half the time a cut of what the sender holds
+/// ([`Domain::holdings`]) if one fits, else a round amount ([`round`]) near the most it
+/// holds.
+fn amount(mask: U256, domain: &Domain, rng: &mut Rng) -> U256 {
+    let fits = domain.holdings.partition_point(|&cut| cut <= mask);
+    if fits > 0 && rng.one_in(2) {
+        return pick(rng, domain.holdings.get(..fits).unwrap_or_default());
+    }
+    let most = domain.holdings.last().copied().unwrap_or_default();
+    round(rng, mask, most)
+}
+
+/// A digit from 1 to 9 times a power of ten up to `10^top`, each such power that fits
+/// `scalar` as likely, at most its largest value; for `intN` either sign. Any other scalar
+/// draws 0.
+pub fn magnitude(scalar: Scalar, top: usize, rng: &mut Rng) -> U256 {
+    let ten = U256::from(10u8);
+    let (most, signed) = match scalar {
+        Scalar::Uint(_) => (mask(scalar), false),
+        Scalar::Int(_) => (mask(scalar) >> 1usize, true),
+        Scalar::Bool | Scalar::Address | Scalar::FixedBytes(_) => return U256::ZERO,
+    };
+    let digit = U256::from(1 + rng.below(9));
+    let mut powers = 0;
+    let mut power = U256::from(1u8);
+    while powers < top && power <= most / ten {
+        power *= ten;
+        powers += 1;
+    }
+    let value = digit
+        .saturating_mul(ten.pow(U256::from(rng.below(powers + 1))))
+        .min(most);
+    if signed && rng.one_in(2) {
+        U256::ZERO.wrapping_sub(value) & mask(scalar)
+    } else {
+        value
     }
 }
 
@@ -630,8 +754,8 @@ fn children(ty: &Type) -> (Option<&Type>, Vec<&Type>) {
 }
 
 /// `value`, of type `ty`, with one small change somewhere in it: a leaf tweaked or redrawn,
-/// a dynamic array grown or shrunk by one item, or `bytes` resized or one of its bytes
-/// changed. It stays a value of `ty`.
+/// a dynamic array grown or shrunk by one item, or `bytes` resized, redrawn or one of
+/// its bytes changed. It stays a value of `ty`.
 pub fn mutate(value: &mut ArgValue<U256>, ty: &Type, domain: &Domain, rng: &mut Rng) {
     let (element, members) = children(ty);
     match value {
@@ -853,6 +977,29 @@ pub fn set_leaf(args: &[ArgValue<U256>], leaf: usize, value: U256) -> Vec<ArgVal
             })
         })
         .collect()
+}
+
+/// Each leaf of `args`, numbered as [`leaf_words`] numbers them, with its scalar type: `None` for
+/// a chunk of `bytes`.
+pub fn leaves(args: &[ArgValue<U256>]) -> Vec<(Option<Scalar>, U256)> {
+    fn collect(value: &ArgValue<U256>, out: &mut Vec<(Option<Scalar>, U256)>) {
+        match value {
+            ArgValue::Scalar(scalar, leaf) => out.push((Some(*scalar), *leaf)),
+            ArgValue::Bytes { chunks: parts, .. } => {
+                out.extend(parts.iter().map(|&(leaf, _)| (None, leaf)));
+            }
+            ArgValue::Array { items, .. } | ArgValue::Tuple(items) => {
+                for item in items {
+                    collect(item, out);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for arg in args {
+        collect(arg, &mut out);
+    }
+    out
 }
 
 /// The mask of each leaf of `value`, in `map` order: its type's for a scalar, a chunk's

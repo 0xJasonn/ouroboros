@@ -569,7 +569,7 @@ fn slots_offset_by_their_own_hash_input_compare_by_that_input() {
 fn an_offset_with_many_bits_its_hash_input_leaves_free_keeps_the_equality() {
     let mut pool = ExprPool::new();
     let id = pool.fresh_var("id", WORD);
-    // Sixteen bytes of `id` overwritten: `2 * id` has 2^129 values for one hash input.
+    // Sixteen bytes of `id` overwritten: `2 * id` has 2^128 values for one hash input.
     let slot = solady_slot(&mut pool, id, 16);
     let zero = pool.word(U256::ZERO);
     let formula = slot_eq(&mut pool, slot, zero, &mut PathFacts::new(&[])).unwrap();

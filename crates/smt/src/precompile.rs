@@ -11,9 +11,10 @@
 //! - Each value the pool computed from concrete bytes, if the query names it and it is at
 //!   least `2^64`, is the function's value there, so an application at an equal input
 //!   gives it. A `ripemd160` hash counts as named also as Solidity holds it, a `bytes20`
-//!   shifted to the word's top. As with Keccak's known hashes, only values that large: the query can name
-//!   one only after the pool computed it, so a query's text doesn't depend on what else the
-//!   pool has run by the time it is built. Leaving the rest out only allows more models.
+//!   shifted to the word's top. As with Keccak's known hashes, only values that large: the
+//!   query can name one only after the pool computed it, so a query's text doesn't depend on
+//!   what else the pool has run by the time it is built. Leaving the rest out only allows
+//!   more models.
 
 use std::collections::BTreeSet;
 

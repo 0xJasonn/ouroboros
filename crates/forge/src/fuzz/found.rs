@@ -1,6 +1,8 @@
 //! The coverage the kept calls found, by where each call came from: the fuzzer's own draws
-//! (`call`, `mutated`, `repeat`, `transplant`, a chain's `tail` property), the directed calls,
-//! the input domains or the symbolic worker (`worker`, `gap`). The run reports it at its end,
+//! (`call`, `mutated`, `repeat`, `transplant`, a chain's `tail` property, and
+//! `value-argument`, `value-dictionary` and `delay-dictionary` for a value or delay taken from
+//! there), `unblock`, an objective's `climb`, the input domains (`domain`) or the symbolic
+//! worker (`symbolic`, `gap`). The run reports it at its end,
 //! so a helper's share of the coverage shows beside the fuzzer's, as Echidna labels each
 //! worker's finds.
 
@@ -11,28 +13,26 @@ use std::fmt;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Found(BTreeMap<&'static str, Finds>);
 
-/// What one source's calls found: how many calls found anything, and the paths, changed
-/// slots and value buckets new to the campaign among them.
+/// What one source's calls found: how many calls found anything, and the paths and
+/// changed slots new to the campaign among them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Finds {
     pub calls: u64,
     pub paths: u64,
     pub slots: u64,
-    pub values: u64,
 }
 
 impl Found {
-    /// Counts a call from `source` that found `[paths, slots, values]`; one that found none
+    /// Counts a call from `source` that found `[paths, slots]`; one that found none
     /// isn't counted.
-    pub(super) fn add(&mut self, source: &'static str, [paths, slots, values]: [usize; 3]) {
-        if paths == 0 && slots == 0 && values == 0 {
+    pub(super) fn add(&mut self, source: &'static str, [paths, slots]: [usize; 2]) {
+        if paths == 0 && slots == 0 {
             return;
         }
         let finds = self.0.entry(source).or_default();
         finds.calls += 1;
         finds.paths += count(paths);
         finds.slots += count(slots);
-        finds.values += count(values);
     }
 
     /// Adds another campaign's finds, as a parallel run sums its workers'.
@@ -42,7 +42,6 @@ impl Found {
             finds.calls += other.calls;
             finds.paths += other.paths;
             finds.slots += other.slots;
-            finds.values += other.values;
         }
     }
 
@@ -52,7 +51,7 @@ impl Found {
     }
 }
 
-/// `call 120 (98 paths, 20 slots, 7 values); worker 3 (2 paths, 1 slot, 0 values)`, the
+/// `call 120 (98 paths, 20 slots); symbolic 3 (2 paths, 1 slot)`, the
 /// sources by name; `none` when no call found anything.
 impl fmt::Display for Found {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -65,11 +64,10 @@ impl fmt::Display for Found {
             }
             write!(
                 f,
-                "{source} {} ({}, {}, {})",
+                "{source} {} ({}, {})",
                 finds.calls,
                 plural(finds.paths, "path"),
                 plural(finds.slots, "slot"),
-                plural(finds.values, "value"),
             )?;
         }
         Ok(())
@@ -96,36 +94,33 @@ mod tests {
     fn calls_that_found_nothing_are_left_out_and_sources_sum_across_campaigns() {
         let mut found = Found::default();
         assert_eq!(found.to_string(), "none");
-        found.add("call", [2, 1, 0]);
-        found.add("call", [0, 0, 0]);
-        found.add("worker", [1, 0, 1]);
+        found.add("call", [2, 1]);
+        found.add("call", [0, 0]);
+        found.add("worker", [1, 0]);
         assert_eq!(
             found.get("call"),
             Finds {
                 calls: 1,
                 paths: 2,
-                slots: 1,
-                values: 0
+                slots: 1
             }
         );
         let mut other = Found::default();
-        other.add("worker", [0, 2, 0]);
-        other.add("gap", [1, 0, 0]);
+        other.add("worker", [0, 2]);
+        other.add("gap", [1, 0]);
         found.merge(&other);
         assert_eq!(
             found.get("worker"),
             Finds {
                 calls: 2,
                 paths: 1,
-                slots: 2,
-                values: 1
+                slots: 2
             }
         );
         assert_eq!(found.get("domain"), Finds::default());
         assert_eq!(
             found.to_string(),
-            "call 1 (2 paths, 1 slot, 0 values); gap 1 (1 path, 0 slots, 0 values); \
-             worker 2 (1 path, 2 slots, 1 value)"
+            "call 1 (2 paths, 1 slot); gap 1 (1 path, 0 slots); worker 2 (1 path, 2 slots)"
         );
     }
 }

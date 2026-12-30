@@ -37,7 +37,7 @@ const CELL_LEMMAS: usize = 8;
 /// [`Arith::cells`]).
 const CELL_ROUNDS: u64 = 4;
 
-/// The [`Solver::by_sat_var`] entry of a SAT variable that is no atom's.
+/// The [`Arith::by_sat_var`] entry of a SAT variable that is no atom's.
 const NO_ATOM: u32 = u32::MAX;
 
 /// Work limits for a solver, counted over all its solves. Each counts work, never time, so an
@@ -50,9 +50,11 @@ pub struct Limits {
     pub pivots: u64,
     /// Branch-and-bound splits on fractional integer variables.
     pub branches: u64,
-    /// Rounds of theory lemmas: bounds the rows imply, and refinements of products the model
-    /// got wrong.
+    /// Rounds of theory lemmas: bounds the rows or products imply, and lemmas about products.
+    /// Rounds of cell lemmas, of only axioms and of only narrow product bounds don't count.
     pub lemmas: u64,
+    /// Big-number arithmetic, in 64-bit words of the operands ([`crate::rat_work`]).
+    pub arith: u64,
 }
 
 /// Work done by a solver so far.
@@ -62,6 +64,7 @@ pub struct Work {
     pub pivots: u64,
     pub branches: u64,
     pub lemmas: u64,
+    pub arith: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,10 +72,11 @@ pub enum Answer {
     /// A value for every variable, integral where the variable is an integer, that satisfies
     /// the clauses.
     Sat(Vec<Rat>),
-    /// Every theory conflict on the way had a checked Farkas certificate.
+    /// Every conflict among the rows or equations on the way had a checked certificate, Farkas
+    /// or GCD. Two contradicting bounds on one variable need none.
     Unsat,
-    /// A limit ran out, or a theory conflict failed its certificate check (an engine bug, so
-    /// the answer is withheld rather than trusted).
+    /// A limit ran out, or a theory conflict or lemma failed its check (an engine bug, so the
+    /// answer is withheld rather than trusted).
     Unknown,
 }
 
@@ -85,14 +89,21 @@ struct Meter {
     pivots: Cell<u64>,
     branches: Cell<u64>,
     lemmas: Cell<u64>,
+    /// [`crate::rat_work`] when the solver was made.
+    arith_start: u64,
 }
 
 impl Meter {
+    fn arith(&self) -> u64 {
+        crate::rat_work().saturating_sub(self.arith_start)
+    }
+
     fn exceeded(&self) -> bool {
         self.conflicts.get() > self.limits.conflicts
             || self.pivots.get() > self.limits.pivots
             || self.branches.get() > self.limits.branches
             || self.lemmas.get() > self.limits.lemmas
+            || self.arith() > self.limits.arith
     }
 }
 
@@ -139,6 +150,7 @@ impl Solver {
             pivots: Cell::new(0),
             branches: Cell::new(0),
             lemmas: Cell::new(0),
+            arith_start: crate::rat_work(),
         });
         let mut sat = platsat::Solver::new(SolverOpts::default(), Budget(Rc::clone(&meter)));
         let true_lit = Lit::new(sat.new_var_default(), true);
@@ -397,12 +409,13 @@ impl Solver {
             pivots: self.meter.pivots.get(),
             branches: self.meter.branches.get(),
             lemmas: self.meter.lemmas.get(),
+            arith: self.meter.arith(),
         }
     }
 }
 
 /// A constraint in normal form: `subject rel constant`, where the subject is one of the caller's
-/// variables or a slack for a sum, and `terms` is the subject over the caller's variables.
+/// variables or a slack for a sum.
 struct Normal {
     subject: Var,
     integer: bool,
@@ -890,7 +903,7 @@ impl Arith {
     /// variables. Only bounds worth asserting count, by the rule rows use. Whether any was added.
     ///
     /// A round counts toward the lemma limit only if some new bound leaves its variable a range
-    /// of more than 256 values. Narrower ranges hold finitely many bounds, so those rounds end
+    /// wider than 256. Narrower ranges hold finitely many bounds, so those rounds end
     /// on their own; counted, the case search of OpenZeppelin's InvMod17 steps through factors
     /// below 17 ran past the limit, where creep across a 256-bit range is what the limit is for.
     fn propagate_products(&mut self, acts: &mut TheoryArg<'_>) -> bool {
@@ -944,9 +957,9 @@ impl Arith {
     /// once per product, factor and value; whether there was one. Z3's nonlinear solver
     /// linearizes monomials with fixed variables the same way. Without it only a wrong model
     /// pins a product, and a Solady sqrt query, with `181 << s` fixed at 181, branched through
-    /// the shifted product's values one bisection at a time. The fractional path runs this last
-    /// before branching: earlier, the new rows sent 24 Sat queries of F23 and Quotient past
-    /// the lemma limit, and on the integral path it lost 2 more.
+    /// the shifted product's values one bisection at a time. The fractional path runs this after
+    /// the bounds' propagation: earlier, the new rows sent 24 Sat queries of F23 and Quotient
+    /// past the lemma limit, and on the integral path it lost 2 more.
     fn linearize(&mut self, acts: &mut TheoryArg<'_>) -> bool {
         let mut added = false;
         for k in 0..self.products.len() {
@@ -979,7 +992,7 @@ impl Arith {
     }
 
     /// `x = a → p = a·y` for `p = x·y`; whether it was added (an atom that normalizes to a
-    /// constant, as `p = 1·x` when `p` is `x`, needs no lemma).
+    /// constant, as `p = 1·y` when `p` is `y`, needs no lemma).
     fn pin(&mut self, p: usize, x: usize, y: usize, a: &Rat, acts: &mut TheoryArg<'_>) -> bool {
         let atoms = [
             Constraint {
@@ -1309,7 +1322,7 @@ impl Arith {
     }
 
     /// The literal for `c`, with atoms made on fresh SAT variables from `acts`. `None` when no
-    /// variable is left, which the product lemmas never produce: `p` keeps coefficient 1.
+    /// variable is left, as when a product is its own factor (see [`Arith::pin`]).
     fn lemma_atom(&mut self, c: &Constraint, acts: &mut TheoryArg<'_>) -> Option<Lit> {
         let normal = self.normalize(c)?;
         let (index, positive) = self.atom_for(&normal, || acts.new_var_default());
@@ -1376,15 +1389,19 @@ impl Arith {
         added
     }
 
-    /// Adds every axiom the model breaks (see [`Solver::axiom`]).
-    fn axioms(&mut self, values: &[Rat], acts: &mut TheoryArg<'_>) {
+    /// Adds every axiom the model breaks (see [`Solver::axiom`]); whether there was one. Where a
+    /// product is wrong they join another lemma's round instead of having one of their own:
+    /// counted apart, they spent the lemma limit before the pins, and F23 and Quotient lost 21
+    /// models.
+    fn axioms(&mut self, values: &[Rat], acts: &mut TheoryArg<'_>) -> bool {
+        let mut added = false;
         let Some(model) = self
             .inputs
             .iter()
             .map(|x| values.get(x.index()).cloned())
             .collect::<Option<Vec<Rat>>>()
         else {
-            return;
+            return false;
         };
         for k in 0..self.axioms.len() {
             let Some(Axiom {
@@ -1400,23 +1417,23 @@ impl Arith {
             {
                 continue;
             }
-            let lits: Option<Vec<Lit>> = clause.iter().map(|c| self.lemma_atom(c, acts)).collect();
+            // A constraint with no variables left here is false (a true one would have skipped the
+            // clause above), so it adds no literal. Kept, it has no atom, and the whole clause was
+            // dropped: the pairing axiom of two divisions of one dividend never reached the search.
+            let lits: Option<Vec<Lit>> = clause
+                .iter()
+                .filter(|c| c.terms.iter().any(|(_, a)| !a.is_zero()))
+                .map(|c| self.lemma_atom(c, acts))
+                .collect();
             if let Some(lits) = lits {
                 acts.add_theory_lemma(lits);
+                added = true;
             }
             if let Some(axiom) = self.axioms.get_mut(k) {
                 axiom.added = true;
             }
         }
-    }
-
-    /// [`Self::refine`] with the axioms the model breaks in the same round. A model breaks an
-    /// axiom only where some product is wrong, so the axioms ride on refinement's round
-    /// instead of a round of their own: counted apart, they spent the lemma limit before the
-    /// pins, and F23 and Quotient lost 21 models.
-    fn refine_with_axioms(&mut self, values: &[Rat], acts: &mut TheoryArg<'_>) -> bool {
-        self.axioms(values, acts);
-        self.refine(values, acts)
+        added
     }
 
     /// Adds lemmas for every product whose value in the model is wrong; whether there was one.
@@ -1965,8 +1982,8 @@ impl Arith {
             return false;
         };
         let (low, high) = poly::integer_cell(q, x0);
-        // The cell is checked again: no root in it, and the constraint fails at its ends. A
-        // cell that fails would be an engine bug; withhold the answer.
+        // The cell is checked again: the constraint fails at its ends, and, when it has both, no
+        // root is in it. A cell that fails would be an engine bug; withhold the answer.
         let (fails_at_ends, free) = match (&low, &high) {
             // No integer between `x0` and a root on either side: nothing to evaluate.
             (Some(l), Some(h)) if l > h => (true, true),
@@ -2256,13 +2273,16 @@ impl platsat::Theory for Arith {
         let values = self.simplex.model();
         if let Some((i, at)) = self.split(&values) {
             // The equations are solved together only where the search would otherwise split, so
-            // that they replace a branch and never the lemmas before it.
+            // that they replace a branch and never the lemmas before it. Axioms the model breaks
+            // come last, only when nothing else applies: beside every round's lemmas, they spent
+            // the lemma limit of OpenZeppelin ceilDiv on an exact quotient (Unknown at 16).
             if self.gcd_conflict(acts)
                 || self.cells(&values, acts)
                 || self.propagate(acts)
                 || self.propagate_products(acts)
                 || self.linearize(acts)
                 || self.diophantine(acts)
+                || self.axioms(&values, acts)
             {
                 return;
             }
@@ -2290,13 +2310,17 @@ impl platsat::Theory for Arith {
         // point, and a MulWad query walked its quotient down one unit a round while the
         // refutation needed `q < x`, a bound only a row implies. Rows before every pin derailed
         // a Solady sqrt query instead, which pins far apart.
+        // The axioms the model breaks join whatever round follows. Left to refinement's alone,
+        // which runs when no other lemma applies, one of Uniswap's `mulDiv` queries spent all 16
+        // rounds on the others without them.
+        let _ = self.axioms(&values, acts);
         if self.cells(&values, acts)
             || self.propagate_products(acts)
             || self.monotone(&values, acts)
             || (self.creeping(&values) && self.propagate(acts))
             || self.gaps(&values, acts)
             || self.identities(&values, acts)
-            || self.refine_with_axioms(&values, acts)
+            || self.refine(&values, acts)
         {
             return;
         }
@@ -2386,6 +2410,7 @@ mod tests {
             pivots: 10_000,
             branches: 100,
             lemmas: 100,
+            arith: u64::MAX,
         });
         let (u, v, w) = (
             solver.new_var(true),

@@ -15,7 +15,7 @@ with [Getting started](getting-started.md).
 ### Can a `FAIL` be wrong?
 
 Not in the sense of a made-up counterexample. Before a `FAIL` is printed, its inputs or
-call sequence are replayed on ouroboros's concrete interpreter, which runs evm2 (the EVM
+call sequence are replayed on ouroboros's concrete interpreter, which follows evm2 (the EVM
 forge runs) with exact gas, and the replay must fail the same way. If it doesn't, the
 verdict is `MISMATCH`: the replay ran out of gas, which the symbolic run doesn't model, or
 ouroboros has a modelling bug. A `FAIL` from `ouroboros fuzz` is
@@ -33,14 +33,15 @@ input. Where a row there says "assumed", a `PASS` relies on it.
 ### Why `BOUNDED` and not `PASS`?
 
 A limit left some inputs out, and the line names it: the loop bound (`--loop`, default 2),
-the invariant depth (`--invariant-depth`, default 2), a hash preimage, call gas, or fork
-storage. The test holds for every input within those limits. Raise the named limit to
+the invariant depth (`--invariant-depth`, default 2), dynamic argument lengths, the re-entry
+depth, a hash preimage, signatures, call gas or fork storage, for example. The test holds for every input within those limits. Raise the named limit to
 search further. `BOUNDED` exits with status 0, like `PASS`.
 
 ### What do `STUCK` and `UNKNOWN` mean?
 
 Neither says anything about the test. `STUCK` means some path couldn't be followed to its
-end, and the line says why: a symbolic jump target, an unsupported cheatcode, the step
+end, and the line says why: a symbolic argument to a cheatcode that needs a
+concrete one, an unsupported cheatcode, the step
 limit, too many paths or states. `UNKNOWN` means a final solver query ran past
 `--solver-timeout`. See [Troubleshooting](../crates/forge/README.md#troubleshooting) for
 what to try.
@@ -50,10 +51,11 @@ what to try.
 The verdicts are, with two exceptions on a loaded machine: a solver query near the
 timeout, and an invariant search deciding whether a passing state is reachable. Neither can
 turn a `PASS` into a false `FAIL`. The counterexample printed can differ between runs
-because several solvers race and the first answer wins; `--solver-race-deterministic`
-always takes Bitwuzla's. `--early-exit-fastest`, `fuzz --symbolic-worker` and
-`fuzz --domains` depend on timing by design. A `fuzz` run with a fixed `--seed` and neither
-of those repeats exactly.
+because several solvers race and the first answer wins; `--deterministic` gives the
+same one every run. `--early-exit-fastest`, `fuzz --symbolic-worker` and
+`fuzz --domains` depend on timing by design, and so does `--hunt`: it ends by the clock, so
+whether it finds a failure can differ. A `fuzz` run with a fixed `--seed` repeats exactly,
+without those two `fuzz` flags and with one campaign, which `--seed` alone gives it.
 
 ## Writing tests
 
@@ -69,8 +71,9 @@ and assert on the result. To check that a call reverts, make a low-level call an
 
 No. Test parameters are already symbolic, and `vm.assume` narrows them. halmos's `svm`
 cheatcodes (`createUint256`, `createCalldata`, `snapshotStorage`, …) also work, as do
-forge's `Vm` cheatcodes in the [cheatcode table](../crates/forge/README.md#cheatcodes). A
-cheatcode outside the table makes the test `STUCK` and names it.
+forge's `Vm` cheatcodes in the [cheatcode table](../crates/forge/README.md#cheatcodes). Any
+other `Vm` cheatcode makes the test `STUCK` and names it, except `vm.env*`, `projectRoot`,
+`isContext` and `toString`, which also run.
 
 ### How are dynamic arrays and `bytes` parameters handled?
 
@@ -125,7 +128,8 @@ into a forge test.
 
 Narrow the run first: `--contract`, `--match-test`. Then look at what the slow test does:
 `--timings FILE` records each check test's time, and `--diagnose DIR` records where an
-invariant search spends it. For invariants, `--early-exit` stops at the first failure. A
+invariant search spends it. For invariants, `--early-exit` stops at the first failure, as
+`--hunt` does without the flag. A
 lower `--solver-timeout` trades `UNKNOWN`s for speed.
 
 ## Compared with other tools

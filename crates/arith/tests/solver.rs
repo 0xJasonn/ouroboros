@@ -18,6 +18,7 @@ const LIMITS: Limits = Limits {
     pivots: 10_000_000,
     branches: 100_000,
     lemmas: 10_000,
+    arith: u64::MAX,
 };
 const BOX: i64 = 3;
 
@@ -231,8 +232,8 @@ proptest! {
     }
 }
 
-/// `x = 2y + 1` and `x = 2z` over integers in a box: the reals allow it, so only branch and
-/// bound refutes it.
+/// `x = 2y + 1` and `x = 2z` over integers in a box: the reals allow it, so only divisibility
+/// or branch and bound refutes it.
 fn parity(limits: Limits, top: i64) -> Solver {
     let mut s = Solver::new(limits);
     let (x, y, z) = (s.new_var(true), s.new_var(true), s.new_var(true));
@@ -336,8 +337,8 @@ fn word_sized_bounds_and_sums_stay_exact() {
     };
     assert!(&values[x] + &values[y] > max);
     assert!(values[x] >= Rat::pow2(255));
-    // And both above 2^256 − 1 together is impossible with one more bound: y ≤ 2^255 − 1 and
-    // x ≤ 2^255 force x + y ≤ 2^256 − 1.
+    // A sum above 2^256 − 1 is impossible with two more bounds: y ≤ 2^255 − 1 and x ≤ 2^255
+    // force x + y ≤ 2^256 − 1.
     let y_small = s.atom(&Constraint {
         terms: vec![(y, Rat::ONE)],
         rel: Rel::Lt,
@@ -437,6 +438,45 @@ fn limits_allow_exactly_the_work_they_name() {
     for limits in short {
         assert_eq!(triangle(limits).solve(), Answer::Unknown, "{limits:?}");
     }
+}
+
+/// [`triangle`] moved by `2^70` in `x`, so its bounds and values are past the inline tier.
+fn far_triangle(limits: Limits) -> Solver {
+    let half = Rat::int(1 << 35);
+    let far = &half * &half;
+    let mut s = Solver::new(limits);
+    let (x, y) = (s.new_var(true), s.new_var(true));
+    for (a, b, c) in [(-4, -3, -3), (-3, 4, -3), (3, -2, 1)] {
+        let lit = s.atom(&Constraint {
+            terms: vec![(x, Rat::int(a)), (y, Rat::int(b))],
+            rel: Rel::Ge,
+            constant: &Rat::int(c) + &(&Rat::int(a) * &far),
+        });
+        s.add_clause(&[lit]);
+    }
+    s
+}
+
+/// The big-number work limit is exact too, and counts only arithmetic past the inline tier.
+#[test]
+fn the_arith_limit_allows_exactly_the_work_it_names() {
+    let mut near = triangle(LIMITS);
+    assert_eq!(near.solve(), Answer::Unsat);
+    assert_eq!(near.work().arith, 0, "{:?}", near.work());
+    let mut s = far_triangle(LIMITS);
+    assert_eq!(s.solve(), Answer::Unsat);
+    let need = s.work().arith;
+    assert!(need > 0, "{:?}", s.work());
+    let enough = Limits {
+        arith: need,
+        ..LIMITS
+    };
+    assert_eq!(far_triangle(enough).solve(), Answer::Unsat);
+    let short = Limits {
+        arith: need - 1,
+        ..LIMITS
+    };
+    assert_eq!(far_triangle(short).solve(), Answer::Unknown);
 }
 
 #[test]

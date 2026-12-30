@@ -42,8 +42,8 @@
 //!   - `check`: an invariant on a node: invariant, node, passes, reverts, fails, stuck.
 //!   - `reach`: a reach query on a state a target call left: depth, the answer (`sat`,
 //!     `sat-abstracted`, `unsat` or `unknown`), what keeping the state did (`new`, `seen`,
-//!     `limited`, `unreachable`, or `held` for a sibling merge) and the milliseconds both
-//!     took.
+//!     `limited`, `unreachable`, `off-chain`, or `held` for a sibling merge) and the milliseconds
+//!     both took.
 //!   - `kept`: a state kept once a target call's held siblings are merged: depth, what
 //!     keeping it did (as in `reach`), and how many held states it stands for.
 //!   - `branch`: a side of a fork the branch checker couldn't decide: the query's hash,
@@ -55,23 +55,35 @@
 //!   - `prefetch` and `decide`: queries as the runner sent and asked for them, and `race`,
 //!     written at the end, what the solvers spent on each; all three start with the
 //!     query's hash.
+//!   - `model`, `enumerate`, `in-house`, `candidate`, `cuts` and `nia`: what else worked on a
+//!     query. A model asked for while a path runs: hash and answer. The in-house solver, the
+//!     division cuts and the nonlinear solvers: hash, outcome and milliseconds. Enumeration:
+//!     `-`, purpose, answer and milliseconds. A model with bisection's candidate pinned: `-`,
+//!     purpose, and `fails` or `open`.
 //!   - `slices`: a query about to be decided, split into groups of conjuncts that share no
 //!     variable: its hash and purpose, conjuncts, groups, the groups the path's witness
 //!     satisfies with the real hash functions and their conjuncts, nodes in all and in
 //!     those groups, and how many of those groups apply a function.
-//!   - `tree-root`, `tree-load`, `tree-keep`, `tree-discard`, `tree-forget`, `tree-chain`
-//!     and `tree-evict`: a fuzz campaign's tree of states, by counts alone, to size and
+//!   - `tree-root`, `tree-load`, `tree-keep`, `tree-discard`, `tree-forget`, `tree-chain`,
+//!     `tree-evict` and `tree-rescore`: a fuzz campaign's tree of states, by counts alone, to size and
 //!     benchmark it. The root's accounts, nonzero
 //!     slots and code bytes; each load's from, to, deltas undone and applied; each kept
-//!     state's maker (`call`, `transplant`, `mutated`, `repeat` or `wait`), index (an
+//!     state's maker (as `record_kept` in `fuzz.rs` lists them), index (an
 //!     evicted state's, reused), parent, depth and delta entries by kind (slots and the
 //!     accounts they are in, balances, nonces, codes, created accounts and their slots);
 //!     each discard and forget by reason; each chain's verdict: kept, states that added
 //!     coverage, states it made, the tree's size, the states to pick and the tree's bytes;
-//!     and each state taken out of the states to pick, by why (`picks` or `bytes`), with
-//!     how many states that evicted from the tree.
-//!   - `directed-refresh`: each time a fuzz campaign lines up directed calls again: its
-//!     calls so far, the attempts lined up and the microseconds the refresh took.
+//!     each state taken out of the states to pick, by why (`picks` or `bytes`), or no
+//!     longer held (`released`), with how many states that evicted from the tree; and each
+//!     rescoring's chains so far and states to pick.
+//!   - `frontier-function` and `frontier-gap`: at a campaign's end, the paths its calls
+//!     didn't take, as `record_frontier` in `fuzz.rs` describes.
+//!   - `compound`: a fuzz campaign's search for a block of calls whose gains compound: the
+//!     calls it took, and the calls of the best sequence it found and the value that ends at
+//!     (`0` and `-` for none).
+//!   - `raise` and `raise-error`: a climb's request to the engine for a call's inputs: callee,
+//!     how many calls follow it, and the value before and after; or the call's place in the
+//!     sequence and the error.
 //!   - `domains-ask`, `domains-request`, `domains-found` and `domains-lookups`: a fuzz
 //!     campaign's input domains (`--domains`). As a request starts, written at once: callee
 //!     and request number. Each request as it ends: callee, request number, the milliseconds in all,
@@ -113,9 +125,13 @@
 //!
 //! Environment variables hold secrets, and a value a test reads from one can reach a state's
 //! storage or a path's constraints, as itself or through a value derived from it. So once
-//! any `vm.env*` cheat has returned a variable's value, no more `states/` or `branches/`
-//! files are written; a file written before can't hold it. `events.tsv` has counts and
-//! hashes only and is kept. [`finish`] names the variables, never their values.
+//! any `vm.env*` cheat has returned a variable's value, no more `states/`, `branches/`
+//! or `queries/` files are written; a file written before can't hold it. `events.tsv` goes on
+//! with the kinds of `VALUE_FREE` alone, whose fields don't show such a value: `access` names
+//! slots, for one, `raise` gives values, and `call`, `branch` and `flow` name accounts, whose
+//! addresses may be one, or an artifact a path was stuck on. A query's hash stays, against which
+//! a guess at a value could be checked. [`finish`] names the variables, never their
+//! values.
 
 use std::cell::Cell;
 use std::collections::BTreeSet;
@@ -127,6 +143,38 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
 use ouroboros_smt::{QueryClass, Script, Solver};
+
+/// The kinds of event made of names from the code, counts, hashes, times and fixed words alone,
+/// still written once a test has read the environment. A new kind is left out until listed here.
+const VALUE_FREE: [&str; 27] = [
+    "candidate",
+    "check",
+    "cost",
+    "decide",
+    "domains",
+    "domains-ask",
+    "enumerate",
+    "frontier-function",
+    "in-house",
+    "kept",
+    "nia",
+    "prefetch",
+    "race",
+    "reach",
+    "slices",
+    "state",
+    "symbolic-ask",
+    "symbolic-descend",
+    "symbolic-gap",
+    "tree-chain",
+    "tree-discard",
+    "tree-evict",
+    "tree-forget",
+    "tree-keep",
+    "tree-load",
+    "tree-rescore",
+    "tree-root",
+];
 
 struct Sink {
     dir: PathBuf,
@@ -150,7 +198,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 ///
 /// # Errors
 ///
-/// When `dir`, its `states` directory or `events.tsv` can't be made.
+/// When `dir`, one of its directories or `events.tsv` can't be made.
 pub fn enable(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir.join("states"))?;
     fs::create_dir_all(dir.join("branches"))?;
@@ -185,13 +233,14 @@ pub(crate) fn enabled() -> bool {
     SINK.get().is_some() && !MUTED.get()
 }
 
-/// Writes one line: `kind`, then `fields`, tab-separated.
+/// Writes one line: `kind`, then `fields`, tab-separated. Once a test has read the
+/// environment, only for a kind of [`VALUE_FREE`].
 pub(crate) fn event(kind: &str, fields: &[&dyn Display]) {
     let Some(sink) = SINK.get().filter(|_| !MUTED.get()) else {
         return;
     };
     let mut sink = lock(sink);
-    if sink.error.is_some() {
+    if sink.error.is_some() || (!sink.env_read.is_empty() && !VALUE_FREE.contains(&kind)) {
         return;
     }
     let mut line = format!("{}\t{kind}", sink.start.elapsed().as_millis());
@@ -277,8 +326,8 @@ fn cost_line(depth: &dyn Display, parent: &dyn Display, target: &dyn Display) {
     event("cost", &fields);
 }
 
-/// Notes that a test read the value of the environment variable `name`: no state or
-/// branch file is written from then on.
+/// Notes that a test read the value of the environment variable `name`: no state, branch or
+/// query file is written from then on, nor any event outside [`VALUE_FREE`].
 pub(crate) fn env_read(name: &str) {
     let Some(sink) = SINK.get() else {
         return;
@@ -384,7 +433,7 @@ pub fn races(solver: &Solver) {
 }
 
 /// Flushes the record, and gives the environment variables whose values tests read, after
-/// which no state or branch file was written.
+/// which no state, branch or query file was written, nor any event outside `VALUE_FREE`.
 ///
 /// # Errors
 ///

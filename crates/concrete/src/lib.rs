@@ -13,11 +13,13 @@ mod cover;
 mod emit;
 mod expect;
 mod fast;
+mod gas;
 mod hook;
 pub mod input;
 mod interp;
 mod mock;
 mod origin;
+mod pairs;
 mod record;
 pub mod setup;
 mod storage;
@@ -31,16 +33,15 @@ use ouroboros_evm::Hardfork;
 
 pub use code::{Code, JumpRecord};
 pub use conditions::{Conditions, Site, distance};
-pub use cover::{
-    Coverage, Frontier, Gap, MAX_FIELD, Novelty, PathId, Ran, Run, Template, ValueKey,
-};
+pub use cover::{Coverage, Frontier, Gap, MAX_FIELD, Novelty, PathId, Ran, Run, Template};
 pub use interp::{ArtifactCode, Carried, HostCheat, Interp};
-pub use origin::{Cmp, Cond, Node, Origins, Tag};
+pub use origin::{Cmp, Cond, Node, Operation, Origins, Seen, Tag};
+pub use pairs::{Pair, Pairs};
 pub use storage::Generated;
 pub use tree::{State, Tree};
 pub use world::{Account, Delta, Shape, Storage, World};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Block {
     pub coinbase: Address,
     pub timestamp: U256,
@@ -126,9 +127,9 @@ pub struct Config {
     pub hardfork: Hardfork,
     /// The most code a create may deploy (EIP-170); initcode may be twice as long (EIP-3860).
     pub code_size_limit: usize,
-    /// Answers calls to hevm's cheatcode address that Recon harnesses make (see
-    /// `Interp::cheat`); without it, or for any other cheatcode, a call there is
-    /// [`Unsupported::Cheatcode`].
+    /// Answers calls to forge's cheatcode address and halmos's svm address (see
+    /// `Interp::cheat`); without it, or for a cheat the interpreter doesn't run, a call there
+    /// is [`Unsupported::Cheatcode`] or [`Unsupported::Svm`].
     pub cheatcodes: bool,
     /// Whether Osaka's cap of 2^24 gas per transaction (EIP-7825) applies. forge's tests
     /// run without it.
@@ -141,6 +142,9 @@ pub struct Config {
     /// price of zero. Its refund is capped as a transaction's and goes to the caller. A
     /// `STATICCALL` from that frame first makes every account and slot cold.
     pub isolate: bool,
+    /// Whether the transactions stand for calls one forge test makes: what `SELFDESTRUCT`
+    /// destroys then stays until the test ends, so none of them deletes it.
+    pub one_test: bool,
     pub semantics: Semantics,
     /// How long code runs untranslated: until the careful loop has run this many jumps in it
     /// for each of its instructions; 0 translates it the first time it runs, as
@@ -183,6 +187,7 @@ impl Default for Config {
             cheatcodes: false,
             tx_gas_cap: true,
             isolate: false,
+            one_test: false,
             semantics: Semantics::Forge,
             translate_after: 0,
         }
@@ -248,8 +253,8 @@ pub(crate) fn selector(input: &[u8]) -> [u8; 4] {
     selector
 }
 
-/// How a transaction ended. Only [`Outcome::Halted`] changes the world, and then only when
-/// the halt is a success.
+/// How a transaction ended. Only [`Outcome::Halted`] changes the world; a halt that isn't a
+/// success keeps the gas payment and the sender's nonce, and undoes what the code did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Halted(Halt),
@@ -387,9 +392,18 @@ pub trait Recorder {
     /// in a branch as `SUB` and a `JUMPI` on the difference. `at` is the code and pc of the
     /// comparison, or of the call for a forge-std assertion's, `None` in initcode.
     fn compare(&mut self, at: Option<(Address, u32)>, kind: Cmp, a: U256, b: U256);
+    /// The operands of a `MOD`, the dividend first, where [`Recorder::COMPARE`] is set.
+    fn remainder(&mut self, _: U256, _: U256) {}
+    /// The operands of a `DIV`, the dividend first, where [`Recorder::COMPARE`] is set.
+    fn quotient(&mut self, _: U256, _: U256) {}
     /// Whether [`Recorder::step`] is called. It runs every frame in the careful loop, so it
     /// is for reruns, never a campaign.
     const STEP: bool = false;
+    /// Whether a recorder with [`Recorder::STEP`] sees this run's steps: one that doesn't has
+    /// its frames run in the fast loop, at a campaign's speed.
+    fn steps(&self) -> bool {
+        Self::STEP
+    }
     /// An instruction about to run, after its gas and stack checks: a fused `PUSH` and jump
     /// come as two, the jump with the stack from before the push.
     fn step(&mut self, _: &Executing<'_>) {}
@@ -458,17 +472,7 @@ pub struct Write {
     pub new: U256,
 }
 
-/// A 64-byte `KECCAK256`, as a mapping lookup makes one: whose storage it ran with, the hash,
-/// and its two words, the key and the slot (or outer hash) of the mapping.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Pair {
-    pub address: Address,
-    pub hash: U256,
-    pub key: U256,
-    pub base: U256,
-}
-
-/// Records everything, in order.
+/// Records everything but comparisons and the operands of `MOD`s and `DIV`s, in order.
 #[derive(Clone, Debug, Default)]
 pub struct Record {
     pub storage: Vec<(Address, U256, bool)>,
@@ -534,13 +538,18 @@ pub struct Trace {
     pub entered: Vec<Address>,
     pub writes: Vec<Write>,
     /// Each 64-byte `KECCAK256`, in order.
-    pub pairs: Vec<Pair>,
+    pub pairs: Pairs,
     /// The inputs of the first [`MAX_INPUTS`] other `KECCAK256`s of at most
     /// [`MAX_INPUT_BYTES`] bytes, in order: commitments and typed-data hashes, which the
     /// symbolic worker can then tell a symbolic hash equal to.
     pub inputs: Vec<Vec<u8>>,
     /// The operands of the first [`MAX_COMPARES`] comparisons and subtractions, in order.
     pub compares: Vec<(U256, U256)>,
+    /// The operands of the first [`MAX_REMAINDERS`] `MOD`s, in order: how a harness's
+    /// `x % n` clamps what it is passed.
+    pub remainders: Vec<(U256, U256)>,
+    /// The operands of the first [`MAX_QUOTIENTS`] `DIV`s, in order: where a call rounds.
+    pub quotients: Vec<(U256, U256)>,
     /// The first [`MAX_CONDITIONS`] comparisons outside initcode, with where they ran: what
     /// [`Coverage::comparisons`] scores by its distance to the outcome no call has had. A
     /// `SUB` is one only as the condition of the next `JUMPI` (solc's `a == b` in a branch),
@@ -564,6 +573,12 @@ pub const MAX_INPUT_BYTES: usize = 1024;
 
 /// The most comparisons a [`Trace`] keeps: a loop's bound check would fill any more.
 pub const MAX_COMPARES: usize = 64;
+
+/// The most `MOD`s a [`Trace`] keeps: a harness clamps its arguments first.
+pub const MAX_REMAINDERS: usize = 16;
+
+/// The most `DIV`s a [`Trace`] keeps: checked multiplications make some of their own.
+pub const MAX_QUOTIENTS: usize = 32;
 
 /// The most [`Condition`]s a [`Trace`] keeps: past the decoding's bound checks, enough for a
 /// call's own comparisons and those of the calls it makes.
@@ -589,6 +604,8 @@ impl Trace {
         self.pairs.clear();
         self.inputs.clear();
         self.compares.clear();
+        self.remainders.clear();
+        self.quotients.clear();
         self.conditions.clear();
         self.sub = None;
         self.reads.clear();
@@ -653,6 +670,16 @@ impl Recorder for Trace {
             old,
             new,
         });
+    }
+    fn remainder(&mut self, a: U256, b: U256) {
+        if self.remainders.len() < MAX_REMAINDERS {
+            self.remainders.push((a, b));
+        }
+    }
+    fn quotient(&mut self, a: U256, b: U256) {
+        if self.quotients.len() < MAX_QUOTIENTS {
+            self.quotients.push((a, b));
+        }
     }
     fn compare(&mut self, at: Option<(Address, u32)>, kind: Cmp, a: U256, b: U256) {
         if self.compares.len() < MAX_COMPARES {

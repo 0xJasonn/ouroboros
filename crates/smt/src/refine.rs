@@ -1,10 +1,10 @@
 //! Refining a model that the replay rejected. A final query leaves Keccak-256, `vm.addr`,
-//! `vm.sign`, `ecrecover` and the other precompiles uninterpreted, so a model may give an application any value,
-//! and its counterexample then fails only under that value. Pinning each application the
-//! model got wrong to the real function's value at the model's arguments, and solving
-//! again, steers the solver to inputs that fail with the real functions. The real
-//! functions satisfy every pin, so a query that is unsat once pinned has no real
-//! counterexample either. An unknown function can have real values too, such as a fork's
+//! `vm.sign`, `ecrecover` and the other precompiles uninterpreted, so a model may give an
+//! application any value, and its counterexample then fails only under that value. Pinning
+//! each application the model got wrong to the real function's value at the model's
+//! arguments, and solving again, steers the solver to inputs that fail with the real
+//! functions. The real functions satisfy every pin, so a query that is unsat once pinned has
+//! no real counterexample either. An unknown function can have real values too, such as a fork's
 //! unfetched storage: an [`Unknown`] gives them.
 
 use alloy_primitives::U256;
@@ -76,6 +76,52 @@ pub fn held(
         held.push(pool.eq(var, value)?);
     }
     conjunction(pool, held)
+}
+
+/// `model` with every application of an unknown function that `unknown` knows given its
+/// real value at the arguments there, such as a fork's slot at the key the model reads.
+/// A real value can move a later read's key, so this repeats until no application is
+/// wrong, at most `rounds` times; `None` if one still is after that. With every function
+/// real where it is read, a model that satisfies `query` is a counterexample whatever the
+/// solver assumes.
+pub fn realized(
+    pool: &mut ExprPool,
+    query: ExprId,
+    model: &Model,
+    unknown: Unknown<'_>,
+    rounds: usize,
+) -> Result<Option<Model>, SortError> {
+    let mut model = model.with_real_functions(pool);
+    for _ in 0..rounds {
+        let wrong = wrong(pool, query, &model, unknown);
+        if wrong.is_empty() {
+            return Ok(Some(model));
+        }
+        for Wrong {
+            fun,
+            args,
+            real,
+            range,
+        } in wrong
+        {
+            let args = args
+                .into_iter()
+                .map(|(value, width)| Value::Bv { value, width })
+                .collect();
+            model.define(
+                pool,
+                fun,
+                args,
+                Value::Bv {
+                    value: real,
+                    width: range,
+                },
+            )?;
+        }
+    }
+    Ok(wrong(pool, query, &model, unknown)
+        .is_empty()
+        .then_some(model))
 }
 
 fn conjunction(pool: &mut ExprPool, mut parts: Vec<ExprId>) -> Result<Option<ExprId>, SortError> {

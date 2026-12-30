@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::fmt;
 use std::ops::{Add, Div, Mul, Neg, Sub};
@@ -12,6 +13,26 @@ use ruint::Uint;
 use frac::{Frac, Parts};
 
 mod frac;
+
+thread_local! {
+    /// Arithmetic on values past the inline tier so far on this thread, in 64-bit words of
+    /// the operands ([`work`]).
+    static WORK: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The big-number work this thread has done so far: each addition, subtraction,
+/// multiplication or division with an operand past the inline tier counts its operands'
+/// bits in 64-bit words. Pivots alone don't bound a solve's cost: on 256-bit words a few
+/// pivots over rows of 512-bit fractions cost more than thousands over small ones.
+pub fn work() -> u64 {
+    WORK.with(Cell::get)
+}
+
+/// Counts an operation on `a` and `b` toward [`work`].
+fn charge(a: &Rat, b: &Rat) {
+    let words = (a.bits() + b.bits()).div_ceil(64);
+    WORK.with(|work| work.set(work.get().saturating_add(words)));
+}
 
 /// An exact rational number: an inline `i64` fraction while the reduced value fits, a
 /// fixed-width integer below `2^512` in magnitude, a fixed-width fraction while both parts
@@ -170,7 +191,6 @@ impl Rat {
         Rat::from(BigRational::from_integer(BigInt::one() << k))
     }
 
-    /// The unsigned big-endian integer in `bytes`.
     /// A nonnegative 256-bit integer, as [`Rat::from_be_bytes`] reads its bytes but without
     /// building a `BigInt` on the way: the branch checker lifts every constant and bound this
     /// way.
@@ -187,6 +207,7 @@ impl Rat {
         }
     }
 
+    /// The unsigned big-endian integer in `bytes`.
     pub fn from_be_bytes(bytes: &[u8]) -> Rat {
         Rat::from(BigRational::from_integer(BigInt::from_bytes_be(
             Sign::Plus,
@@ -224,7 +245,7 @@ impl Rat {
     }
 
     /// The bits of the numerator's and the denominator's magnitudes together.
-    pub(crate) fn bits(&self) -> u64 {
+    pub fn bits(&self) -> u64 {
         match &self.0 {
             Repr::Small { num, den } => {
                 u64::from(num.unsigned_abs().bit_width())
@@ -457,6 +478,7 @@ impl Rat {
 
     /// `self + other`, or `self - other` when `subtract`, for operands not both inline.
     fn big_add(&self, other: &Rat, subtract: bool) -> Rat {
+        charge(self, other);
         // Integers, the common case under integer bounds, need no denominators or GCD, and an
         // inline operand goes in as a machine word.
         if let (Some(a), Some(b)) = (self.integer(), other.integer()) {
@@ -514,6 +536,7 @@ impl Rat {
     /// `self * other` for operands not both inline. Cross-cancelling keeps both factors'
     /// fractions in lowest terms, so the product needs no further reduction.
     fn big_mul(&self, other: &Rat) -> Rat {
+        charge(self, other);
         match (self.integer(), other.integer()) {
             (Some(Int::Fixed(x)), Some(Int::Fixed(y))) => {
                 return match x.mul(y) {

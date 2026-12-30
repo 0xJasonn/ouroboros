@@ -1,7 +1,8 @@
 //! A handler's input domains from the setUp state (`runner::domain`), and what a call of it
 //! does there: whether it succeeds and the id of the paths it ran, on the concrete
-//! interpreter, each call undone. What the paths report and the tests that check the domains
-//! against every input read.
+//! interpreter, each call undone. The paths report ([`super::paths`]) and the tests
+//! that check the domains against every input read them. A campaign's side of `--domains` is here too: the engine's
+//! thread (`Helper`), the domains found (`Book`) and the draws from them.
 //!
 //! A domain holds in every state that agrees with the one it came from on its path's
 //! [`Footprint`]: the state its conditions on inputs read. Taken from one run, the footprint
@@ -68,7 +69,7 @@ pub fn with_probe<T>(
 ) -> Result<T, String> {
     let options = runner::test_options(artifact, options, "setUp()")?;
     let mut inputs = runner::bare_inputs(artifact, index, &options.env);
-    runner::configure_replay(&mut inputs, artifact, index, &options);
+    runner::configure_replay(&mut inputs, artifact, index, &options)?;
     let mut interp = replay::start(&inputs, Trace::default());
     replay::deploy(&mut interp, &inputs).map_err(|error| error.to_string())?;
     let mut preimages = Preimages::default();
@@ -135,7 +136,9 @@ impl Probe<'_, '_> {
         job.run(self.index, self.artifact, self.options, &self.senders)
     }
 
-    /// The domains of `function` at `target`, as asked at a call of it with `args`.
+    /// The domains of `function` at `target`, as the campaign asks at a call of it with `args`
+    /// from `sender` sending `value`, the arguments at `keyed` known to key storage: the most
+    /// value is the sender's balance.
     ///
     /// # Errors
     ///
@@ -144,20 +147,28 @@ impl Probe<'_, '_> {
         &self,
         target: Address,
         function: &Function,
-        args: &[ArgValue<U256>],
+        (args, sender, value): (&[ArgValue<U256>], Address, U256),
+        keyed: &[domain::Keyed],
         budget: Budget,
     ) -> Result<Answer, String> {
         let interp = self
             .interp
             .as_ref()
             .ok_or("the probe lost its interpreter")?;
+        let most = interp
+            .world
+            .accounts
+            .get(&sender)
+            .map_or(U256::ZERO, |account| account.balance);
         let job = Job::new(
             (&interp.world, &interp.block),
-            (target, function, U256::ZERO),
+            (target, function, most),
             self.preimages.clone(),
             budget,
         )?
-        .at(args);
+        .at(args)
+        .from(sender, value)
+        .keyed(keyed);
         job.run(self.index, self.artifact, self.options, &self.senders)
     }
 
@@ -285,7 +296,7 @@ impl Probe<'_, '_> {
         };
         interp.rec.clear();
         let _ = replay::run_call(interp, &call);
-        let adds = self.coverage.adds(&interp.world, &interp.rec, &[], &[]);
+        let adds = self.coverage.adds(&interp.world, &interp.rec, &[]);
         self.coverage.keep();
         self.tree.discard(interp);
         adds
@@ -650,7 +661,11 @@ pub(super) struct Job {
     budget: Budget,
     /// The arguments of the call the request was asked at, if any ([`domain::Request::args`]).
     args: Option<Vec<ArgValue<U256>>>,
-    /// The branch a gap request aims at ([`domain::Request::goal`]).
+    /// That call's sender and value ([`domain::Request::caller`]).
+    caller: Option<(Address, U256)>,
+    /// The arguments known to key storage ([`domain::Request::keyed`]).
+    keyed: Vec<domain::Keyed>,
+    /// What a symbolic worker's request aims at ([`domain::Request::goal`]).
     goal: Option<domain::Goal>,
 }
 
@@ -677,6 +692,8 @@ impl Job {
             max_value,
             budget,
             args: None,
+            caller: None,
+            keyed: Vec::new(),
             goal: None,
         })
     }
@@ -685,6 +702,22 @@ impl Job {
     pub(super) fn at(self, args: &[ArgValue<U256>]) -> Self {
         Self {
             args: Some(args.to_vec()),
+            ..self
+        }
+    }
+
+    /// The request asked from `sender` with `value` ([`domain::Request::caller`]).
+    pub(super) fn from(self, sender: Address, value: U256) -> Self {
+        Self {
+            caller: Some((sender, value)),
+            ..self
+        }
+    }
+
+    /// The request with the arguments at `keyed` fixed up front ([`domain::Request::keyed`]).
+    pub(super) fn keyed(self, keyed: &[domain::Keyed]) -> Self {
+        Self {
+            keyed: keyed.to_vec(),
             ..self
         }
     }
@@ -715,6 +748,8 @@ impl Job {
             max_value: self.max_value,
             budget: self.budget,
             args: self.args.as_deref(),
+            caller: self.caller,
+            keyed: &self.keyed,
             goal: self.goal.as_ref(),
         };
         domain::request(index, artifact, options, &request).map_err(|error| error.to_string())
@@ -798,12 +833,13 @@ impl Helper {
 pub(super) struct Gone;
 
 /// Sends the helper a request for the domains of `target` (callee `at`) in `world` and
-/// `block`, asked at a call of it with `args`. Whether it went: a handler with no code gets
-/// none, an empty answer.
+/// `block`, asked at a call of it with `args` from `caller`, its sender and value. Whether it
+/// went: a handler with no code gets none, an empty answer.
 pub(super) fn send(
     helper: &Helper,
     (world, block): (&World, &Block),
     (at, target, max_value, args): (usize, &Target<'_>, U256, &[ArgValue<U256>]),
+    caller: (Address, U256),
     preimages: Vec<Vec<u8>>,
     budget: Budget,
     book: &mut Book,
@@ -820,7 +856,7 @@ pub(super) fn send(
         budget,
     )
     .map_err(|error| diagnose::event("domains-error", &[&target.name(), &error]))
-    .is_ok_and(|job| helper.send(job.at(args)));
+    .is_ok_and(|job| helper.send(job.at(args).from(caller.0, caller.1).keyed(book.keyed(at))));
     if !sent {
         book.answered(at, 0, false);
     } else if runner::coverage::enabled()
@@ -883,7 +919,7 @@ pub(super) fn witness(
 
 /// Adds to `book` the domains of `done`, the answer for `target` (callee `at`) in the loaded
 /// state of `tree`, the one it was asked in, whose witness, rerun, succeeds: each with its
-/// path's pieces and its footprint (design, 3d). A witness that fails is a modelling bug,
+/// path's pieces and its footprint. A witness that fails is a modelling bug,
 /// left out and logged. Returns the interpreter, back in the loaded state, and how many
 /// domains it added.
 pub(super) fn absorb<'a>(
@@ -911,6 +947,7 @@ pub(super) fn absorb<'a>(
         calldata: calldata(target, &found.witness.args),
         reverts: false,
     };
+    book.learn_keyed(at, &answer.keyed);
     let (spent, cut, exhausted) = (answer.spent, answer.cut, answer.exhausted);
     let returned = answer.found.len();
     let staging = runner::coverage::enabled();
@@ -1039,12 +1076,14 @@ pub(super) fn absorb<'a>(
 
 /// The domains a campaign has learned, by callee, grouped by footprint: one lookup per group
 /// hashes the footprint's values in the loaded state, and an entry with that hash holds
-/// there (design, 4).
+/// there.
 pub(super) struct Book {
     groups: Vec<Vec<Group>>,
     pub(super) stats: Stats,
     /// By callee, the requests in a row that found no domain.
     empty: Vec<u32>,
+    /// By callee, the arguments its requests found a storage key made of, by index.
+    keyed: Vec<Vec<domain::Keyed>>,
     /// Callees and the storages (by [`storage_key`]) where a complete exploration found no
     /// input that succeeds: asked again only from another storage.
     refuted: BTreeSet<(usize, u64)>,
@@ -1054,8 +1093,7 @@ pub(super) struct Book {
     pub(super) stages: Stages,
 }
 
-/// What the requests showed of the paths of the handlers asked about, for `paths.json`
-/// (input-domains design, section 13).
+/// What the requests showed of the paths of the handlers asked about, for `paths.json`.
 #[derive(Debug, Default)]
 pub(super) struct Stages {
     /// The ids a witness's replay ran, as `(code, function, id)` in
@@ -1134,7 +1172,8 @@ impl Stalls {
         }
     }
 
-    /// Whether callee `at`'s last [`WINDOW`] undirected fresh calls reverted, all but a few.
+    /// Whether at least [`STALLED`] of callee `at`'s last [`WINDOW`] undirected fresh calls
+    /// reverted.
     pub(super) fn stalled(&self, at: usize) -> bool {
         self.seen.get(at) == Some(&WINDOW)
             && self
@@ -1212,6 +1251,7 @@ impl Book {
             groups: (0..callees).map(|_| Vec::new()).collect(),
             stats: Stats::default(),
             empty: vec![0; callees],
+            keyed: vec![Vec::new(); callees],
             refuted: BTreeSet::new(),
             lookups: (0..callees).map(|_| Lookups::default()).collect(),
             stages: Stages::default(),
@@ -1410,6 +1450,31 @@ impl Book {
             features,
         });
     }
+
+    /// Notes that callee `at`'s request found storage keys made of the arguments `keyed`,
+    /// so its later requests fix them up front. An argument known to key a mapping stays
+    /// known to.
+    pub(super) fn learn_keyed(&mut self, at: usize, keyed: &[domain::Keyed]) {
+        let Some(known) = self.keyed.get_mut(at) else {
+            return;
+        };
+        for &new in keyed {
+            match known.iter_mut().find(|old| old.at == new.at) {
+                Some(old) => {
+                    if old.mapping.is_none() {
+                        *old = new;
+                    }
+                }
+                None => known.push(new),
+            }
+        }
+        known.sort_unstable_by_key(|keyed| keyed.at);
+    }
+
+    /// The arguments callee `at`'s requests found storage keys made of.
+    pub(super) fn keyed(&self, at: usize) -> &[domain::Keyed] {
+        self.keyed.get(at).map_or(&[], Vec::as_slice)
+    }
 }
 
 /// `pieces` as `--diagnose` shows them: `[lo,hi]`, `=v` for one value, with the known bits
@@ -1446,7 +1511,7 @@ fn shown(pieces: &[Abs]) -> String {
 }
 
 /// Which of `entries` to draw from: one whose path has a piece no kept call ran, else the
-/// one whose rarest piece kept calls ran least, ties to the first (design, 5).
+/// one whose rarest piece kept calls ran least, ties to the first.
 pub(super) fn pick<'e>(entries: &[&'e Entry], coverage: &Coverage) -> Option<&'e Entry> {
     entries.iter().copied().min_by_key(|entry| {
         entry
@@ -1465,8 +1530,7 @@ pub(super) fn pick<'e>(entries: &[&'e Entry], coverage: &Coverage) -> Option<&'e
 /// reach beyond the guard, such as the end of a harness's clamp. `given` in another shape
 /// than the witness's is replaced whole. Each leaf drawn lies inside its box with its known
 /// bits, from an Exact box by [`inside`]'s mix; from a Hint box, its witness's value changed
-/// inside the box, or a value just past it, which tests whether the box is too narrow
-/// (design, 5).
+/// inside the box, or a value just past it, which tests whether the box is too narrow.
 pub(super) fn sample(
     found: &Found,
     given: &[ArgValue<U256>],
@@ -1512,13 +1576,14 @@ pub(super) fn sample(
     args
 }
 
-/// The sender and value of a call drawn from `found`, kept as the fuzzer chose them when
-/// they lie in the domain's boxes, as [`sample`] keeps its arguments. Otherwise a sender of
-/// `senders` inside its box, and a value inside its box no more than `most` allows that
-/// sender; with none that fits, the fuzzer's own, and the call may leave the path.
+/// The sender and value of a call drawn from `found` with `args`, kept as the fuzzer chose
+/// them when they lie in the domain's boxes, as [`sample`] keeps its arguments. Otherwise a
+/// sender of `senders` inside its box, and a value inside its box no more than `most` allows
+/// that sender; with none that fits, the fuzzer's own, and the call may leave the path. A
+/// value the domain ties to an argument ([`Found::value_arg`]) is that argument's, up to `most`.
 pub(super) fn caller(
     found: &Found,
-    (sender, value): (Address, U256),
+    (sender, value, args): (Address, U256, &[ArgValue<U256>]),
     senders: &[Address],
     most: impl Fn(Address) -> U256,
     rng: &mut Rng,
@@ -1541,6 +1606,9 @@ pub(super) fn caller(
             .unwrap_or(sender)
     };
     let most = most(sender);
+    if let Some(&ArgValue::Scalar(_, tied)) = found.value_arg.and_then(|at| args.get(at)) {
+        return (sender, tied.min(most));
+    }
     if value <= most && within(&found.value, value) {
         return (sender, value);
     }
@@ -1554,8 +1622,9 @@ pub(super) fn caller(
     (sender, drawn.unwrap_or_else(|| value.min(most)))
 }
 
-/// A value of `piece`, by the Exact mix: 35% at or just inside a guard's end, where
-/// off-by-one and rounding bugs sit; 5% at a type's end; 30% a word of `words` inside it;
+/// A value of `piece`, by the Exact mix: 35% at or just inside a guard's end, or at twice a
+/// low one or half a high one, where off-by-one and rounding bugs sit; 5% at either end (40%
+/// when neither is a guard's); 30% a word of `words` inside it;
 /// 25% `own`, the value the draw replaces, clamped into it as a harness's `between` does,
 /// so a small value lands just past the bound it missed; 5% uniform. A uniform draw over a
 /// box with one open end is astronomically large (on Aave a `targetHealthFactor` of about
@@ -1988,6 +2057,7 @@ mod tests {
                 sender: A,
                 value: U256::ZERO,
             },
+            value_arg: None,
         }
     }
 
@@ -2093,24 +2163,62 @@ mod tests {
         found.value = vec![Abs::range(U256::from(10), U256::from(20), width).unwrap()];
         let mut rng = Rng::new(1);
         let plenty = |_| U256::from(100);
-        let kept = caller(&found, (B, U256::from(15)), &[A, B], plenty, &mut rng);
+        let kept = caller(&found, (B, U256::from(15), &[]), &[A, B], plenty, &mut rng);
         assert_eq!(kept, (B, U256::from(15)));
         for _ in 0..200 {
-            let (sender, value) = caller(&found, (A, U256::ZERO), &[A, B], plenty, &mut rng);
+            let (sender, value) = caller(&found, (A, U256::ZERO, &[]), &[A, B], plenty, &mut rng);
             assert_eq!(sender, B);
             assert!((10..=20).contains(&value.to::<u64>()), "{value}");
         }
         // A sender that can't send the box's least value keeps what it can.
         let poor = |_| U256::from(5);
-        let (_, value) = caller(&found, (A, U256::from(7)), &[A, B], poor, &mut rng);
+        let (_, value) = caller(&found, (A, U256::from(7), &[]), &[A, B], poor, &mut rng);
         assert_eq!(value, U256::from(5));
         // No sender in the box: the fuzzer's own stays.
-        let (sender, _) = caller(&found, (A, U256::ZERO), &[A], plenty, &mut rng);
+        let (sender, _) = caller(&found, (A, U256::ZERO, &[]), &[A], plenty, &mut rng);
         assert_eq!(sender, A);
         // Open boxes keep both.
         let open = one_leaf(Vec::new(), domain::Label::Exact);
-        let kept = caller(&open, (A, U256::from(3)), &[A, B], plenty, &mut rng);
+        let kept = caller(&open, (A, U256::from(3), &[]), &[A, B], plenty, &mut rng);
         assert_eq!(kept, (A, U256::from(3)));
+    }
+
+    /// The arguments a callee's requests found storage keys made of add up, by index and
+    /// once each, apart from other callees': one found keying a mapping stays so.
+    #[test]
+    fn a_book_remembers_each_callees_keyed_arguments() {
+        let keyed = |at, mapping: Option<u8>| domain::Keyed {
+            at,
+            mapping: mapping.map(|slot| (A, U256::from(slot))),
+        };
+        let mut book = Book::new(2);
+        assert_eq!(book.keyed(0), []);
+        book.learn_keyed(0, &[keyed(2, Some(5))]);
+        book.learn_keyed(0, &[keyed(0, None), keyed(2, None)]);
+        book.learn_keyed(0, &[keyed(0, Some(7))]);
+        book.learn_keyed(1, &[]);
+        assert_eq!(book.keyed(0), [keyed(0, Some(7)), keyed(2, Some(5))]);
+        assert_eq!(book.keyed(1), []);
+        assert_eq!(book.keyed(5), []);
+    }
+
+    /// A domain whose value is tied to an argument sends that argument's value, up to what
+    /// the sender holds, whatever the fuzzer's own value or the value's box.
+    #[test]
+    fn a_drawn_call_sends_the_argument_its_value_is_tied_to() {
+        let width = ouroboros_expr::Width::WORD;
+        let mut found = one_leaf(Vec::new(), domain::Label::Exact);
+        found.value = vec![Abs::range(U256::from(10), U256::from(20), width).unwrap()];
+        found.value_arg = Some(0);
+        let mut rng = Rng::new(1);
+        let word = ouroboros_evm::abi::Scalar::Uint(width);
+        let args = [ArgValue::Scalar(word, U256::from(12))];
+        let plenty = |_| U256::from(100);
+        let drawn = caller(&found, (A, U256::from(15), &args), &[A], plenty, &mut rng);
+        assert_eq!(drawn, (A, U256::from(12)));
+        let poor = |_| U256::from(5);
+        let drawn = caller(&found, (A, U256::from(15), &args), &[A], poor, &mut rng);
+        assert_eq!(drawn, (A, U256::from(5)));
     }
 
     /// A value below an open-ended Exact box is clamped to just past its bound, as a
@@ -2147,8 +2255,8 @@ mod tests {
         assert!(huge < 400, "{huge} of 2000 astronomically large");
     }
 
-    /// A callee is stalled once nearly all of its last window of undirected calls reverted,
-    /// and stops being so once enough of them succeed.
+    /// A callee is stalled once its window of undirected calls is full and at least half of
+    /// them reverted, and stops being so once enough of them succeed.
     #[test]
     fn a_callee_stalls_when_its_own_calls_keep_reverting() {
         let mut stalls = Stalls::new(2);

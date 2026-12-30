@@ -8,7 +8,7 @@ publish.workspace = true
 
 [dependencies]
 alloy-primitives = { version = "1.8.1", default-features = false }
-# setrlimit for rival solvers, which have no memory option of their own.
+# prlimit, which caps each solver process's address space.
 libc = "0.2.191"
 ouroboros-expr = { path = "../expr" }
 thiserror = "2.0.21"

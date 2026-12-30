@@ -30,4 +30,11 @@ contract ForkSlotsTest {
         vm.assume(key < 4);
         assert(slot(key) != 8);
     }
+
+    /// FAIL: slots 0, 1 and 3 are set. The path's witness reads one of them, so it fails
+    /// once its slots are the fork's, with no solver.
+    function check_no_slot_is_set(uint256 key) public view {
+        vm.assume(key < 4);
+        assert(slot(key) == 0);
+    }
 }

@@ -1,10 +1,8 @@
-//! Targets, relevant branches, and the numbering pruned to them
-//! (`cfg-design.md`, "Targets and relevant branches" and "Numbering over relevant branches
-//! only").
+//! Targets, relevant branches, and the numbering pruned to them.
 //!
 //! A target is a node whose block changes state another frame can see: `SSTORE`,
-//! `TSTORE`, a call, `CREATE`, `CREATE2` or `SELFDESTRUCT`. A branch (a node with two
-//! sides that paths take) is relevant when a target or a class exit is control
+//! `TSTORE`, a call but `STATICCALL`, `CREATE`, `CREATE2` or `SELFDESTRUCT`. A branch (a
+//! node with two sides that paths take) is relevant when a target or a class exit is control
 //! dependent on it, directly or through other relevant branches. At every other branch
 //! pruning keeps only the first side: its sides hold no target, no relevant branch and no
 //! class exit, and both reach its immediate post-dominator, so the kept side leaves one
@@ -18,8 +16,8 @@ use crate::paths::{Numbering, Step};
 use crate::program::Program;
 
 /// Whether `op` changes state another frame can see, so that the branches deciding
-/// whether it runs are relevant. Every call is one: a `CALL` may send value, and any call
-/// runs code that may write.
+/// whether it runs are relevant. Every call but `STATICCALL` is one: a `CALL` may send
+/// value, and any of them runs code that may write.
 pub fn is_target(op: &Opcode) -> bool {
     match op {
         Opcode::SStore

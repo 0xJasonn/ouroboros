@@ -107,3 +107,17 @@ fn the_search_waits_for_a_storage_key_it_could_decode() {
     assert_eq!(input(&pool, field), Some((n(1), pair(n(7), n(2)))));
     assert_eq!(input(&pool, mapping), Some((n(0), pair(n(3), n(0)))));
 }
+
+/// `m[bytes4(0x23b872dd)]` folded: the selector keys the mapping from the top of its word, and
+/// stands in the code as a number.
+#[test]
+fn a_selector_keying_a_mapping_is_recovered_past_a_crowd_of_other_literals() {
+    let selector = U256::from(0x23b8_72ddu32);
+    let slot = entry(selector << 224usize, U256::from(2u8));
+    let crowd = (0..2000u64).map(|i| U256::from(1u8) << 100usize | U256::from(i));
+    let pool = recovered(crowd.chain([selector, slot]));
+    assert_eq!(
+        input(&pool, slot),
+        Some((U256::ZERO, pair(selector << 224usize, U256::from(2u8))))
+    );
+}

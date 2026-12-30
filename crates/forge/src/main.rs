@@ -4,17 +4,18 @@
 //!
 //! `ouroboros fuzz [OPTIONS]`, with the fuzzer's own options and the same ones,
 //! fuzzes each test contract's invariants on the concrete interpreter instead ([`fuzz`]):
-//! the same harness, from kept states, `--calls` calls in all (50,000 by default) from
-//! `--seed` (the time by default). A failure is reported with its calls once a replay from
+//! the same harness, from kept states, `--calls` calls for each contract (50,000 by default)
+//! from `--seed` (the time by default). A failure is reported with its calls once a replay from
 //! a fresh deployment fails the same way, shrunk within `--shrink-limit` more replays (5000
 //! by default, as Echidna and Medusa). `--timeout` stops starting calls after that many seconds,
-//! as Echidna's. `--jobs N` runs N campaigns at once (by default one per CPU the process may
-//! use, less one, or one when `--seed` or Echidna's `seed` is given), each on a thread of
+//! as Echidna's, and shrinking a tenth of that later. Each objective has calls and a timeout
+//! of its own. `--jobs N` runs N campaigns at once (by default one per CPU the process may use,
+//! less one, or one when `--seed` or Echidna's `seed` is given), each on a thread of
 //! its own from its own seed (the first from `--seed`), sharing the calls and the failures: an invariant one fails
 //! the others stop checking, and the shortest counterexample any found is reported. Only the
 //! first runs `--symbolic-worker` and `--domains` and reports progress; each tree of states gets
 //! `--max-tree-mb` / N, and a run with more than one doesn't repeat from its seed.
-//! `--no-directed` turns off the directed calls for paths no call ran. `--symbolic-worker`
+//! `--symbolic-worker`
 //! runs a depth-first descent beside the campaign, on a helper thread, as Echidna's and
 //! Foundry's symbolic workers run beside theirs: from a kept state that reached something
 //! new (setUp's once no other waits), the engine is asked for one call of a handler, its arguments and
@@ -22,16 +23,19 @@
 //! changed (or, with none such, changes storage at all); the campaign runs it first, and from
 //! the state it keeps, if no descent has been in its storage, the descent goes on, 8 calls
 //! deep at most and 10 s a descent, each request within 2 s. It also asks, from the state of
-//! the closest call, for the inputs that take each branch the directed calls gave up on.
+//! the closest call, for the inputs that take each branch side no call took.
 //! `--domains` has the engine explore a state-changing handler that takes arguments, with
-//! only its inputs symbolic, once the handler has stalled (30 of its last 32 undirected calls
-//! reverted) and is called from state its guards haven't read before; half its fresh calls
+//! only its inputs symbolic, once the handler has stalled (at least 16 of its last 32 undirected
+//! calls reverted) and is called from state its guards haven't read before; half its fresh calls
 //! then draw each argument inside the range a path of it allows, while it stays stalled. The engine runs on a helper thread, one request at a time, each within 2 s and
 //! each solver query within 1 s; the campaign holds the asked state and takes the answer at
 //! the first chain start once the answer is in, never waiting for it, so runs with
 //! `--domains` don't repeat from their seed. `--domains-branch-only` does the same without the
 //! solver: a witness or an exactness check the branch checker can't settle makes the domain a
-//! hint. Chains start from at most `--max-states` states (10,000 by default), and the
+//! hint. `--unblock P` spends P percent of the calls (20 by default, fewer while it gets
+//! nowhere) on calls that revert: each is rerun to find the storage read or argument that
+//! stopped it, then tried with other arguments or ether, another sender, a wait, or a call that writes
+//! that storage made first. Chains start from at most `--max-states` states (10,000 by default), and the
 //! tree that holds them takes at most `--max-tree-mb` MiB (1024 by default): past either, the
 //! weakest states are evicted. In Chimera mode the settings file's `testLimit`,
 //! `shrinkLimit` and (Echidna's) `seed` stand in for flags not given; an invariant that never fails is `NO_FAILURE`,
@@ -56,7 +60,7 @@
 //! `--corpus DIR` writes, for every state an invariant search kept, the concrete call
 //! sequence that reaches it, as JSON in Medusa's call shape ([`runner::corpus`]). A fuzz run
 //! writes each state its chains start from the same way, with the source of the call that
-//! made it and the paths, slots and values that call added.
+//! made it and the paths and slots that call added.
 //!
 //! `--coverage DIR` writes the source lines, branches and functions that paths some input
 //! is shown to reach ran, as `DIR/lcov.info`, and what was missed and why to
@@ -127,7 +131,7 @@
 //!
 //! The fork is the project's `evm_version`, as `forge config` reports it: an instruction the
 //! fork doesn't have halts as `INVALID` does, and a call to a precompile it doesn't have
-//! calls an empty account. Berlin is the oldest fork supported.
+//! calls an empty account. Every fork from Homestead to Osaka is supported.
 //!
 //! A project's `code_size_limit` bounds the code a create may deploy, and twice it the init
 //! code (from Shanghai); unset, there is no limit, as forge has none in tests. Its
@@ -142,12 +146,13 @@
 //! it, since almost every instruction costs at least 2 gas; test code, which forge runs
 //! with no real gas limit, can.
 //!
-//! A test fails on an assertion: `assert` (`Panic(0x01)`, plus any codes a
-//! `@custom:halmos --panic-error-codes` tag adds), a failing `vm.assert*`, or the ds-test
-//! fail flag. Other reverts don't fail it. For an invariant this differs from forge 1.8.5, which also fails
-//! one that reverts; it follows halmos and Echidna's and Medusa's assertion modes. An
-//! invariant's line counts the states it reverted on, and one that reverts on every state
-//! is REVERT_ALL. Likewise a `vm.assume` in an invariant doesn't fail it where its condition
+//! A test fails on an assertion: `assert` (`Panic(0x01)`, or the codes `--panic-error-codes`
+//! or a `@custom:halmos --panic-error-codes` tag names), a failing `vm.assert*`, or the
+//! ds-test fail flag, and under `--unchecked-wraps` arithmetic that wraps on a path that
+//! returns. Other reverts don't fail it. For an invariant this differs from forge
+//! 1.8.5, which also fails one that reverts; it follows halmos and Echidna's and Medusa's
+//! assertion modes. An invariant's line counts the states it reverted on, and one that
+//! reverts on every state is REVERT_ALL. Likewise a `vm.assume` in an invariant doesn't fail it where its condition
 //! is false, as it does in forge, but the line counts the states it assumed away, which the
 //! invariant never checked; one that assumes every state away is VACUOUS. In target calls and
 //! check tests, `vm.assume` narrows the inputs as intended. Code from solc before 0.8.0 compiles `assert` to the `INVALID` opcode,
@@ -197,15 +202,22 @@
 //! the constants, or else by the branch checker, as for a call that changes nothing.
 //! `--no-merge-siblings` keeps every such state apart.
 //!
-//! With `--merge-diamonds` (experimental), a fork at a `JUMPI` whose two sides only compute
-//! stack words before they meet again, as `a && b` and `c ? x : y` compile, goes on as one
-//! path whose differing words are `ite`s on the condition. Sides that leave two different
-//! constants in a slot still fork, and so does every fork under `--diagnose`, `--dataflow`,
-//! `--coverage` or `--flamegraph`, which record each path's own branches or code. So do
-//! sides whose differing words later code may multiply, divide, use as a memory or storage
-//! location, or pass to a call, as the contextual control-flow graph's value flow finds: an
-//! `ite` there, as `if (a > b) (a, b) = (b, a)` before a `mulDiv` would leave, can make
-//! solver queries far slower than the paths it saves.
+//! A fork at a `JUMPI` whose two sides only compute stack words before they meet again, as
+//! `a && b` and `c ? x : y` compile, goes on as one path whose differing words are `ite`s on
+//! the condition. Sides that leave two different constants in a slot still fork, and so
+//! does every fork under `--diagnose`, `--dataflow`, `--coverage` or `--flamegraph`, which
+//! record each path's own branches or code. So do sides whose differing words later code
+//! may multiply, divide, use as a memory or storage location, or pass to a call, as the
+//! contextual control-flow graph's value flow finds: an `ite` there, as
+//! `if (a > b) (a, b) = (b, a)` before a `mulDiv` would leave, can make solver queries far
+//! slower than the paths it saves. The exception is a test of one bit whose sides scale a
+//! word or keep it, an exponent step such as TickMath's. `--no-merge-diamonds` forks at
+//! every one.
+//!
+//! With `--sample N` (experimental), each check test first runs on the concrete interpreter
+//! with N argument draws from the fuzzer's dictionary and digit-times-power-of-ten amounts
+//! sharing a scale; a draw that fails it is the verdict, and otherwise the symbolic run
+//! judges it.
 //!
 //! With `--concrete-first` (experimental), an invariant search extends one state at a
 //! time instead of a depth at a time: the one with the fewest symbolic values, then the
@@ -253,12 +265,13 @@
 //! Unsat answer decides; then to the external solvers with every product and quotient of
 //! two unknowns uninterpreted, where Unsat decides, as does a model the real query holds
 //! under; and only then to them on the real query. On 92 of Morpho's reachability
-//! queries the external solvers took 211.9 s on the real query alone and 8.5 s this way.
+//! queries the external solvers took 211.9 s on the real query alone, 44.5 s with the
+//! uninterpreted one first, and 8.5 s with the in-house solver before both.
 //! `--no-branch-solver` turns the in-house solver off, for branches and final queries.
 //!
 //! Up to `--solver-threads` solver processes run at once (default: one fewer than the
 //! CPUs, at least 1), on queries the search will ask about, so their answers are ready when
-//! it does. Verdicts and counterexamples are the same for any number. Each process may use
+//! it does. Verdicts are the same for any number. Each process may use
 //! `--solver-memory` MB (default: half the machine's memory shared among them, at least
 //! 256 MB): its address space is capped at twice that, and a Bitwuzla that reaches the cap
 //! answers unknown, as at the timeout.
@@ -268,7 +281,7 @@
 //! cvc5 sits out queries with arrays, where it was far slower than Bitwuzla, and Yices
 //! those with a constant array, which Yices 2.7 can't parse. The solver that has done
 //! best on a test's queries of the same kind starts first, and the others join if it
-//! hasn't answered within a delay learned from its answer times.
+//! hasn't answered within 0.25 s, or at once on a query with such arithmetic.
 //! The first `sat` or `unsat` decides, whichever solver answers it, so a disagreement
 //! between solvers goes unseen, and a FAIL's line says that its counterexample may differ
 //! between runs. Every counterexample is replayed on the concrete interpreter, so a wrong model can't
@@ -294,7 +307,7 @@ use std::time::Duration;
 use alloy_primitives::Address;
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{ArgAction, Parser};
-use ouroboros_evm::Config;
+use ouroboros_evm::{Config, Wraps};
 use ouroboros_expr::ExprPool;
 use ouroboros_forge::artifacts::{self, Artifact, Index};
 use ouroboros_forge::chimera;
@@ -302,9 +315,9 @@ use ouroboros_forge::diagnose;
 use ouroboros_forge::fuzz;
 use ouroboros_forge::natspec::{self, Overrides};
 use ouroboros_forge::progress;
-use ouroboros_forge::repro;
+use ouroboros_forge::repro::{self, InForge};
 use ouroboros_forge::runner::domain::Budget;
-use ouroboros_forge::runner::{self, Options, Verdict, show};
+use ouroboros_forge::runner::{self, Options, TestResult, Verdict, show};
 use ouroboros_smt::SolverKind;
 use regex::Regex;
 
@@ -317,14 +330,18 @@ struct Args {
     contract: Option<String>,
     match_test: Option<Regex>,
     build: bool,
-    /// `--loop` and `--solver-timeout`, when given.
+    /// The options `@custom:halmos` tags can set too, when given, and those set the same way.
     options: Overrides,
+    /// `--hunt`.
+    hunt: Option<Duration>,
     solver_threads: Option<usize>,
     solver_memory: SolverMemory,
     /// Raced against Bitwuzla.
     solver_race: Vec<SolverKind>,
     /// Where `--diagnose` writes its record.
     diagnose: Option<PathBuf>,
+    /// Which unchecked arithmetic fails a test when it wraps, from `--unchecked-wraps`.
+    wraps: Option<Wraps>,
     /// Whether to show what the run is doing while it runs; `--no-status` turns it off.
     status: bool,
     /// Where `--coverage` writes its report.
@@ -342,10 +359,10 @@ struct Args {
     /// `--allow-chosen-preimages`.
     chosen_preimages: bool,
     /// After a leading `fuzz`, the campaign each invariant contract gets in place of the
-    /// symbolic search, with `--calls`, `--seed`, `--max-states`, `--max-tree-mb` and
-    /// `--shrink-limit`.
+    /// symbolic search, with the fuzzer's own flags but `--repro`.
     fuzz: Option<fuzz::Settings>,
-    /// Which of those flags were given, which Echidna's or Medusa's settings don't override.
+    /// Which of `--calls`, `--seed`, `--jobs`, `--timeout`, `--shrink-limit`, `--max-states`
+    /// and `--max-tree-mb` were given, which Echidna's or Medusa's settings don't override.
     fuzz_flags: BTreeSet<String>,
     /// Where `--repro` writes each fuzzer FAIL as a forge test.
     repro: Option<PathBuf>,
@@ -458,11 +475,23 @@ struct RunArgs {
     /// Let the solver choose hash preimages.
     #[arg(long, help_heading = "Symbolic execution")]
     allow_chosen_preimages: bool,
+    /// Fail a test where an ADD, SUB or MUL can wrap (a prototype).
+    #[arg(long, value_name = "unsigned|signed", value_parser = unchecked_wraps, help_heading = "Symbolic execution")]
+    unchecked_wraps: Option<Wraps>,
+    /// Panic codes that fail a test, or * for all [default: 0x01].
+    #[arg(long, value_name = "CODE,...|*", value_parser = |value: &str| natspec_option("panic-error-codes", value), help_heading = "Symbolic execution")]
+    panic_error_codes: Option<Overrides>,
+    /// Run a check test on N drawn arguments first (experimental).
+    #[arg(long, value_name = "N", value_parser = |value: &str| natspec_option("sample", value), help_heading = "Symbolic execution")]
+    sample: Option<Overrides>,
+    /// Experimental: seconds an optimize test may search, draws included [default: 120].
+    #[arg(long, value_name = "S", value_parser = |value: &str| natspec_option("optimize-time", value), help_heading = "Symbolic execution")]
+    optimize_time: Option<Overrides>,
 
     /// Longest call sequence explored [default: 2].
     #[arg(long, value_name = "N", value_parser = |value: &str| natspec_option("invariant-depth", value), help_heading = "Invariants")]
     invariant_depth: Option<Overrides>,
-    /// States kept per depth; past it the test is STUCK [default: 4096].
+    /// States a search keeps, over all depths; past it the test is STUCK [default: 4096].
     #[arg(long, value_name = "N", value_parser = |value: &str| natspec_option("invariant-max-states", value), help_heading = "Invariants")]
     invariant_max_states: Option<Overrides>,
     /// Stop at the first confirmed failure.
@@ -471,6 +500,9 @@ struct RunArgs {
     /// Take whichever failure the solvers confirm first; it may differ between runs.
     #[arg(long, help_heading = "Invariants")]
     early_exit_fastest: bool,
+    /// Hunt failures S seconds a check test or invariant contract; proves nothing [default: 600].
+    #[arg(long, value_name = "S", num_args = 0..=1, default_missing_value = "600", value_parser = clap::value_parser!(u64).range(1..), help_heading = "Invariants")]
+    hunt: Option<u64>,
     /// Keep apart the states one call leaves that hold the same expressions.
     #[arg(long, help_heading = "Invariants")]
     no_merge_siblings: bool,
@@ -480,9 +512,9 @@ struct RunArgs {
     /// Experimental: choose the next state by what its call did.
     #[arg(long, value_name = "value,novelty,distance,raw", value_parser = |value: &str| natspec_option("dataflow", value), help_heading = "Invariants")]
     dataflow: Option<Overrides>,
-    /// Experimental: join simple if/else diamonds into ite words instead of forking.
+    /// Fork at every if/else diamond rather than joining its sides into ite words.
     #[arg(long, help_heading = "Invariants")]
-    merge_diamonds: bool,
+    no_merge_diamonds: bool,
 
     /// Also check that the senders gain no native value.
     #[arg(long, help_heading = "Profit search")]
@@ -509,6 +541,9 @@ struct RunArgs {
     /// A rival's sat waits for Bitwuzla's model.
     #[arg(long, help_heading = "Solvers")]
     solver_race_deterministic: bool,
+    /// One counterexample every run (and a deterministic race).
+    #[arg(long, help_heading = "Solvers")]
+    deterministic: bool,
     /// Turn the in-house solver off, for branches and final queries.
     #[arg(long, help_heading = "Solvers")]
     no_branch_solver: bool,
@@ -558,7 +593,7 @@ struct RunArgs {
 /// `ouroboros fuzz`'s own options.
 #[derive(clap::Args)]
 struct FuzzArgs {
-    /// Calls in all, across campaigns [default: 50000].
+    /// Calls per contract and objective [default: 50000].
     #[arg(long, value_name = "N", value_parser = whole_number, help_heading = "Fuzzer")]
     calls: Option<u64>,
     /// Seed of the first campaign [default: the time].
@@ -567,7 +602,7 @@ struct FuzzArgs {
     /// Campaigns at once, sharing calls [default: CPUs - 1, 1 with --seed].
     #[arg(long, value_name = "N", value_parser = count_above_zero, help_heading = "Fuzzer")]
     jobs: Option<usize>,
-    /// Stop starting calls after S seconds [default: none].
+    /// Stop calls after S seconds, per contract and objective [default: none].
     #[arg(long, value_name = "S", value_parser = whole_number, help_heading = "Fuzzer")]
     timeout: Option<u64>,
     /// Replays spent shrinking a failure [default: 5000].
@@ -579,12 +614,12 @@ struct FuzzArgs {
     /// Memory for the state tree, in MiB [default: 1024].
     #[arg(long, value_name = "N", value_parser = mib_above_zero, help_heading = "Fuzzer")]
     max_tree_mb: Option<usize>,
-    /// Write each failure as a forge test in DIR.
+    /// Percent of calls spent unblocking reverted calls [default: 20].
+    #[arg(long, value_name = "P", value_parser = percent, help_heading = "Fuzzer")]
+    unblock: Option<u64>,
+    /// Write each failure as a forge test in DIR, and run it with `forge test`.
     #[arg(long, value_name = "DIR", help_heading = "Fuzzer")]
     repro: Option<PathBuf>,
-    /// Turn off directed calls toward paths no call has run.
-    #[arg(long, help_heading = "Fuzzer")]
-    no_directed: bool,
     /// Run a depth-first symbolic descent beside the campaign.
     #[arg(long, help_heading = "Fuzzer")]
     symbolic_worker: bool,
@@ -632,12 +667,21 @@ const FUZZ_FLAGS: [&str; 12] = [
     "--shrink-limit N",
     "--max-states N",
     "--max-tree-mb N",
+    "--unblock P",
     "--repro DIR",
-    "--no-directed",
     "--symbolic-worker",
     "--domains",
     "--domains-branch-only",
 ];
+
+/// `--unchecked-wraps`: which words an `ADD`, `SUB` or `MUL` wraps.
+fn unchecked_wraps(value: &str) -> Result<Wraps, String> {
+    match value {
+        "unsigned" => Ok(Wraps::Unsigned),
+        "signed" => Ok(Wraps::Signed),
+        _ => Err(String::from("is neither unsigned nor signed")),
+    }
+}
 
 fn or_none<T: std::str::FromStr>(value: &str) -> Result<OrNone<T>, String> {
     if value == "none" {
@@ -647,6 +691,13 @@ fn or_none<T: std::str::FromStr>(value: &str) -> Result<OrNone<T>, String> {
         .parse()
         .map(|value| OrNone(Some(value)))
         .map_err(|_| String::from("isn't a whole number or `none`"))
+}
+
+fn percent(value: &str) -> Result<u64, String> {
+    whole_number(value)
+        .ok()
+        .filter(|&percent| percent <= 100)
+        .ok_or_else(|| String::from("isn't a percentage from 0 to 100"))
 }
 
 fn whole_number(value: &str) -> Result<u64, String> {
@@ -783,6 +834,10 @@ const DEFAULT_MAX_TREE_MB: usize = 1024;
 /// Echidna's and Medusa's `shrinkLimit`.
 const DEFAULT_SHRINK_LIMIT: u64 = 5_000;
 
+/// `ouroboros fuzz`'s percent of calls spent getting reverted calls further when `--unblock`
+/// isn't given.
+const DEFAULT_UNBLOCK: u64 = 20;
+
 /// A seed from the clock when `--seed` isn't given; the verdicts print it, so a run repeats
 /// with `--seed`.
 fn time_seed() -> u64 {
@@ -837,7 +892,7 @@ impl FuzzArgs {
             max_chain: fuzz::MAX_CHAIN,
             timeout: self.timeout.map(Duration::from_secs),
             max_tree_bytes: self.max_tree_mb.unwrap_or(DEFAULT_MAX_TREE_MB << 20),
-            directed: !self.no_directed,
+            unblock: self.unblock.unwrap_or(DEFAULT_UNBLOCK),
             symbolic_worker: self.symbolic_worker,
             domains,
             jobs: self.jobs.unwrap_or(1),
@@ -857,10 +912,12 @@ impl RunArgs {
             profit: (self.profit || self.profit_max).then_some(true),
             profit_max: self.profit_max.then_some(true),
             merge_siblings: self.no_merge_siblings.then_some(false),
-            merge_diamonds: self.merge_diamonds.then_some(true),
+            merge_diamonds: self.no_merge_diamonds.then_some(false),
             branch_solver: self.no_branch_solver.then_some(false),
             concrete_first: self.concrete_first.then_some(true),
-            solver_race_deterministic: self.solver_race_deterministic.then_some(true),
+            solver_race_deterministic: (self.solver_race_deterministic || self.deterministic)
+                .then_some(true),
+            deterministic: self.deterministic.then_some(true),
             ..Overrides::default()
         };
         // Each of these sets fields of its own, so the order they are taken in doesn't matter.
@@ -872,6 +929,9 @@ impl RunArgs {
             self.default_bytes_lengths,
             self.max_length_combinations,
             self.reentry_depth,
+            self.panic_error_codes,
+            self.sample,
+            self.optimize_time,
             self.invariant_depth,
             self.invariant_max_states,
             self.dataflow,
@@ -891,12 +951,14 @@ impl RunArgs {
             match_test: self.match_test,
             build: !self.no_build,
             options,
+            hunt: self.hunt.map(Duration::from_secs),
             solver_threads: self.solver_threads,
             solver_memory: self.solver_memory.unwrap_or(SolverMemory::Default),
             solver_race: self
                 .solver_race
                 .map_or_else(|| DEFAULT_RIVALS.to_vec(), |rivals| rivals.0),
             diagnose: self.diagnose,
+            wraps: self.unchecked_wraps,
             status: !self.no_status,
             coverage: self.coverage,
             corpus: self.corpus,
@@ -916,19 +978,8 @@ impl RunArgs {
     }
 }
 
-/// The machine's memory in MB, from Linux's `/proc/meminfo`.
-fn machine_memory_mb() -> Option<u64> {
-    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let kb: u64 = info
-        .lines()
-        .find_map(|line| line.strip_prefix("MemTotal:"))?
-        .trim()
-        .strip_suffix("kB")?
-        .trim()
-        .parse()
-        .ok()?;
-    Some(kb / 1024)
-}
+/// How many searches a hunt runs at once at most, each with solvers and memory of its own.
+const HUNT_WORKERS: usize = 4;
 
 /// Half the machine's memory shared among `threads` processes, since each one's address
 /// space is capped at twice its limit.
@@ -939,9 +990,11 @@ fn default_solver_memory_mb(machine_mb: Option<u64>, threads: usize) -> u64 {
     })
 }
 
-fn build(root: &PathBuf) -> Result<(), String> {
-    let status = Command::new("forge")
-        .args(["build", "--extra-output", "storageLayout", "metadata"])
+/// `forge` with `command`, which builds the project at `root` as the run reads it.
+fn forge(command: &str, root: &Path) -> Command {
+    let mut forge = Command::new("forge");
+    forge
+        .args([command, "--extra-output", "storageLayout", "metadata"])
         // Tests linked statically, whatever the project sets, so every source on disk is what
         // solc compiled and no full build info is needed. A dynamically linked test's text
         // could only come from the full build info, and asking for it makes forge select its
@@ -950,7 +1003,12 @@ fn build(root: &PathBuf) -> Result<(), String> {
         // apart from the project's own. A variable rather than `--no-dynamic-test-linking`,
         // which a forge before 1.0 would reject.
         .env("FOUNDRY_DYNAMIC_TEST_LINKING", "false")
-        .current_dir(root)
+        .current_dir(root);
+    forge
+}
+
+fn build(root: &Path) -> Result<(), String> {
+    let status = forge("build", root)
         .status()
         .map_err(|error| format!("could not run forge: {error}"))?;
     if status.success() {
@@ -962,41 +1020,48 @@ fn build(root: &PathBuf) -> Result<(), String> {
 
 /// Whether the run still exits 0 after `verdict`. A BOUNDED test holds within the limits
 /// it lists, which the user chose not to count as a failure, and a fuzzed NO_FAILURE only
-/// in the calls made; the summary line counts both.
+/// in the calls made, as a hunt's NOT_FOUND does in the paths it followed; the summary line
+/// counts all three.
 fn passed(verdict: &Verdict) -> bool {
     match verdict {
-        Verdict::Pass { .. } | Verdict::Bounded { .. } | Verdict::NoFailure { .. } => true,
+        Verdict::Pass { .. }
+        | Verdict::Bounded { .. }
+        | Verdict::NoFailure { .. }
+        | Verdict::NotFound { .. }
+        | Verdict::Max { .. }
+        | Verdict::Rounding { .. } => true,
         Verdict::Fail { .. }
         | Verdict::ReplayMismatch { .. }
         | Verdict::Unknown { .. }
         | Verdict::Stuck(_)
-        | Verdict::RevertAll
-        | Verdict::Vacuous
+        | Verdict::RevertAll { .. }
+        | Verdict::Vacuous { .. }
         | Verdict::Error(_) => false,
     }
 }
 
-/// The last line when any result was BOUNDED or NO_FAILURE, so that an exit of 0 shows
+/// The last line when any result was BOUNDED, NO_FAILURE or NOT_FOUND, so that an exit of 0 shows
 /// what it rests on.
 fn summary(verdicts: &[Verdict]) -> Option<String> {
     let count =
         |kind: fn(&Verdict) -> bool| verdicts.iter().filter(|verdict| kind(verdict)).count();
     let bounded = count(|verdict| matches!(verdict, Verdict::Bounded { .. }));
     let fuzzed = count(|verdict| matches!(verdict, Verdict::NoFailure { .. }));
+    let hunted = count(|verdict| matches!(verdict, Verdict::NotFound { .. }));
     let total = verdicts.len();
-    match (bounded, fuzzed) {
-        (0, 0) => None,
-        (bounded, 0) => Some(format!(
-            "{bounded} of {total} results BOUNDED: each holds only within the limits it lists"
-        )),
-        (0, fuzzed) => Some(format!(
-            "{fuzzed} of {total} results NO_FAILURE: fuzzed, not proved"
-        )),
-        (bounded, fuzzed) => Some(format!(
-            "{bounded} of {total} results BOUNDED, each holding only within the limits it \
-             lists, and {fuzzed} NO_FAILURE: fuzzed, not proved"
-        )),
-    }
+    let parts: Vec<String> = [
+        (
+            bounded,
+            "BOUNDED: each holds only within the limits it lists",
+        ),
+        (fuzzed, "NO_FAILURE: fuzzed, not proved"),
+        (hunted, "NOT_FOUND: hunted, not proved"),
+    ]
+    .into_iter()
+    .filter(|&(count, _)| count > 0)
+    .map(|(count, means)| format!("{count} of {total} results {means}"))
+    .collect();
+    (!parts.is_empty()).then(|| parts.join("; "))
 }
 
 fn run() -> Result<bool, String> {
@@ -1040,8 +1105,9 @@ fn run() -> Result<bool, String> {
             .map_or(1, |cpus| cpus.get().saturating_sub(1))
             .max(1)
     });
+    let machine_mb = ouroboros_forge::memory::machine_mb();
     let memory = match args.solver_memory {
-        SolverMemory::Default => Some(default_solver_memory_mb(machine_memory_mb(), threads)),
+        SolverMemory::Default => Some(default_solver_memory_mb(machine_mb, threads)),
         SolverMemory::Unlimited => None,
         SolverMemory::Mb(mb) => Some(mb),
     };
@@ -1056,8 +1122,14 @@ fn run() -> Result<bool, String> {
         .iter()
         .map(|&kind| (kind, PathBuf::from(kind.program())))
         .collect();
+    let hunt_workers = std::thread::available_parallelism()
+        .map_or(1, |cpus| (cpus.get() / 2).clamp(1, HUNT_WORKERS));
     let defaults = Options::default();
     let options = Options {
+        hunt: args.hunt,
+        hunt_workers,
+        // The half the solvers don't have.
+        hunt_memory: machine_mb.map_or(u64::MAX, |mb| (mb << 20) / 2),
         solver: defaults
             .solver
             .with_memory_limit_mb(memory)
@@ -1081,6 +1153,7 @@ fn run() -> Result<bool, String> {
     ouroboros_forge::settings::load(&args.root, &mut options)?;
     options.config.record_inconclusive = args.diagnose.is_some();
     options.config.access = args.diagnose.is_some();
+    options.config.wraps = args.wraps;
     if let Some(url) = &args.fork_url {
         let fork = ouroboros_fork::Fork::open(url, args.fork_block, fork_cache_dir().as_deref())
             .map_err(|error| format!("--fork-url: {error}"))?;
@@ -1159,16 +1232,18 @@ fn run() -> Result<bool, String> {
         let chimera = chimera.as_ref().filter(|_| {
             artifact.name == tester && chimera::is_tester(artifact, args.fuzz.is_some())
         });
+        let runs = if args.fuzz.is_some() {
+            fuzz::fuzzes(artifact, &options)
+        } else {
+            runner::runs_tests(artifact, &options)
+        };
         if chimera.is_none()
-            && (!runner::runs_tests(artifact, &options)
+            && (!runs
                 || args
                     .contract
                     .as_ref()
                     .is_some_and(|name| *name != artifact.name))
         {
-            continue;
-        }
-        if args.fuzz.is_some() && chimera.is_none() && !fuzz::fuzzes(artifact, &options) {
             continue;
         }
         ran = true;
@@ -1307,8 +1382,14 @@ fn run() -> Result<bool, String> {
                 all_passed &= passed(&result.verdict);
                 print(&result_line(&result))?;
                 if let (Some(dir), Some(repro)) = (&args.repro, &result.repro) {
-                    let path = write_repro(dir, &args.root, artifact, &result.signature, repro)?;
-                    print(&format!("    repro: {}", path.display()))?;
+                    let line = write_repro(
+                        dir,
+                        (&args.root, args.fork_url.as_deref()),
+                        (artifact, &options),
+                        &result,
+                        repro,
+                    )?;
+                    print(&line)?;
                 }
                 verdicts.push(result.verdict);
             }
@@ -1401,8 +1482,9 @@ fn run() -> Result<bool, String> {
     if !env_read.is_empty() {
         let _ = writeln!(
             std::io::stderr(),
-            "warning: --diagnose wrote no state or branch files once the tests read the \
-             environment variables {}, whose values they could hold",
+            "warning: --diagnose wrote no state, branch or query files, and no events that name \
+             slots or values, once the tests read the environment variables {}, whose values \
+             they could hold",
             env_read.join(", ")
         );
     }
@@ -1429,6 +1511,58 @@ fn result_line(result: &runner::TestResult) -> String {
     if let Verdict::Fail { counterexample } = &result.verdict {
         lines.push(format!("[{label}] {}", result.signature));
         lines.extend(counterexample_lines(counterexample));
+    } else if let Verdict::Rounding { above, below } = &result.verdict {
+        lines.push(format!("[{label}] {} {detail}", result.signature));
+        for (rounded, word) in [(above, "above"), (below, "below")] {
+            let Some(rounded) = rounded else {
+                continue;
+            };
+            lines.push(format!(
+                "  most {word}: returns {}, exact {}, error {}",
+                rounded.returned, rounded.exact, rounded.error
+            ));
+            lines.extend(
+                rounded
+                    .inputs
+                    .iter()
+                    .map(|(name, value)| format!("    {name} = {value}")),
+            );
+        }
+    } else if let Verdict::Max { value, inputs, .. } = &result.verdict
+        && let Some((_, called)) = inputs.last().filter(|(name, _)| name == "then")
+    {
+        lines.push(format!("[{label}] {} {detail}", result.signature));
+        let calls = inputs.len() - 1;
+        lines.push(if calls == 0 {
+            String::from("  No calls: setUp() leaves the largest value found.")
+        } else {
+            format!("  Call sequence ({}):", progress::calls(calls))
+        });
+        // The same call many times over is one line.
+        let mut at = 1;
+        for same in inputs
+            .get(..calls)
+            .unwrap_or_default()
+            .chunk_by(|a, b| a.1 == b.1)
+        {
+            let Some((_, call)) = same.first() else {
+                continue;
+            };
+            lines.push(match same.len() {
+                1 => format!("    {at}) {call}"),
+                times => format!("    {at}-{}) {call}, {times} times", at + times - 1),
+            });
+            at += same.len();
+        }
+        lines.push(format!("  then {called} returns {value}"));
+    } else if let Verdict::Max { inputs, .. } = &result.verdict {
+        lines.push(format!("[{label}] {} {detail}", result.signature));
+        lines.push(String::from("  Inputs:"));
+        lines.extend(
+            inputs
+                .iter()
+                .map(|(name, value)| format!("    {name} = {value}")),
+        );
     } else if let Verdict::ReplayMismatch {
         counterexample,
         reason,
@@ -1572,28 +1706,86 @@ fn main() -> ExitCode {
     }
 }
 
-/// Writes `repro`, a FAIL of `artifact`'s `signature`, as a forge test in `dir`, and gives
-/// its path: `Repro_<contract>_<function>.t.sol`.
+/// Writes `repro`, a FAIL of `artifact` in a run with `options`, as a forge test in `dir`:
+/// `Repro_<contract>_<function>.t.sol`, with a number after the name where a file there is of
+/// another test or isn't a repro. Runs it in forge, on the fork at `fork_url` if the run was on
+/// one, and gives the line that says how it ended there, as the file's first lines do. One that
+/// doesn't compile would break the project's build, so it is kept as `.t.sol.txt`.
 fn write_repro(
     dir: &Path,
-    root: &Path,
-    artifact: &Artifact,
-    signature: &str,
+    (root, fork_url): (&Path, Option<&str>),
+    (artifact, options): (&Artifact, &Options),
+    result: &TestResult,
     repro: &repro::Repro,
-) -> Result<PathBuf, String> {
-    let function = signature.split('(').next().unwrap_or(signature);
+) -> Result<String, String> {
+    let function = result.signature.split('(').next().unwrap_or_default();
     let source = std::fs::read_to_string(root.join(&artifact.source)).unwrap_or_default();
-    let text = repro::forge_test(
-        &artifact.source,
-        &artifact.name,
+    // A Chimera tester's calls aren't isolated, whatever its inline config says.
+    let isolate = if options.chimera.is_some() {
+        None
+    } else {
+        natspec::inline_isolate(&[], &artifact.natspec.contract_config, &options.profile)?
+    };
+    let mut origin = repro::Origin {
+        source: &artifact.source,
+        contract: &artifact.name,
         function,
-        &repro::pragma(&source),
-        repro,
-    );
+        pragma: &repro::pragma(&source),
+        isolate: isolate.map(|isolate| (options.profile.as_str(), isolate)),
+        signature: &result.signature,
+        fork: options.fork.as_ref().map(|fork| fork.block().number),
+        copy: 1,
+    };
     std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
-    let path = dir.join(format!("Repro_{}_{function}.t.sol", artifact.name));
-    std::fs::write(&path, text).map_err(|error| format!("{}: {error}", path.display()))?;
-    Ok(path)
+    let mut path = dir.join(format!("{}.t.sol", origin.name()));
+    while path.exists() && !std::fs::read_to_string(&path).is_ok_and(|text| origin.wrote(&text)) {
+        origin.copy += 1;
+        path = dir.join(format!("{}.t.sol", origin.name()));
+    }
+    let write = |claim| {
+        std::fs::write(&path, repro::forge_test(origin, repro, claim))
+            .map_err(|error| format!("{}: {error}", path.display()))
+    };
+    let expected = if repro.fails_in_forge() {
+        repro::Claim::Fails
+    } else {
+        repro::Claim::MayPass
+    };
+    write(expected)?;
+    let mut forge = forge("test", root);
+    if let (Some(url), Some(fork)) = (fork_url, &options.fork) {
+        // Not as arguments, which other users can list: the URL may hold an API key.
+        forge
+            .env("FOUNDRY_ETH_RPC_URL", url)
+            .env("FOUNDRY_FORK_BLOCK_NUMBER", fork.block().number.to_string());
+    }
+    let ended = repro::run(&mut forge, root, &path, origin);
+    let claim = match ended {
+        InForge::Fails => repro::Claim::Fails,
+        InForge::Passes | InForge::Diverges(_) => repro::Claim::Passes,
+        InForge::NotCompiled(_) | InForge::NotRun(_) => repro::Claim::NotRun,
+    };
+    if claim != expected {
+        write(claim)?;
+    }
+    let mut kept = path.clone();
+    if let InForge::NotCompiled(_) = ended {
+        kept.as_mut_os_string().push(".txt");
+        std::fs::rename(&path, &kept).map_err(|error| format!("{}: {error}", kept.display()))?;
+    }
+    let on_fork = origin.fork.map_or_else(String::new, |block| {
+        format!(" on the fork at block {block}, which it needs `--fork-url` for")
+    });
+    let note = match ended {
+        InForge::Fails => format!("`forge test` fails it{on_fork}"),
+        InForge::Passes => String::from("`forge test` passes it: see its first lines"),
+        InForge::Diverges(how) => {
+            format!("doesn't reproduce in `forge test`, where {how}: see its first lines")
+        }
+        InForge::NotCompiled(why) => format!("forge doesn't compile it, so it isn't a .sol: {why}"),
+        InForge::NotRun(why) => format!("not run in forge: {why}"),
+    };
+    Ok(format!("    repro: {} ({note})", kept.display()))
 }
 
 #[cfg(test)]
@@ -1647,8 +1839,8 @@ mod tests {
                 query: String::new(),
             },
             Verdict::Stuck(vec![stuck]),
-            Verdict::RevertAll,
-            Verdict::Vacuous,
+            Verdict::RevertAll { limits: Vec::new() },
+            Verdict::Vacuous { limits: Vec::new() },
             Verdict::Error(String::new()),
         ] {
             assert!(!passed(&verdict), "{verdict:?}");
@@ -1754,17 +1946,31 @@ mod tests {
     #[test]
     fn the_summary_counts_bounded_results() {
         let pass = || Verdict::Pass { paths: 1 };
-        assert_eq!(summary(&[pass(), Verdict::RevertAll]), None);
+        assert_eq!(
+            summary(&[pass(), Verdict::RevertAll { limits: Vec::new() }]),
+            None
+        );
         let verdicts = [
             pass(),
             bounded(vec![Limit::Depth(2)]),
-            Verdict::Vacuous,
+            Verdict::Vacuous { limits: Vec::new() },
             bounded(vec![Limit::Depth(1)]),
             pass(),
         ];
         assert_eq!(
             summary(&verdicts).as_deref(),
             Some("2 of 5 results BOUNDED: each holds only within the limits it lists")
+        );
+        let hunted = Verdict::NotFound {
+            rounds: 3,
+            left: String::new(),
+        };
+        assert_eq!(
+            summary(&[hunted, bounded(vec![Limit::Depth(2)])]).as_deref(),
+            Some(
+                "1 of 2 results BOUNDED: each holds only within the limits it lists; \
+                 1 of 2 results NOT_FOUND: hunted, not proved"
+            )
         );
     }
 }

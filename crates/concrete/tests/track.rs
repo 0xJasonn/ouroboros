@@ -603,7 +603,7 @@ fn adds(
     keep: bool,
 ) -> bool {
     let (world, trace) = traced(code, at, argument, slot0);
-    let adds = coverage.adds(&world, &trace, &[], &[]);
+    let adds = coverage.adds(&world, &trace, &[]);
     if keep {
         coverage.keep();
     } else {
@@ -650,8 +650,8 @@ fn a_call_adds_coverage_with_a_path_or_a_changed_slot_no_kept_call_had() {
     let before = coverage.slots();
     for (code, at) in [(irrelevant_diamond(), fourth), (called_twice(), fifth)] {
         let (world, trace) = traced(&code, at, 1, 0);
-        assert!(coverage.adds(&world, &trace, &[], &[]));
-        assert!(!coverage.adds(&world, &trace, &[], &[]), "already staged");
+        assert!(coverage.adds(&world, &trace, &[]));
+        assert!(!coverage.adds(&world, &trace, &[]), "already staged");
     }
     coverage.keep();
     assert_eq!(coverage.slots(), before + 2);
@@ -659,35 +659,19 @@ fn a_call_adds_coverage_with_a_path_or_a_changed_slot_no_kept_call_had() {
     // stay.
     let sixth = address!("0x1000000000000000000000000000000000000006");
     let (world, trace) = traced(&recursion(), sixth, 1, 0);
-    assert!(coverage.adds(&world, &trace, &[], &[]));
-    assert!(!coverage.adds(&world, &trace, &[], &[]), "already staged");
+    assert!(coverage.adds(&world, &trace, &[]));
+    assert!(!coverage.adds(&world, &trace, &[]), "already staged");
     let paths = coverage.paths();
     let (world, trace) = traced(&recursion(), sixth, 3, 0);
-    assert!(coverage.adds(&world, &trace, &[], &[]));
+    assert!(coverage.adds(&world, &trace, &[]));
     coverage.retract();
     coverage.keep();
     let (world, trace) = traced(&recursion(), sixth, 3, 0);
-    assert!(coverage.adds(&world, &trace, &[], &[]), "retracted");
+    assert!(coverage.adds(&world, &trace, &[]), "retracted");
     coverage.forget();
     let (world, trace) = traced(&recursion(), sixth, 1, 0);
-    assert!(!coverage.adds(&world, &trace, &[], &[]), "kept");
+    assert!(!coverage.adds(&world, &trace, &[]), "kept");
     assert!(coverage.paths() > paths);
-    // Value keys stage, dedupe, retract and keep as the rest do.
-    let (world, trace) = traced(&code, TARGET, 0, 0);
-    let low = (TARGET, 0, u32::MAX, 0);
-    let high = (TARGET, 0, u32::MAX, 2);
-    assert!(coverage.adds(&world, &trace, &[low], &[]));
-    assert!(
-        !coverage.adds(&world, &trace, &[low], &[]),
-        "already staged"
-    );
-    assert!(coverage.adds(&world, &trace, &[high], &[]));
-    coverage.retract();
-    coverage.keep();
-    assert_eq!(coverage.values(), 1);
-    assert!(!coverage.adds(&world, &trace, &[low], &[]));
-    assert!(coverage.adds(&world, &trace, &[high], &[]));
-    coverage.forget();
 }
 
 /// Writes, under `k` the argument, `m[k]` and the next slot, a field of the entry, of the
@@ -774,14 +758,14 @@ fn a_folded_slot_is_no_coverage_of_its_own() {
     let mut coverage = Coverage::default();
     let (world, trace) = traced(&code, TARGET, 2, 0);
     assert!(
-        coverage.adds(&world, &trace, &[], &[(TARGET, U256::ZERO)]),
+        coverage.adds(&world, &trace, &[(TARGET, U256::ZERO)]),
         "its path"
     );
     coverage.keep();
     assert_eq!((coverage.paths(), coverage.slots()), (1, 0));
     let (world, trace) = traced(&code, TARGET, 3, 0);
-    assert!(!coverage.adds(&world, &trace, &[], &[(TARGET, U256::ZERO)]));
-    assert!(coverage.adds(&world, &trace, &[], &[]), "the slot unfolded");
+    assert!(!coverage.adds(&world, &trace, &[(TARGET, U256::ZERO)]));
+    assert!(coverage.adds(&world, &trace, &[]), "the slot unfolded");
     coverage.forget();
 }
 
@@ -884,7 +868,7 @@ fn the_frontier_names_the_branch_where_the_closest_call_left_each_path() {
     );
     // A call that gets through reaches the exit: no gap is left.
     let (world, trace) = traced(&code, TARGET, 2, 0);
-    assert!(coverage.adds(&world, &trace, &[], &[]));
+    assert!(coverage.adds(&world, &trace, &[]));
     coverage.reached_from(5, 12);
     let frontier = coverage.frontier(None);
     let [function] = &frontier[..] else {
@@ -1007,7 +991,7 @@ fn the_last_calls_paths_show_until_a_state_takes_them() {
 }
 
 /// Functions come in the order the lowest states reached them, whatever order their code
-/// was met in: the directed calls line gaps up in that order.
+/// was met in: the fuzzer lines its closest calls up in that order.
 #[test]
 fn the_frontier_lists_functions_by_the_lowest_state_that_reached_them() {
     let other = address!("0x1000000000000000000000000000000000000002");
@@ -1209,12 +1193,12 @@ fn line_coverage_counts_the_blocks_of_calls_that_succeed_and_of_calls_that_fail(
     let mut coverage = Coverage::default();
     // Nothing until lines are asked for, a failed call included.
     let (world, trace) = traced(&code, TARGET, 1, 0);
-    assert!(coverage.adds(&world, &trace, &[], &[]));
+    assert!(coverage.adds(&world, &trace, &[]));
     coverage.ran(&world, &trace);
     assert!(coverage.lines().is_none());
     coverage.record_lines();
     let (world, trace) = traced(&code, TARGET, 1, 0);
-    coverage.adds(&world, &trace, &[], &[]);
+    coverage.adds(&world, &trace, &[]);
     let (world, trace) = traced(&reverting, other, 0, 0);
     coverage.ran(&world, &trace);
     let ran = coverage.lines().unwrap();
@@ -1273,8 +1257,6 @@ fn a_trace_keeps_the_operands_of_the_first_comparisons() {
     assert_eq!(kept.last(), Some(&(word(1), word(63))));
 }
 
-/// A trace keeps the comparisons of the transaction's own frame apart, up to
-/// `MAX_OWN_COMPARES`: not those of a frame it calls, before or after that call.
 /// A comparison of `a` and `b` at `pc` of `address`'s code.
 fn condition(address: Address, pc: u32, kind: Cmp, (a, b): (u64, u64)) -> Condition {
     Condition {
@@ -1447,26 +1429,25 @@ fn clearing_a_trace_forgets_its_comparisons() {
     assert_eq!(trace.conditions, []);
 }
 
-/// Each call counts a hit on every path, changed slot and value key it reached, kept or not,
+/// Each call counts a hit on every path and changed slot it reached, kept or not,
 /// and reports what it found that no kept call had: how rare a state's finds stay.
 #[test]
 fn each_call_counts_hits_on_what_it_reached_and_reports_its_own_finds() {
     let code = countdown();
     let mut coverage = Coverage::default();
     let (world, trace) = traced(&code, TARGET, 1, 0);
-    let value = (TARGET, 0, u32::MAX, 1);
-    assert!(coverage.adds(&world, &trace, &[value], &[]));
+    assert!(coverage.adds(&world, &trace, &[]));
     let found: Vec<u64> = coverage.last_found().collect();
-    // The two paths of one iteration, slot 0, and the value key.
-    assert_eq!(found.len(), 4);
+    // The two paths of one iteration, and slot 0.
+    assert_eq!(found.len(), 3);
     assert!(found.iter().all(|&hash| coverage.hits(hash) == 1));
     // The same call again finds nothing of its own, and every feature has two hits.
-    assert!(!coverage.adds(&world, &trace, &[value], &[]));
+    assert!(!coverage.adds(&world, &trace, &[]));
     assert_eq!(coverage.last_found().count(), 0);
     assert!(found.iter().all(|&hash| coverage.hits(hash) == 2));
     // Forgotten calls still count; a kept chain leaves no finds behind for the next call.
     coverage.forget();
-    assert!(coverage.adds(&world, &trace, &[value], &[]));
+    assert!(coverage.adds(&world, &trace, &[]));
     coverage.keep();
     assert_eq!(coverage.last_found().count(), 0);
     assert!(found.iter().all(|&hash| coverage.hits(hash) == 3));
@@ -1479,12 +1460,11 @@ fn a_call_counts_each_path_and_slot_it_reached_once_however_often_it_ran_them() 
     let code = countdown();
     let mut coverage = Coverage::default();
     let (world, trace) = traced(&code, TARGET, 3, 0);
-    let value = (TARGET, 0, u32::MAX, 1);
-    assert!(coverage.adds(&world, &trace, &[value, value], &[]));
+    assert!(coverage.adds(&world, &trace, &[]));
     let found: Vec<u64> = coverage.last_found().collect();
     // The first iteration's path from the entry, the later ones' from the loop's head (run
-    // twice) and the exit's, slot 0, and the value key, each once.
-    assert_eq!(found.len(), 5);
+    // twice) and the exit's, and slot 0, each once.
+    assert_eq!(found.len(), 4);
     assert!(found.iter().all(|&hash| coverage.hits(hash) == 1));
 }
 
@@ -1542,21 +1522,21 @@ fn line_coverage_tells_which_sides_of_a_jumpi_calls_ran() {
     let jumpi = u32::try_from(jumpi).unwrap();
     let mut coverage = Coverage::default();
     let (world, trace) = traced(&code, TARGET, 0, 0);
-    coverage.adds(&world, &trace, &[], &[]);
+    coverage.adds(&world, &trace, &[]);
     let index = coverage
         .code_index(world.accounts[&TARGET].code.hash())
         .unwrap();
     assert_eq!(coverage.side_ran(index, jumpi, true), None);
     coverage.record_lines();
     let (world, trace) = traced(&code, TARGET, 0, 0);
-    coverage.adds(&world, &trace, &[], &[]);
+    coverage.adds(&world, &trace, &[]);
     // The count is zero: the jump to the end, never the body.
     assert_eq!(coverage.side_ran(index, jumpi, true), Some(true));
     assert_eq!(coverage.side_ran(index, jumpi, false), Some(false));
     assert_eq!(coverage.side_ran(index, 0, true), None);
     assert_eq!(coverage.side_ran(index + 1, jumpi, true), None);
     let (world, trace) = traced(&code, TARGET, 2, 0);
-    coverage.adds(&world, &trace, &[], &[]);
+    coverage.adds(&world, &trace, &[]);
     assert_eq!(coverage.side_ran(index, jumpi, false), Some(true));
 }
 
@@ -1728,30 +1708,26 @@ fn the_jump_a_taken_branch_reports_is_the_branch_already_walked() {
 }
 
 #[test]
-fn the_last_call_counts_the_paths_slots_and_values_only_it_found() {
+fn the_last_call_counts_the_paths_and_slots_only_it_found() {
     let code = countdown();
     let mut coverage = Coverage::default();
-    assert_eq!(coverage.last_counts(), [0; 3]);
+    assert_eq!(coverage.last_counts(), [0; 2]);
     // One iteration changing slot 0: the entry to the back edge and the head to the exit.
     let (world, trace) = traced(&code, TARGET, 1, 0);
-    assert!(coverage.adds(&world, &trace, &[], &[]));
-    assert_eq!(coverage.last_counts(), [2, 1, 0]);
+    assert!(coverage.adds(&world, &trace, &[]));
+    assert_eq!(coverage.last_counts(), [2, 1]);
     // The same call again finds what the first staged, so nothing of its own.
-    assert!(!coverage.adds(&world, &trace, &[], &[]));
-    assert_eq!(coverage.last_counts(), [0; 3]);
-    // A value bucket alone, on paths and a slot already staged.
-    let value = (TARGET, 0, u32::MAX, 2);
-    assert!(coverage.adds(&world, &trace, &[value], &[]));
-    assert_eq!(coverage.last_counts(), [0, 0, 1]);
+    assert!(!coverage.adds(&world, &trace, &[]));
+    assert_eq!(coverage.last_counts(), [0; 2]);
     // Kept, nothing is the next call's but what it adds itself.
     coverage.keep();
-    assert_eq!(coverage.last_counts(), [0; 3]);
+    assert_eq!(coverage.last_counts(), [0; 2]);
     let (world, trace) = traced(&code, TARGET, 2, 0);
-    assert!(coverage.adds(&world, &trace, &[], &[]));
-    assert_eq!(coverage.last_counts(), [1, 0, 0]);
+    assert!(coverage.adds(&world, &trace, &[]));
+    assert_eq!(coverage.last_counts(), [1, 0]);
     // Retracted, the call's finds are gone.
     coverage.retract();
-    assert_eq!(coverage.last_counts(), [0; 3]);
+    assert_eq!(coverage.last_counts(), [0; 2]);
 }
 
 #[test]
@@ -1775,10 +1751,10 @@ fn a_side_or_slot_is_novel_until_a_kept_call_covers_it() {
     assert!(!novelty.slot(SENDER, U256::ZERO));
     // A count of 0 jumps to the end and writes nothing; forgotten, it covers nothing.
     let (world, trace) = traced(&code, TARGET, 0, 0);
-    assert!(coverage.adds(&world, &trace, &[], &[]));
+    assert!(coverage.adds(&world, &trace, &[]));
     coverage.forget();
     assert!(coverage.novelty(&world).side(TARGET, jumpi, true));
-    assert!(coverage.adds(&world, &trace, &[], &[]));
+    assert!(coverage.adds(&world, &trace, &[]));
     coverage.keep();
     let novelty = coverage.novelty(&world);
     assert!(!novelty.side(TARGET, jumpi, true));
@@ -1786,7 +1762,7 @@ fn a_side_or_slot_is_novel_until_a_kept_call_covers_it() {
     assert!(novelty.slot(TARGET, U256::ZERO));
     // A count of 1 falls into the body once and changes slot 0.
     let (world, trace) = traced(&code, TARGET, 1, 0);
-    assert!(coverage.adds(&world, &trace, &[], &[]));
+    assert!(coverage.adds(&world, &trace, &[]));
     coverage.keep();
     let novelty = coverage.novelty(&world);
     assert!(!novelty.side(TARGET, jumpi, false));

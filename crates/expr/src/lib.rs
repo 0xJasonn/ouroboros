@@ -32,11 +32,11 @@ pub mod snapshot;
 mod sort;
 mod substitute;
 
-pub use eval::{ArrayValue, Evaluator, Model, Value, Values, eval};
+pub use eval::{ArrayValue, Evaluator, Model, Value, Values, eval, evaluated};
 pub use node::{Args, BinOp, ConstId, ExprId, FunId, Node, VarId};
 pub use pool::{
     ACCOUNT_ID_PREFIX, ExprPool, FunDecl, HASH_FLOOR, Interpretation, PoolId, Positions, Signing,
     SortError,
 };
-pub use slots::slot_inputs;
+pub use slots::{selector_key, slot_inputs};
 pub use sort::{Sort, Width};

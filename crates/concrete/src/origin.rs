@@ -1,4 +1,4 @@
-//! Where the words a run's branches decide on came from (path-coverage-plan.md, part 2): a
+//! Where the words a run's branches decide on came from: a
 //! recorder that shadows each frame's stack, memory, calldata and return data with tags, and
 //! records each `JUMPI`'s condition as one. A tag names a calldata word, the caller or another
 //! value of the environment, a storage read and its key (a mapping's entry when the key is a
@@ -14,7 +14,7 @@ use rustc_hash::FxHashMap;
 use crate::{Executing, Recorder};
 
 /// A node of `Origins::nodes`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Tag(u32);
 
 impl Tag {
@@ -35,6 +35,7 @@ pub enum Node {
     /// The word at this byte offset of the transaction's calldata.
     Calldata(u32),
     Caller,
+    /// The transaction's value: a nested call's is the word its caller sent.
     CallValue,
     Origin,
     /// `ADDRESS`.
@@ -106,17 +107,57 @@ struct Shadow {
     /// The calldata's words, by offset; `None` in a transaction's own frame, whose calldata
     /// words are [`Node::Calldata`].
     input: Option<FxHashMap<u32, Tag>>,
+    /// The value it was sent; `None` for the transaction's own, [`Node::CallValue`].
+    value: Option<Tag>,
     /// The return data of the last call the frame made.
     returned: FxHashMap<u32, Tag>,
     /// The last call it made: the callee, and the memory its return data is copied to.
     call: Option<(Address, u32, u32)>,
 }
 
+/// Arithmetic a run did, or a balance it read: its opcode, and its operands in stack order,
+/// with their values. One that takes a single operand has a constant zero for its second.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Operation {
+    pub op: u8,
+    pub operands: (Tag, Tag),
+    pub values: (U256, U256),
+}
+
+/// A comparison a run made, or an `ISZERO` of a word that isn't one, whose second operand is
+/// then a constant zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Seen {
+    pub address: Address,
+    pub code: B256,
+    pub pc: u32,
+    pub op: u8,
+    pub operands: (Tag, Tag),
+    pub values: (U256, U256),
+    pub result: Tag,
+}
+
+/// The arithmetic and the comparisons of a run, for a caller that solves for an operand.
+#[derive(Default)]
+struct Formulas {
+    /// By the tag of what each made, in order: tags only grow.
+    operations: Vec<(Tag, Operation)>,
+    seen: Vec<Seen>,
+}
+
 pub struct Origins {
+    /// Whether the run is only counted ([`Origins::counting`]).
+    counting: bool,
+    /// The `JUMPI`s a counted run ran.
+    counted: usize,
+    /// What arithmetic and comparisons were of, for [`Origins::with_formulas`] alone.
+    formulas: Option<Formulas>,
     nodes: Vec<Node>,
     frames: Vec<Shadow>,
     /// The calldata tags of the frame a call is about to start, while it hasn't.
     next_input: Option<FxHashMap<u32, Tag>>,
+    /// Its value, as [`Shadow::value`].
+    next_value: Option<Tag>,
     /// The return data tags of the frame halting.
     returning: FxHashMap<u32, Tag>,
     /// The condition of the `JUMPI` running, until [`Recorder::branch`] says which way it went.
@@ -141,9 +182,13 @@ impl Default for Origins {
 impl Origins {
     pub fn new() -> Self {
         Self {
+            counting: false,
+            counted: 0,
+            formulas: None,
             nodes: vec![Node::Unknown, Node::Const],
             frames: Vec::new(),
             next_input: None,
+            next_value: None,
             returning: FxHashMap::default(),
             pending: None,
             conds: Vec::new(),
@@ -151,6 +196,50 @@ impl Origins {
             resyncs: 0,
             entered: BTreeSet::new(),
         }
+    }
+
+    /// A recorder that also keeps what each word arithmetic made was of ([`Origins::operation`])
+    /// and every comparison ([`Origins::seen`]). A word made of two others that aren't
+    /// constants, unknown otherwise, is then a [`Node::Derived`] with an operation.
+    pub fn with_formulas() -> Self {
+        Self {
+            formulas: Some(Formulas::default()),
+            ..Self::new()
+        }
+    }
+
+    /// A recorder that only counts the `JUMPI`s run ([`Origins::branches`]), in the fast loop:
+    /// for a caller that first asks whether a run is worth tagging.
+    pub fn counting() -> Self {
+        Self {
+            counting: true,
+            ..Self::new()
+        }
+    }
+
+    /// How many `JUMPI`s the run ran.
+    pub fn branches(&self) -> usize {
+        if self.counting {
+            self.counted
+        } else {
+            self.conds.len()
+        }
+    }
+
+    /// The arithmetic that made the word tagged `tag`, if any did.
+    pub fn operation(&self, tag: Tag) -> Option<&Operation> {
+        let operations = &self.formulas.as_ref()?.operations;
+        let at = operations
+            .binary_search_by_key(&tag, |&(tag, _)| tag)
+            .ok()?;
+        operations.get(at).map(|(_, operation)| operation)
+    }
+
+    /// The comparisons the run made, in order.
+    pub fn seen(&self) -> &[Seen] {
+        self.formulas
+            .as_ref()
+            .map_or(&[], |formulas| &formulas.seen)
     }
 
     pub fn node(&self, tag: Tag) -> Node {
@@ -167,7 +256,7 @@ impl Origins {
             .find(|cond| cond.pc == pc && code(cond.code))
     }
 
-    /// `tag` as text, such as `not(load(0x…, hash(calldata[4], 0x2)))`.
+    /// `tag` as text, such as `not(load(0x…, hash(calldata[4], const)))`.
     pub fn describe(&self, tag: Tag) -> String {
         // Deep enough for a nested mapping's entry under a comparison.
         self.text(tag, 8)
@@ -305,19 +394,60 @@ impl Origins {
         }
     }
 
-    /// Arithmetic on `a` and `b`: constant if both are, else the other's derivative when one
-    /// is; `keep` keeps the other's tag itself (`AND` with a mask).
-    fn arith(&mut self, a: Tag, b: Tag, keep: bool) -> Tag {
-        let other = match (a == Tag::CONST, b == Tag::CONST) {
+    /// Arithmetic `op` on `a` and `b`, whose words are `values`: constant if both are, else the
+    /// other's derivative when one is; `keep` keeps the other's tag itself (`AND` with a mask),
+    /// unless formulas are kept and the mask cut its word.
+    fn arith(&mut self, op: u8, (a, b): (Tag, Tag), values: (U256, U256), keep: bool) -> Tag {
+        let formulas = self.formulas.is_some();
+        let (other, word) = match (a == Tag::CONST, b == Tag::CONST) {
             (true, true) => return Tag::CONST,
-            (true, false) => b,
-            (false, true) => a,
+            (true, false) => (b, values.1),
+            (false, true) => (a, values.0),
+            (false, false) if formulas => (Tag::UNKNOWN, U256::ZERO),
             (false, false) => return Tag::UNKNOWN,
         };
-        if keep || other == Tag::UNKNOWN {
-            other
-        } else {
-            self.add(Node::Derived(other))
+        let cut = values.0 & values.1 != word;
+        let both = a != Tag::CONST && b != Tag::CONST;
+        if !both && (other == Tag::UNKNOWN || keep && !(formulas && cut)) {
+            return other;
+        }
+        let tag = self.add(Node::Derived(other));
+        self.made(
+            tag,
+            Operation {
+                op,
+                operands: (a, b),
+                values,
+            },
+        );
+        tag
+    }
+
+    /// Keeps the operation that made `tag`, the newest tag, if formulas are kept.
+    fn made(&mut self, tag: Tag, operation: Operation) {
+        if let Some(formulas) = &mut self.formulas {
+            formulas.operations.push((tag, operation));
+        }
+    }
+
+    /// Keeps a comparison the instruction `at` made, if formulas are kept.
+    fn compared(
+        &mut self,
+        at: &Executing<'_>,
+        op: u8,
+        (operands, values): ((Tag, Tag), (U256, U256)),
+        result: Tag,
+    ) {
+        if let Some(formulas) = &mut self.formulas {
+            formulas.seen.push(Seen {
+                address: at.address,
+                code: at.hash,
+                pc: at.pc,
+                op,
+                operands,
+                values,
+                result,
+            });
         }
     }
 
@@ -386,16 +516,23 @@ impl Origins {
                     0x13 => Cmp::Sgt,
                     _ => Cmp::Eq,
                 };
-                let tag = if a == Tag::CONST && b == Tag::CONST {
-                    Tag::CONST
-                } else {
-                    self.add(Node::Compare {
-                        op,
-                        a,
-                        b,
-                        values: (word(0), word(1)),
-                    })
-                };
+                if a == Tag::CONST && b == Tag::CONST {
+                    self.push(Tag::CONST);
+                    return;
+                }
+                let values = (word(0), word(1));
+                let tag = self.add(Node::Compare { op, a, b, values });
+                if op == Cmp::Sub {
+                    self.made(
+                        tag,
+                        Operation {
+                            op: byte,
+                            operands: (a, b),
+                            values,
+                        },
+                    );
+                }
+                self.compared(at, byte, ((a, b), values), tag);
                 self.push(tag);
             }
             // ISZERO.
@@ -406,24 +543,32 @@ impl Origins {
                 } else {
                     self.add(Node::Not(a))
                 };
+                // Of a comparison or its negation, the comparison is kept already.
+                if !matches!(
+                    self.node(a),
+                    Node::Not(_) | Node::Compare { .. } | Node::Const
+                ) {
+                    let operands = (a, Tag::CONST);
+                    self.compared(at, byte, (operands, (word(0), U256::ZERO)), tag);
+                }
                 self.push(tag);
             }
             // AND.
             0x16 => {
                 let (a, b) = (pop(&mut frame.stack), pop(&mut frame.stack));
-                let tag = self.arith(a, b, true);
+                let tag = self.arith(byte, (a, b), (word(0), word(1)), true);
                 self.push(tag);
             }
             // ADD, MUL, DIV, SDIV, MOD, SMOD, EXP, SIGNEXTEND, OR, XOR, BYTE, SHL, SHR, SAR.
             0x01 | 0x02 | 0x04..=0x07 | 0x0a | 0x0b | 0x17 | 0x18 | 0x1a..=0x1d => {
                 let (a, b) = (pop(&mut frame.stack), pop(&mut frame.stack));
-                let tag = self.arith(a, b, false);
+                let tag = self.arith(byte, (a, b), (word(0), word(1)), false);
                 self.push(tag);
             }
             // NOT.
             0x19 => {
                 let a = pop(&mut frame.stack);
-                let tag = self.arith(a, Tag::CONST, false);
+                let tag = self.arith(byte, (a, Tag::CONST), (word(0), U256::ZERO), false);
                 self.push(tag);
             }
             // KECCAK256.
@@ -455,11 +600,22 @@ impl Origins {
             0x31 => {
                 let of = pop(&mut frame.stack);
                 let tag = self.add(Node::Balance(of));
+                self.made(
+                    tag,
+                    Operation {
+                        op: byte,
+                        operands: (of, Tag::CONST),
+                        values: (word(0), U256::ZERO),
+                    },
+                );
                 self.push(tag);
             }
             0x32 => self.env(Node::Origin),
             0x33 => self.env(Node::Caller),
-            0x34 => self.env(Node::CallValue),
+            0x34 => match frame.value {
+                Some(tag) => frame.stack.push(tag),
+                None => self.env(Node::CallValue),
+            },
             // CALLDATALOAD.
             0x35 => {
                 pop(&mut frame.stack);
@@ -471,7 +627,11 @@ impl Origins {
                 frame.stack.truncate(frame.stack.len().saturating_sub(3));
                 if let (Some(to), Some(from), Some(len)) = (small(0), small(1), small(2)) {
                     clear(&mut frame.memory, to, len);
-                    for k in (0..len / 32).map(|k| k * 32) {
+                    // A proxy copies its calldata whole, selector first: its argument words
+                    // start four bytes in.
+                    let words = (0..len / 32).map(|k| k * 32);
+                    let arguments = (0..len.saturating_sub(4) / 32).map(|k| k * 32 + 4);
+                    for k in words.chain(arguments) {
                         let tag = self.calldata(from.saturating_add(k));
                         if let Some(frame) = self.frames.last_mut() {
                             frame.memory.insert(to.saturating_add(k), tag);
@@ -493,7 +653,20 @@ impl Origins {
             }
             0x42 => self.env(Node::Timestamp),
             0x43 => self.env(Node::Number),
-            0x47 => self.env(Node::SelfBalance),
+            // SELFBALANCE, kept as the balance of its own account.
+            0x47 => {
+                let tag = self.add(Node::SelfBalance);
+                let own = U256::from_be_slice(at.address.as_slice());
+                self.made(
+                    tag,
+                    Operation {
+                        op: 0x31,
+                        operands: (Tag::CONST, Tag::CONST),
+                        values: (own, U256::ZERO),
+                    },
+                );
+                self.push(tag);
+            }
             // POP.
             0x50 => {
                 pop(&mut frame.stack);
@@ -565,6 +738,17 @@ impl Origins {
                 let callee = Address::from_word(B256::from(word(1).to_be_bytes::<32>()));
                 let args = (small(2 + skip), small(3 + skip));
                 let ret = (small(4 + skip), small(5 + skip));
+                let value = match byte {
+                    0xf1 | 0xf2 => Some(
+                        (frame.stack.len().checked_sub(3))
+                            .and_then(|i| frame.stack.get(i))
+                            .copied()
+                            .unwrap_or(Tag::UNKNOWN),
+                    ),
+                    // A delegated call has its caller's, for a proxy the transaction's.
+                    0xf4 => frame.value,
+                    _ => Some(Tag::CONST),
+                };
                 frame
                     .stack
                     .truncate(frame.stack.len().saturating_sub(6 + skip));
@@ -579,10 +763,12 @@ impl Origins {
                     (Some(_) | None, _) => Some((callee, 0, 0)),
                 };
                 self.next_input = Some(input);
+                self.next_value = value;
             }
             // CREATE, CREATE2.
             0xf0 | 0xf5 => {
                 let args = if byte == 0xf0 { 3 } else { 4 };
+                self.next_value = Some(frame.stack.last().copied().unwrap_or(Tag::UNKNOWN));
                 frame.stack.truncate(frame.stack.len().saturating_sub(args));
                 frame.stack.push(Tag::UNKNOWN);
                 frame.returned.clear();
@@ -627,9 +813,11 @@ impl Origins {
     fn start(&mut self) {
         // A transaction's own frame starts with no frame below it.
         let input = self.next_input.take();
+        let value = self.next_value.take();
         let nested = !self.frames.is_empty();
         self.frames.push(Shadow {
             input: nested.then(|| input.unwrap_or_default()),
+            value: value.filter(|_| nested),
             ..Shadow::default()
         });
     }
@@ -663,7 +851,15 @@ impl Recorder for Origins {
     const COMPARE: bool = false;
     const STEP: bool = true;
 
+    fn steps(&self) -> bool {
+        !self.counting
+    }
+
     fn branch(&mut self, _: Address, pc: u32, taken: bool) {
+        if self.counting {
+            self.counted += 1;
+            return;
+        }
         if let Some((code, at, cond)) = self.pending.take()
             && at == pc
         {
@@ -681,12 +877,17 @@ impl Recorder for Origins {
     fn hash(&mut self, _: Address, _: &[u8], _: U256) {}
 
     fn enter(&mut self, code_address: Address) {
+        if self.counting {
+            return;
+        }
         self.entered.insert(code_address);
         self.start();
     }
 
     fn enter_init(&mut self, _: Address) {
-        self.start();
+        if !self.counting {
+            self.start();
+        }
     }
 
     fn exit(&mut self, _: bool) {

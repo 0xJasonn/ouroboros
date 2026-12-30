@@ -1,0 +1,7 @@
+# Cases from hevm's open pull requests, kept apart from `basic` so that the tests running
+# every contract there don't run these.
+[profile.default]
+src = "test"
+test = "test"
+out = "out"
+libs = []

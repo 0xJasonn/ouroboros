@@ -11,7 +11,6 @@ use std::path::{Path, PathBuf};
 
 use ouroboros_forge::artifacts::{self, Error};
 
-/// A fresh, empty directory for one test.
 /// `out/` in a fresh, empty project directory for one test.
 fn scratch(name: &str) -> PathBuf {
     let dir =

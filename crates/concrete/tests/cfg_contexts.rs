@@ -1,11 +1,13 @@
 //! Measures the contextual control-flow graph (`ouroboros_evm::Graph`) on the real-contract
 //! corpus: how many contexts blocks get, and how many edges collapse at the caps or stay
-//! unresolved. Each deployed contract's
-//! graph is built from block 0, so it holds every function through the dispatcher: the
-//! per-program count bounds the per-entry one.
+//! unresolved. Each deployed contract's graph is built from block 0, so it holds every function
+//! through the dispatcher: the per-program count bounds the per-entry one.
 //!
-//! `REAL_CORPUS=/path/to/corpus cargo nextest run -p ouroboros-concrete
-//! --test cfg_contexts --run-ignored only --no-capture`
+//! `REAL_CORPUS=/path/to/corpus cargo nextest run -p ouroboros-concrete --test cfg_contexts
+//! --run-ignored only --no-capture -E 'test(contexts_per_block_on_the_corpus)'`
+//!
+//! The other ignored tests check or measure more of the graph and the path walks; each one's
+//! `ignore` reason names what it needs.
 
 #![allow(
     clippy::unwrap_used,
@@ -99,8 +101,9 @@ const PRANK_OVERWRITE: &[u8] = b"vm.prank: cannot overwrite a prank";
 
 /// Transfers per executed code, keyed by code hash so a constructor's steps stay apart
 /// from the runtime code, while answering the cheatcodes the Recon harnesses call:
-/// `prank`, `startPrank`, `stopPrank`, `assume`, `addr`, `deal`, `load` and `label`. Any other cheatcode returns nothing.
-/// A replay need not match Echidna's run: whatever revm executes is a real execution.
+/// `prank`, `startPrank`, `stopPrank`, `assume`, `addr`, `deal`, `load` and `label`. Any other
+/// cheatcode returns nothing. A replay need not match Echidna's run: whatever revm executes is
+/// a real execution.
 #[derive(Default)]
 struct FuzzReplay {
     now: Option<(B256, usize, u8)>,
@@ -1316,7 +1319,8 @@ fn contexts_per_block_on_the_corpus() {
     println!("most contexts on any block: {worst}");
 }
 
-/// Each node with an edge to `leaf`: its context and its block's instructions.
+/// The first node of each block with an edge to `leaf`, for up to six blocks: its context and
+/// its block's instructions.
 fn show_leaf(label: &str, program: &Program, blocks: &Blocks, graph: &Graph, leaf: Leaf) {
     let mut shown = std::collections::BTreeSet::new();
     for n in 0..u32::try_from(graph.len()).unwrap() {
@@ -1526,7 +1530,8 @@ fn contexts_per_block_on_forge_artifacts() {
         }
         let start = Instant::now();
         let stats = if std::env::var("PER_ENTRY").is_ok() {
-            // The worst entry: the most contexts, then the most collapses.
+            // Over the entries: the most contexts, nodes and blocks reached of any one, and the
+            // sums of the rest.
             let mut worst = ouroboros_evm::GraphStats::default();
             let mut graphs = vec![Graph::new(&program, &blocks, 0, &[])];
             for &entry in &entries {
@@ -1817,7 +1822,7 @@ fn path_counts_per_entry() {
     );
 }
 
-/// xorshift64*: the prototype's only randomness, seeded, so a run repeats.
+/// xorshift64*: the prototype's randomness but for typed arguments, seeded, so a run repeats.
 struct Rng(u64);
 
 impl Rng {

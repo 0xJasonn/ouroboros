@@ -59,14 +59,14 @@ contract CreateCalldataTest is Cheats {
         assert(stages.stage() != 2);
     }
 
-    /// PASS: one call reaches stage 1 at most.
+    /// BOUNDED: one call reaches stage 1 at most.
     function check_one_call_stays_below_two() public {
         (bool ok,) = address(stages).call(svm.createCalldata("CreateCalldata.t.sol", "Stages"));
         vm.assume(ok);
         assert(stages.stage() < 2);
     }
 
-    /// PASS: view functions are left out by default.
+    /// BOUNDED: view functions are left out by default.
     function check_views_are_left_out() public pure {
         bytes memory data = svm.createCalldata("Stages");
         assert(bytes4(data) != Stages.peek.selector);
@@ -78,7 +78,7 @@ contract CreateCalldataTest is Cheats {
         assert(bytes4(data) != Stages.peek.selector);
     }
 
-    /// PASS: the fallback echoes any calldata, and `receive` gets the empty one.
+    /// BOUNDED: the fallback echoes any calldata, and `receive` gets the empty one.
     function check_fallback_and_receive() public {
         Echo echo = new Echo();
         bytes memory data = svm.createCalldata("Echo");
@@ -87,7 +87,7 @@ contract CreateCalldataTest is Cheats {
         assert(keccak256(returned) == keccak256(data));
     }
 
-    /// PASS: `one()`, or the fallback with a selector that isn't `one()`'s.
+    /// BOUNDED: `one()`, or the fallback with a selector that isn't `one()`'s.
     function check_fallback_selector_is_no_function() public {
         WithFallback target = new WithFallback();
         (bool ok,) = address(target).call(svm.createCalldata("WithFallback"));

@@ -1,5 +1,6 @@
-# The toolchain every build here uses, the crates under fuzz/ included: the latest stable
-# release, so builds, lints and benchmarks don't move with whatever `stable` a machine has.
+# The latest stable release, as CI uses. Cargo.toml's `rust-version` is the oldest that builds, which
+# CI checks too. A benchmark's two sides must use one compiler: set RUSTUP_TOOLCHAIN when comparing
+# with a commit from before this file said `stable`, which pinned 1.100.1.
 [toolchain]
-channel = "1.100.1"
+channel = "stable"
 components = ["clippy", "rustfmt"]

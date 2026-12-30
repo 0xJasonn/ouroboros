@@ -1,8 +1,7 @@
-//! The options halmos reads from `@custom:halmos` tags, for one contract or test: the
-//! loop bound, which panic codes fail a test, the solver's time limit and the lengths
-//! of dynamic arguments. A function's
-//! tags override its contract's. Options for features the runner doesn't have are
-//! ignored.
+//! The options `@custom:halmos` tags set for one contract or test: halmos's, such as the
+//! loop bound, which panic codes fail a test, the solver's time limit and the lengths of
+//! dynamic arguments, and the runner's own ([`Overrides`]). A function's tags override its
+//! contract's. Options for features the runner doesn't have are ignored.
 //!
 //! Also forge's inline `forge-config:` lines, of which only `isolate` and
 //! `symbolic.array_lengths` change what the runner does; the other `symbolic.*` settings
@@ -72,7 +71,8 @@ impl Dataflow {
     }
 }
 
-/// What a contract's or a function's tags set; `None` leaves an option as it was.
+/// What a contract's or a function's tags, or the command line, set; `None` leaves an option as it
+/// was.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Overrides {
     pub loop_bound: Option<Option<u32>>,
@@ -111,11 +111,15 @@ pub struct Overrides {
     /// Ours, not halmos's: whether early exit takes the failure the solvers answer first,
     /// from `--early-exit-fastest`.
     pub early_exit_fastest: Option<bool>,
+    /// Ours, not halmos's: whether a check test reports its first failure in search order
+    /// and a rival's sat waits for Bitwuzla's model, so every run gives the same verdict
+    /// and counterexample: `Some(true)` from `--deterministic`.
+    pub deterministic: Option<bool>,
     /// Ours, not halmos's: whether a target call's states that hold the same expressions
     /// are merged into one: `Some(false)` from `--no-merge-siblings`.
     pub merge_siblings: Option<bool>,
     /// Ours, not halmos's: whether a fork whose sides only compute stack words before they
-    /// meet again goes on as one path: `Some(true)` from `--merge-diamonds`.
+    /// meet again goes on as one path: `Some(false)` from `--no-merge-diamonds`.
     pub merge_diamonds: Option<bool>,
     /// Ours, not halmos's: whether an invariant search extends one state at a time, the one
     /// with the fewest symbolic values and then the deepest, from `--concrete-first`.
@@ -133,13 +137,18 @@ pub struct Overrides {
     /// Ours, not halmos's: whether `profit()` searches on past its first FAIL for the most
     /// any sequence gains, from `--profit-max`, which implies `--profit`.
     pub profit_max: Option<bool>,
+    /// Ours, not halmos's: how many argument draws a check test runs on the concrete
+    /// interpreter before its symbolic run, from `--sample`.
+    pub sample: Option<usize>,
+    /// Ours, not halmos's: how many seconds an `optimize…` test may search, its draws included,
+    /// from `--optimize-time`.
+    pub optimize_time: Option<u64>,
 }
 
 impl Overrides {
-    /// Parses tag text such as `--loop 3 --panic-error-codes 0x01,0x11`. Each option we
-    /// read takes a value, given as the next word or after `=`. Options we don't read are
-    /// skipped, with their value if they have one: some of halmos's, like `--early-exit`,
-    /// are flags.
+    /// Parses tag text such as `--loop 3 --panic-error-codes 0x01,0x11`. An option's value is
+    /// the next word or comes after `=`; flags like `--early-exit` take none. Options we don't
+    /// read are skipped, with their value if they have one.
     pub fn parse(text: &str) -> Result<Self, String> {
         Self::parse_reporting(text).map(|(overrides, _)| overrides)
     }
@@ -205,6 +214,20 @@ impl Overrides {
                 "invariant-depth" => {
                     let value = value()?;
                     overrides.invariant_depth = Some(count(&value, &value)?);
+                }
+                "sample" => {
+                    let value = value()?;
+                    let runs = value
+                        .parse()
+                        .map_err(|_| format!("`--sample {value}` isn't a count"))?;
+                    overrides.sample = Some(runs);
+                }
+                "optimize-time" => {
+                    let value = value()?;
+                    let seconds = value.parse().map_err(|_| {
+                        format!("`--optimize-time {value}` isn't a number of seconds")
+                    })?;
+                    overrides.optimize_time = Some(seconds);
                 }
                 "invariant-max-states" => {
                     let value = value()?;
@@ -341,6 +364,7 @@ impl Overrides {
             branch_solver: later.branch_solver.or(self.branch_solver),
             early_exit: later.early_exit.or(self.early_exit),
             early_exit_fastest: later.early_exit_fastest.or(self.early_exit_fastest),
+            deterministic: later.deterministic.or(self.deterministic),
             merge_siblings: later.merge_siblings.or(self.merge_siblings),
             merge_diamonds: later.merge_diamonds.or(self.merge_diamonds),
             concrete_first: later.concrete_first.or(self.concrete_first),
@@ -351,6 +375,8 @@ impl Overrides {
             profit: later.profit.or(self.profit),
             profit_threshold: later.profit_threshold.or(self.profit_threshold),
             profit_max: later.profit_max.or(self.profit_max),
+            sample: later.sample.or(self.sample),
+            optimize_time: later.optimize_time.or(self.optimize_time),
         }
     }
 }

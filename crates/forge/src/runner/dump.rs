@@ -2,10 +2,11 @@
 //! paths' conditions as SMT-LIB files, written as the run makes them, as halmos's
 //! `--dump-smt-queries` keeps its queries.
 //!
-//! Each goes to `DIR/<contract>/<test>/<n>-<what>.smt2`, `n` counting the run's files of
-//! that kind, the test being the one running, or `invariants` for a contract's search.
+//! Each goes to `DIR/<contract>/<test>/<n>-<what>.smt2`, `n` counting the run's queries, those
+//! without a file too, or its path conditions, the test being the one running, or `invariants` for
+//! a contract's search.
 //!
-//! - A query is the script given to the solvers, once its answer is used, with comments
+//! - A query is the script printed for the solvers, once its answer is used, with comments
 //!   first saying what it asks (`reach`: whether some input takes a path; `fails`: whether
 //!   some input takes a path and fails its check there) and how it was answered.
 //! - Beside them, `decisions.tsv` has a row for every query the test decided, `n`, `purpose`,
@@ -29,7 +30,7 @@ use ouroboros_smt::print_named;
 
 use crate::progress;
 
-/// Where one kind of file goes, and how many have gone.
+/// Where one kind of file goes, and how many queries or path conditions there were.
 struct Dump {
     dir: PathBuf,
     written: usize,
@@ -196,7 +197,7 @@ const READABLE_NODES: usize = 400;
 /// `&&`, `||`, `!`, `==`, `<` and `<s` (signed), `+`, `-`, `*`, `/` and `/s`, `%` and `%s`,
 /// `**`, `&`, `|`, `^` and `~`; `c ? a : b`; `x[hi:lo]` for bits `hi` down to `lo`; `a[i]` for
 /// an array read and `a{i := v}` for a write; any other operation as `name(args)`. A
-/// number below 2^64 is decimal, a larger one or an address hex.
+/// number below 2^64 - 1 is decimal, a larger one or an address hex.
 pub(crate) fn readable(pool: &ExprPool, id: ExprId) -> String {
     let mut out = String::new();
     let mut budget = READABLE_NODES;

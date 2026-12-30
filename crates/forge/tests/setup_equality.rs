@@ -1,7 +1,7 @@
 //! The concrete interpreter's setup (`ouroboros_concrete::setup`) against the symbolic
 //! runner's `set_up` on the same artifacts: every account's code, nonce, balance and storage
 //! must be the same. A `setUp()` the engine leaves with more than one state, or with
-//! anything symbolic, is reported and not compared; so is one that stops the concrete side
+//! anything symbolic or a call's gas assumed, is reported and not compared; so is one that stops the concrete side
 //! on a cheat it doesn't answer, tallied by selector.
 
 #![allow(
@@ -24,7 +24,7 @@ use ouroboros_evm::forge_env::{GAS_LIMIT, SENDER, StartBlock, TEST_CONTRACT};
 use ouroboros_evm::{ConcreteAccount, Config};
 use ouroboros_expr::ExprPool;
 use ouroboros_forge::artifacts::{self, Artifact, Index};
-use ouroboros_forge::runner::{self, Options};
+use ouroboros_forge::runner::{self, Limit, Options};
 use ouroboros_forge::{chimera, fuzz};
 
 use common::build_fixture;
@@ -36,7 +36,7 @@ mod common;
 struct Tally {
     /// Contracts whose worlds were compared and are the same.
     equal: Vec<String>,
-    /// The engine left more than one state, or a symbolic one.
+    /// The engine left more than one state, or a symbolic one, or assumed a call's gas.
     not_compared: Vec<String>,
     /// Both sides refused or failed the setup.
     both_failed: Vec<(String, String)>,
@@ -119,7 +119,8 @@ fn contracts<'i>(
 fn check_contract(index: &Index, artifact: &Artifact, options: &Options, tally: &mut Tally) {
     let name = artifact.id();
     let mut pool = ExprPool::new();
-    let engine = runner::set_up(&mut pool, artifact, index, options).map(|(_, states, _)| states);
+    let engine = runner::set_up(&mut pool, artifact, index, options)
+        .map(|(_, states, limits)| (states, limits));
     let installs = options.chimera.as_ref().map_or_else(
         || Ok(Vec::new()),
         |chimera| runner::chimera_installs(index, chimera),
@@ -211,7 +212,15 @@ fn check_contract(index: &Index, artifact: &Artifact, options: &Options, tally: 
             return;
         }
     };
-    let (states, interp) = states;
+    let ((states, limits), interp) = states;
+    // The engine ran on as if a call's gas were enough, so it needn't agree.
+    if limits
+        .iter()
+        .any(|limit| matches!(limit, Limit::CallGas(_)))
+    {
+        tally.not_compared.push(name);
+        return;
+    }
     let [state] = states.as_slice() else {
         tally.not_compared.push(name);
         return;
@@ -1019,6 +1028,11 @@ fn the_fixtures_give_both_engines_the_same_invariant_plan() {
         }
     }
     eprintln!("equal {equal}, both failed {both_failed:?}, unsupported cheats {unsupported:?}");
-    assert!(disagreements.is_empty(), "{disagreements:#?}");
+    // Its getter's call runs out of gas on the concrete world, and the engine assumes it doesn't,
+    // which bounds its verdict.
+    let names: Vec<_> = (disagreements.iter())
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert_eq!(names, ["AssumedGasGetterTest"], "{disagreements:#?}");
     assert!(equal > 0, "nothing was compared");
 }

@@ -528,7 +528,7 @@ impl Inspector<BaseEvmTypes> for Replay<'_> {
             }
             None => {}
         }
-        // The transaction's own frame runs at depth 1.
+        // The calls and creates of the transaction's own frame run at depth 1.
         if cheats.isolate && depth == 1 {
             let mut world = Live { evm, unsupported };
             if message.code_address == DEPLOYER {
@@ -1008,7 +1008,12 @@ pub(crate) fn replay(inputs: Inputs<'_>, failure: Failure) -> Result<(), Disagre
         Precompiles::base(spec),
     );
     let shared = Rc::new(RefCell::new(Shared {
-        cheats: Cheats::new(inputs.index, inputs.env, inputs.created, inputs.isolate),
+        cheats: Cheats::new(
+            inputs.index,
+            inputs.env,
+            inputs.created.unwrap_or_default(),
+            inputs.isolate,
+        ),
         unsupported: None,
         chain_id: U256::from(31337u64),
     }));
@@ -1151,6 +1156,13 @@ pub(crate) fn replay(inputs: Inputs<'_>, failure: Failure) -> Result<(), Disagre
 /// evm2's name for `hardfork`.
 const fn spec(hardfork: Hardfork) -> SpecId {
     match hardfork {
+        Hardfork::Frontier => SpecId::FRONTIER,
+        Hardfork::Homestead => SpecId::HOMESTEAD,
+        Hardfork::TangerineWhistle => SpecId::TANGERINE,
+        Hardfork::SpuriousDragon => SpecId::SPURIOUS_DRAGON,
+        Hardfork::Byzantium => SpecId::BYZANTIUM,
+        Hardfork::Petersburg => SpecId::PETERSBURG,
+        Hardfork::Istanbul => SpecId::ISTANBUL,
         Hardfork::Berlin => SpecId::BERLIN,
         Hardfork::London => SpecId::LONDON,
         Hardfork::Paris => SpecId::MERGE,

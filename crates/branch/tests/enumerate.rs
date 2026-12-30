@@ -60,8 +60,7 @@ fn no_satisfying_assignment_is_unsat() {
     assert_eq!(decide(&pool, &[query]), Some(Enumerated::Unsat));
 }
 
-/// The conjuncts hold together only at x = 3 with b true; the highest values of x come
-/// last, so the search must go through every combination of the two variables.
+/// The conjuncts hold together only at x = 3 with b true, and nowhere once `!b` joins them.
 #[test]
 fn booleans_and_bitvectors_are_enumerated_together() {
     let mut pool = ExprPool::new();
@@ -246,6 +245,17 @@ fn assignments_left_after_filtering_are_charged_the_rest() {
     assert_eq!(decide_within(&pool, &query, work - 1), None);
     assert_eq!(decide_within(&pool, &query, work), decide(&pool, &query));
     assert!(matches!(decide(&pool, &query), Some(Enumerated::Sat(_))));
+}
+
+/// Two variables no conjunct reads alone, with more values than memory holds: the count must
+/// reject the query from their ranges, not from a list of their values.
+#[test]
+fn a_query_past_the_budget_is_rejected_without_listing_its_values() {
+    let mut pool = ExprPool::new();
+    let x = pool.var("x", bits(48)).unwrap();
+    let y = pool.var("y", bits(48)).unwrap();
+    let below = pool.ult(x, y).unwrap();
+    assert_eq!(decide_within(&pool, &[below], 1 << 50), None);
 }
 
 /// A word whose range is 1..=16, as InvMod17's seed: too wide for [`decide`], 16 values for

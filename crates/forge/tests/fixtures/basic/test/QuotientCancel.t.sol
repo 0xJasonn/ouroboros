@@ -32,6 +32,32 @@ contract QuotientCancelTest {
         uint256 credits = (balance * rate + 1e18 - 1) / 1e18;
         assert(credits * 1e18 / rate == balance);
     }
+
+    /// A total converted to 18 decimals as `amount * 1e18 / 1e6` on one side and as
+    /// `amount * 1e12` on the other, as PSM3 converts USDC.
+    function check_a_rescaled_divisor_cancels(uint256 value, uint256 usds, uint256 usdc) public pure {
+        uint256 shares = usds + usdc * 1e12 + 1e30;
+        uint256 assets = usds + usdc * 1e18 / 1e6 + 1e30;
+        assert(value * shares / assets == value);
+    }
+
+    /// The same total converted down: `amount * 1e6 / 1e18` on one side, `amount / 1e12` on
+    /// the other.
+    function check_a_rescaled_down_divisor_cancels(uint256 value, uint256 usds, uint256 usdc) public pure {
+        uint256 shares = usds + usdc / 1e12 + 1e30;
+        uint256 assets = usds + usdc * 1e6 / 1e18 + 1e30;
+        assert(value * shares / assets == value);
+    }
+
+    function check_a_product_scaled_down_divides(uint256 x) public pure {
+        assert(x * 1e6 / 1e18 == x / 1e12);
+    }
+
+    function check_an_unchecked_rescaled_product_wraps_fails(uint256 x) public pure {
+        unchecked {
+            assert(x * 1e18 / 1e6 == x * 1e12);
+        }
+    }
 }
 
 interface QuotientVm {

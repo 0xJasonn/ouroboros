@@ -6,20 +6,23 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::rc::Rc;
+use std::slice;
 use std::sync::Arc;
 
 use alloy_primitives::{Address, U256, U512};
 use ouroboros_concrete::setup::{self, Deployment, SetUpError};
 use ouroboros_concrete::{
-    ArtifactCode, Config, Divergence, Generated, Halt, HostCheat, Interp, Outcome, PathValue,
-    Recorder, Semantics, State, TRANSLATE_AFTER, To, Tree, Tx, TxLists, Unsupported,
+    ArtifactCode, Cmp, Config, Divergence, Executing, Generated, Halt, HostCheat, Interp, Outcome,
+    PathValue, Recorder, Semantics, State, TRANSLATE_AFTER, To, Tree, Tx, TxLists, Unsupported,
 };
 use ouroboros_evm::Hardfork;
 use ouroboros_evm::forge_env::{CHEATCODES, GAS_LIMIT, SENDER, StartBlock, TEST_CONTRACT};
+use ouroboros_expr::{BinOp, evm};
 
 use crate::artifacts::Index;
 use crate::env::Vars;
 use crate::natspec::PanicCodes;
+use crate::repro::Form;
 use crate::runner::PANIC;
 
 /// What an svm `create*` cheat returned on the path, in the order the path called them.
@@ -71,7 +74,7 @@ pub enum Failure {
 }
 
 /// One transaction after `setUp()`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Call {
     pub sender: Address,
     /// The value sent, which the sender must hold.
@@ -121,7 +124,9 @@ pub struct Inputs<'a> {
     /// runner's `chimera_installs` gives it, from `deployer`.
     pub installs: Vec<(Address, Vec<u8>)>,
     pub deployer: Address,
-    pub created: Vec<Created>,
+    /// What the path's cheats gave it, in order; `None` for a fuzzer's calls, which follow no
+    /// path.
+    pub created: Option<Vec<Created>>,
     pub index: &'a Index,
     /// What `vm.env*` reads.
     pub env: &'a Vars,
@@ -242,12 +247,140 @@ pub fn deploy<R: Recorder>(
     setup::deploy(interp, &deployment(inputs)).map_err(set_up_failed)
 }
 
+/// An `ADD`, `SUB` or `MUL` that wraps: the code and pc it is at, and whether as signed
+/// words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WrapAt {
+    pub code: Address,
+    pub pc: u32,
+    pub signed: bool,
+}
+
+/// Replays `inputs`, whose last call must return having wrapped as `at` says, in a frame
+/// that returned and whose callers all did: a frame that failed undid what it computed.
+pub fn replay_wrap(mut inputs: Inputs<'_>, at: WrapAt) -> Result<(), Disagreement> {
+    let mut interp = start(&inputs, WrapWatch::new(at));
+    follow(&mut interp, inputs.created.take());
+    let replayed = deploy(&mut interp, &inputs).and_then(|()| {
+        let Some((last, before)) = inputs.calls.split_last() else {
+            return Err(Disagreement::Setup(String::from("no call to replay")));
+        };
+        for (index, call) in before.iter().enumerate() {
+            let outcome = run_call(&mut interp, call)?;
+            if succeeded(&outcome) == call.reverts || outcome == Outcome::AssertionFailed {
+                return Err(Disagreement::Sequence {
+                    index,
+                    reason: describe(&outcome),
+                });
+            }
+        }
+        interp.rec = WrapWatch::new(at);
+        let outcome = run_call(&mut interp, last)?;
+        if !succeeded(&outcome) {
+            return Err(Disagreement::NoFailure(describe(&outcome)));
+        }
+        if !interp.rec.kept {
+            return Err(Disagreement::NoFailure(format!(
+                "the call returns, but nothing at pc {:#x} of {} wraps",
+                at.pc, at.code
+            )));
+        }
+        Ok(())
+    });
+    replayed.map_err(|disagreement| gas_first(interp.out_of_gas, disagreement))
+}
+
+/// Whether the instruction [`WrapAt`] names wrapped in a frame that returned, as each frame
+/// ends.
+struct WrapWatch {
+    at: WrapAt,
+    /// Each running frame's code, and whether the instruction wrapped in it or a frame it
+    /// called that returned.
+    frames: Vec<(Address, bool)>,
+    /// Whether it wrapped in a transaction's frame that returned.
+    kept: bool,
+}
+
+impl WrapWatch {
+    fn new(at: WrapAt) -> Self {
+        Self {
+            at,
+            frames: Vec::new(),
+            kept: false,
+        }
+    }
+}
+
+impl Recorder for WrapWatch {
+    const ON: bool = true;
+    const COMPARE: bool = false;
+    const STEP: bool = true;
+
+    fn branch(&mut self, _: Address, _: u32, _: bool) {}
+
+    fn storage(&mut self, _: Address, _: U256, _: bool) {}
+
+    fn hash(&mut self, _: Address, _: &[u8], _: U256) {}
+
+    fn enter(&mut self, code_address: Address) {
+        self.frames.push((code_address, false));
+    }
+
+    fn enter_init(&mut self, address: Address) {
+        self.frames.push((address, false));
+    }
+
+    fn exit(&mut self, success: bool) {
+        let Some((_, wrapped)) = self.frames.pop() else {
+            return;
+        };
+        if !(success && wrapped) {
+            return;
+        }
+        match self.frames.last_mut() {
+            Some((_, caller)) => *caller = true,
+            None => self.kept = true,
+        }
+    }
+
+    fn jump(&mut self, _: Address, _: u32, _: u32) {}
+
+    fn sstore(&mut self, _: Address, _: u32, _: U256, _: U256, _: U256) {}
+
+    fn compare(&mut self, _: Option<(Address, u32)>, _: Cmp, _: U256, _: U256) {}
+
+    fn step(&mut self, executing: &Executing<'_>) {
+        let Some((code, wrapped)) = self.frames.last_mut() else {
+            return;
+        };
+        if executing.fused || *code != self.at.code || executing.pc != self.at.pc {
+            return;
+        }
+        let op = match usize::try_from(executing.pc)
+            .ok()
+            .and_then(|pc| executing.code.get(pc))
+        {
+            Some(0x01) => BinOp::Add,
+            Some(0x02) => BinOp::Mul,
+            Some(0x03) => BinOp::Sub,
+            Some(_) | None => return,
+        };
+        let [.., b, a] = *executing.stack else {
+            return;
+        };
+        let (op, a, b) = match (op, evm::negated_addend(b), evm::negated_addend(a)) {
+            (BinOp::Add, Some(k), _) => (BinOp::Sub, a, k),
+            (BinOp::Add, None, Some(k)) => (BinOp::Sub, b, k),
+            (op, ..) => (op, a, b),
+        };
+        *wrapped |= evm::wraps(self.at.signed, op, a, b);
+    }
+}
+
 /// Replays `inputs`, which must fail as `failure` says.
 pub fn replay(mut inputs: Inputs<'_>, failure: Failure) -> Result<(), Disagreement> {
     let mut interp = start(&inputs, ());
-    let (values, generated) = path_values(std::mem::take(&mut inputs.created));
-    interp.path_values = Some(values.into());
-    interp.arbitrary_values = generated;
+    follow(&mut interp, inputs.created.take());
     deploy(&mut interp, &inputs)
         .and_then(|()| sequence(&mut interp, &inputs.calls, failure, |_| {}))
         .map_err(|disagreement| gas_first(interp.out_of_gas, disagreement))
@@ -279,12 +412,12 @@ fn gas_first(out_of_gas: Option<Address>, disagreement: Disagreement) -> Disagre
 /// Replays sequences after one deployment of `inputs`, each from the state `setUp()` left,
 /// as [`replay`] would replay it after a deployment of its own: the shrinker's many tries of
 /// one counterexample.
-pub struct Replayer<'a> {
-    interp: Interp<'a, ()>,
+pub struct Replayer<'a, R: Recorder = ()> {
+    interp: Interp<'a, R>,
     /// The state after `setUp()` at its root, and a state for each call of the sequence
     /// running, which the next sequence forgets.
     tree: Tree,
-    values: VecDeque<PathValue>,
+    values: Option<VecDeque<PathValue>>,
     /// The code that ran out of gas in the deployment or `setUp()`, which each sequence
     /// starts with.
     out_of_gas: Option<Address>,
@@ -298,15 +431,52 @@ impl<'a> Replayer<'a> {
     ///
     /// When the deployment or `setUp()` doesn't succeed, as [`replay`] reports it.
     pub fn new(inputs: &Inputs<'a>) -> Result<Self, Disagreement> {
+        Self::with(inputs, ())
+    }
+}
+
+impl<'a> Replayer<'a> {
+    /// A replayer that runs `inputs` as forge runs their repro in `form`: its calls, made in a
+    /// test, have what they call run without `isolate` and in one transaction, and so does
+    /// `setUp()` where the test calls it.
+    ///
+    /// # Errors
+    ///
+    /// When the deployment or `setUp()` doesn't succeed that way.
+    pub(crate) fn as_repro(inputs: &Inputs<'a>, form: Form) -> Result<Self, Disagreement> {
         let mut interp = start(inputs, ());
-        let (values, generated) = path_values(inputs.created.clone());
-        interp.path_values = Some(values.into());
-        interp.arbitrary_values = generated;
+        let in_test = |interp: &mut Interp<'a, ()>| {
+            interp.config.isolate = false;
+            interp.config.one_test = true;
+        };
+        match form {
+            Form::Deploys => in_test(&mut interp),
+            Form::Inherits => {}
+        }
+        let mut replayer = Self::deployed(interp, inputs)?;
+        in_test(&mut replayer.interp);
+        Ok(replayer)
+    }
+}
+
+impl<'a, R: Recorder> Replayer<'a, R> {
+    /// [`Replayer::new`], with `rec` recording the runs.
+    ///
+    /// # Errors
+    ///
+    /// When the deployment or `setUp()` doesn't succeed, as [`replay`] reports it.
+    pub fn with(inputs: &Inputs<'a>, rec: R) -> Result<Self, Disagreement> {
+        Self::deployed(start(inputs, rec), inputs)
+    }
+
+    /// A replayer that deploys `inputs` in `interp`.
+    fn deployed(mut interp: Interp<'a, R>, inputs: &Inputs<'a>) -> Result<Self, Disagreement> {
+        follow(&mut interp, inputs.created.clone());
         deploy(&mut interp, inputs)
             .map_err(|disagreement| gas_first(interp.out_of_gas, disagreement))?;
         let tree = Tree::new(&interp);
         // What the deployment left of the path's values, which each sequence starts with.
-        let values = interp.path_values.clone().unwrap_or_default();
+        let values = interp.path_values.clone();
         let out_of_gas = interp.out_of_gas;
         Ok(Self {
             interp,
@@ -324,9 +494,9 @@ impl<'a> Replayer<'a> {
             values,
             out_of_gas,
         } = self;
-        interp.snapshot_failure = false;
+        interp.forget_snapshot_failure();
         interp.out_of_gas = *out_of_gas;
-        interp.path_values = Some(values.clone());
+        interp.path_values.clone_from(values);
         let replayed = sequence(interp, calls, failure, |interp| {
             tree.keep(interp);
         });
@@ -335,6 +505,127 @@ impl<'a> Replayer<'a> {
         }
         replayed.map_err(|disagreement| gas_first(interp.out_of_gas, disagreement))
     }
+
+    /// What the last of `calls`, run in turn from the state `setUp()` left, returns, or
+    /// `None` if it doesn't return or a call before it doesn't succeed. `Err` for an outcome
+    /// that ends a replay.
+    pub(crate) fn returned(&mut self, calls: &[Call]) -> Result<Option<Vec<u8>>, Disagreement> {
+        let Self {
+            interp,
+            tree,
+            values,
+            out_of_gas,
+        } = self;
+        interp.forget_snapshot_failure();
+        interp.out_of_gas = *out_of_gas;
+        interp.path_values.clone_from(values);
+        let mut last = Ok(None);
+        for call in calls {
+            let outcome = run_call(interp, call);
+            if outcome.is_ok() {
+                tree.keep(interp);
+            }
+            let ended = outcome.as_ref().is_ok_and(succeeded);
+            last = outcome.map(Some);
+            if !ended {
+                break;
+            }
+        }
+        while tree.loaded() != State::ROOT {
+            tree.forget(interp);
+        }
+        Ok(match last? {
+            Some(Outcome::Halted(Halt::Return(data))) => Some(data),
+            None
+            | Some(
+                Outcome::Halted(_)
+                | Outcome::AssertionFailed
+                | Outcome::Unsupported { .. }
+                | Outcome::JumpLimit
+                | Outcome::Rejected(_)
+                | Outcome::AssumedAway
+                | Outcome::Diverged(_)
+                | Outcome::Fork(_),
+            ) => None,
+        })
+    }
+
+    /// What records the runs.
+    pub(crate) fn recorder_mut(&mut self) -> &mut R {
+        &mut self.interp.rec
+    }
+
+    /// The world `setUp()` left.
+    pub(crate) fn world(&self) -> &ouroboros_concrete::World {
+        &self.interp.world
+    }
+
+    /// Runs `call` from the state `setUp()` left and says how it fails a check test, if it
+    /// does, as the engine's `test_ending` judges a path: an unmet `expectRevert` or
+    /// `expectEmit`, then by its outermost frame alone. `Err` for an outcome that ends a
+    /// replay, an assumption that doesn't hold among them.
+    pub(crate) fn check(
+        &mut self,
+        call: &Call,
+        codes: &PanicCodes,
+    ) -> Result<Option<Failure>, Disagreement> {
+        let Self {
+            interp,
+            tree,
+            values,
+            out_of_gas,
+        } = self;
+        interp.forget_snapshot_failure();
+        interp.out_of_gas = *out_of_gas;
+        interp.path_values.clone_from(values);
+        let outcome = run_call(interp, call);
+        // A call that ends the replay leaves the world as it was.
+        if outcome.is_ok() {
+            tree.keep(interp);
+        }
+        let failure = outcome.map(|outcome| {
+            if let Outcome::Halted(Halt::Revert(data)) = &outcome
+                && ouroboros_evm::expect::unmet(data)
+            {
+                Some(Failure::Unmet)
+            } else {
+                invariant_failure(interp, &outcome, codes)
+            }
+        });
+        while tree.loaded() != State::ROOT {
+            tree.forget(interp);
+        }
+        failure
+    }
+}
+
+/// What the last of `inputs`' calls returns after a deployment of their own, with the
+/// path's values, or `None` if it doesn't return.
+///
+/// # Errors
+///
+/// When the deployment or `setUp()` doesn't succeed, or the call ends the replay.
+pub(crate) fn returned(inputs: &Inputs<'_>) -> Result<Option<Vec<u8>>, Disagreement> {
+    let Some(call) = inputs.calls.last() else {
+        return Err(Disagreement::Setup(String::from("no call to replay")));
+    };
+    Replayer::new(inputs)?.returned(slice::from_ref(call))
+}
+
+/// For each of `inputs`' calls, whether the first prank it makes is a `vm.prank`, for one call
+/// alone: forge refuses one under another's `vm.startPrank`, and the reverse.
+pub fn single_pranks(inputs: &Inputs<'_>) -> Result<Vec<bool>, Disagreement> {
+    let mut interp = start(inputs, ());
+    deploy(&mut interp, inputs)?;
+    inputs
+        .calls
+        .iter()
+        .map(|call| {
+            interp.first_prank_persistent = None;
+            run_call(&mut interp, call)?;
+            Ok(interp.first_prank_persistent == Some(false))
+        })
+        .collect()
 }
 
 /// Runs `calls` in `interp`, calling `ran` after each transaction, and judges whether the
@@ -392,9 +683,7 @@ fn sequence<'a, R: Recorder>(
 /// When the rerun's setup or a call fails to run, as [`replay`] would report it.
 pub(crate) fn trace(mut inputs: Inputs<'_>) -> Result<crate::trace::Traces, Disagreement> {
     let mut interp = start(&inputs, crate::trace::Tracer::default());
-    let (values, generated) = path_values(std::mem::take(&mut inputs.created));
-    interp.path_values = Some(values.into());
-    interp.arbitrary_values = generated;
+    follow(&mut interp, inputs.created.take());
     deploy(&mut interp, &inputs)?;
     let names = crate::trace::Names::new(inputs.index);
     crate::trace::calls(&mut interp, &inputs.calls, &names)
@@ -405,9 +694,7 @@ pub(crate) fn trace(mut inputs: Inputs<'_>) -> Result<crate::trace::Traces, Disa
 /// no balance wraps it.
 pub fn replay_profit(mut inputs: Inputs<'_>, attackers: &[Address]) -> Result<U512, Disagreement> {
     let mut interp = start(&inputs, ());
-    let (values, generated) = path_values(std::mem::take(&mut inputs.created));
-    interp.path_values = Some(values.into());
-    interp.arbitrary_values = generated;
+    follow(&mut interp, inputs.created.take());
     deploy(&mut interp, &inputs)?;
     let held = |interp: &Interp<'_, ()>| {
         attackers
@@ -437,8 +724,8 @@ pub fn replay_profit(mut inputs: Inputs<'_>, attackers: &[Address]) -> Result<U5
 
 /// Whether ds-test's `failed` flag is set, or a revert to a state snapshot cleared it after
 /// it was: forge fails the test either way.
-fn ds_test_failed<R: Recorder>(interp: &Interp<'_, R>) -> bool {
-    interp.snapshot_failure
+pub(crate) fn ds_test_failed<R: Recorder>(interp: &Interp<'_, R>) -> bool {
+    interp.snapshot_failure()
         || interp
             .world
             .accounts
@@ -492,6 +779,15 @@ pub(crate) fn target_failure<R: Recorder>(
         .or_else(|| invariant_failure(interp, outcome, codes))
 }
 
+/// Has `interp` give its cheats the values `created`, if there is a path to follow.
+fn follow<R: Recorder>(interp: &mut Interp<'_, R>, created: Option<Vec<Created>>) {
+    if let Some(created) = created {
+        let (values, generated) = path_values(created);
+        interp.path_values = Some(values.into());
+        interp.arbitrary_values = generated;
+    }
+}
+
 /// The path's values in the order its cheats took them, and apart from them the values its
 /// `setArbitraryStorage` marks generated, which the interpreter looks up instead.
 fn path_values(created: Vec<Created>) -> (Vec<PathValue>, Generated) {
@@ -531,9 +827,15 @@ pub(crate) fn run_call<R: Recorder>(
         .map(|account| account.nonce);
     let (time, blocks) = call.delay;
     if !time.is_zero() || !blocks.is_zero() {
-        // As a fuzzer waits: the block moves, the EIP-2935 history stays as it was.
         interp.block.timestamp = interp.block.timestamp.wrapping_add(time);
-        interp.block.number = interp.block.number.wrapping_add(blocks);
+        let number = interp.block.number.wrapping_add(blocks);
+        if interp.config.one_test {
+            // As a test waits, with `vm.roll`.
+            interp.roll(number);
+        } else {
+            // As a fuzzer waits: the block moves, the EIP-2935 history stays as it was.
+            interp.block.number = number;
+        }
     }
     let tx = Tx {
         caller: call.sender,
@@ -545,7 +847,7 @@ pub(crate) fn run_call<R: Recorder>(
         gas_limit: GAS_LIMIT,
         lists: TxLists::default(),
     };
-    let outcome = interp.transact(&tx);
+    let outcome = interp.transact_free(&tx);
     if let Some(nonce) = nonce {
         interp.set_nonce(call.sender, nonce);
     }
@@ -619,11 +921,12 @@ fn diverged(divergence: &Divergence) -> Disagreement {
     }
 }
 
-fn unsupported(what: Unsupported) -> String {
+pub(crate) fn unsupported(what: Unsupported) -> String {
     match what {
-        Unsupported::Cheatcode(selector) => {
-            format!("cheat 0x{}", alloy_primitives::hex::encode(selector))
-        }
+        Unsupported::Cheatcode(selector) => match ouroboros_evm::cheat_signature(selector) {
+            Some(signature) => format!("vm.{signature}"),
+            None => format!("cheat 0x{}", alloy_primitives::hex::encode(selector)),
+        },
         Unsupported::Svm(selector) => {
             format!("svm cheat 0x{}", alloy_primitives::hex::encode(selector))
         }

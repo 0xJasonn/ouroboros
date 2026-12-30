@@ -3,7 +3,7 @@
 //! word range. A counterexample found under these assumptions is still replayed with the
 //! real hash, so a wrong one shows up as a mismatch, never as a false FAIL. A PASS relies
 //! on them with nothing to check it: no 160-bit collision among the query's hashes, no
-//! hash below `2^128` or above `2^256 - 2^64`, and no created address at a concrete
+//! hash below `2^128` or above `2^256 - 2^192`, and no created address at a concrete
 //! address or an account id (below). Storage comparisons rely on the same assumptions
 //! (`ouroboros_evm::alias`): they are applied when the query is built, so a storage key
 //! that decodes reaches the query as its hash's input and offset, with no hash term and
@@ -22,9 +22,10 @@
 //! model could put the new account where the engine saw an empty one.
 //!
 //! Constants that are hashes of inputs the pool never saw, such as literals solc folded
-//! from slots of 256 and above or EIP-1967 and EIP-7201 slots, get no axioms; the pool
-//! knows the hashes of the slot numbers below 256. A symbolic hash may equal one, which can
-//! give a mismatch but never a false PASS.
+//! from slots of 256 and above or EIP-7201 roots, get no axioms; the pool knows the hashes
+//! of the slot numbers below 256, those behind the usual proxies' slots, EIP-1967's among
+//! them, and the folded slots `ouroboros_expr::slot_inputs` finds. A symbolic hash may equal
+//! another, which can give a mismatch but never a false PASS.
 
 use std::collections::BTreeSet;
 
@@ -55,11 +56,11 @@ struct Hash {
 ///   pair, and it covers constants whose input the pool knows, and constants that are
 ///   the low 160 bits of one, as an address stored from a hash is. The inverses read only
 ///   the low 160 bits of the hash, so addresses derived from distinct inputs differ too.
-/// - Symbolic hashes lie in `[HASH_FLOOR, 2^256 - 2^64]`, `HASH_FLOOR` being `2^128`.
+/// - Symbolic hashes lie in `[HASH_FLOOR, 2^256 - 2^192]`, `HASH_FLOOR` being `2^128`.
 ///   The slots of plain state variables, and those plus array offsets, sit below `2^64`,
 ///   slots a library picks itself are small constants below `2^128`, and a hash plus an
 ///   offset below `2^64` never wraps, so mapping and array slots stay apart from all of
-///   them. A real hash falls outside the range with probability about `2^-128`.
+///   them. A real hash falls outside the range with probability about `2^-64`.
 /// - Distinct hashes are at least `2^64` apart, so the slot ranges of two arrays or
 ///   mappings, each a hash plus offsets below `2^64`, never overlap. Two real hashes are
 ///   closer with probability about `2^-191`. This takes one axiom per pair of hashes.
@@ -169,7 +170,7 @@ fn created_addresses(pool: &ExprPool, query: ExprId) -> Vec<ExprId> {
 
 /// The constants in `query` that could be addresses: words below `2^160` and 160-bit
 /// values, in ascending order.
-fn address_constants(pool: &ExprPool, query: ExprId) -> Vec<U256> {
+pub(crate) fn address_constants(pool: &ExprPool, query: ExprId) -> Vec<U256> {
     let limit = U256::from(1u8) << 160usize;
     let constants: BTreeSet<U256> = pool
         .reachable(query)

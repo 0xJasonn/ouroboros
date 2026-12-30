@@ -77,19 +77,19 @@ limitation, is in [`crates/forge/README.md`](crates/forge/README.md).
   made, in a tree. Moving to another state undoes and applies only those changes, so a
   call sequence can start from any kept state without replaying the calls that reached it.
 - **State coverage.** A call is kept when it runs a path no kept call ran, changes a slot
-  none changed, moves a storage variable into a new range of values, makes a new
-  combination of mapping values, or comes closer than any kept call to a comparison
-  outcome not yet seen, the invariant's own assertions included.
+  none changed, makes a new combination of mapping entries, or comes closer than any kept
+  call to a comparison outcome not yet seen.
 - **Rare states first.** Start states are drawn by how rare what they reached is and by
   how often chains from them were kept.
-- **Directed calls.** For a path no call has run, the fuzzer reruns the call that came
-  closest, learns what the branch compared, and changes an argument, a mapping key, the
-  sender or an earlier write to match.
+- **Past what stops a call.** When a call reverts, the fuzzer finds the storage read or
+  argument the failing check used, and tries what may change it: the argument at the check's
+  edge, another sender, a wait, or first a call that writes that storage. If that call
+  reverts too, it is worked on the same way.
 - **The symbolic engine as a helper.** `--symbolic-worker` asks the engine for calls that
   take branch sides no call has taken, and follows them up to 8 calls deep. `--domains`
   asks it for the argument ranges that a stalled handler's paths allow.
-- **Parallel campaigns.** One campaign per CPU, each with its own interpreter and state
-  tree, sharing the call budget and the failures.
+- **Parallel campaigns.** One campaign per CPU but one, each with its own interpreter
+  and state tree, sharing the call budget and the failures.
 - **Fits existing setups.** Chimera projects for Echidna or Medusa run as they are.
   `--corpus` writes each kept state's call sequence in Medusa's format, and `--coverage`
   writes each function's path funnel and each target's reverts.
@@ -105,8 +105,8 @@ solvers. `scripts/install.sh` installs Foundry, if you don't have it, and the so
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh   # Rust, from rustup.rs
 ```
 
-You don't need a particular Rust version: [`rust-toolchain.toml`](rust-toolchain.toml) pins
-one (1.100.1), and rustup fetches it on the first build.
+ouroboros builds with the latest stable Rust, and with any version from 1.100 on. If you have an
+older stable, run `rustup update stable`.
 
 **2. Clone the repository:**
 
@@ -272,10 +272,16 @@ ouroboros -vv                             # trace each counterexample's calls
 | `STUCK` | Some path couldn't be followed to its end (step limit, path width, an unsupported construct). Nothing is established. |
 | `UNKNOWN` | A failing path's query ran out of solver time. Nothing is established. |
 | `MISMATCH` | The engine found a failing path, but the replay doesn't fail with its inputs. Either the replay ran out of gas, which the symbolic run doesn't model, or it is an ouroboros bug: if gas isn't the cause, please report it. |
-| `REVERT_ALL` | Every path reverted, so no input passes the test either. |
-| `VACUOUS` | No input reaches the end of any path. `vm.assume` ruled them all out, so the test checked nothing. |
+| `REVERT_ALL` | Every path reverted, so no input passes the test either. It names the limits it holds within, as `BOUNDED` does. |
+| `VACUOUS` | No input reaches the end of any path. `vm.assume` ruled them all out, so the test checked nothing. It names its limits as `REVERT_ALL` does. |
 | `ERROR` | The test couldn't run: its arguments, the deployment or `setUp` failed. |
 | `NO_FAILURE` | `fuzz` only: the fuzzer made its calls and none failed the invariant. Nothing is proven. |
+| `NOT_FOUND` | `--hunt` only: the hunt found no failure. Nothing is proven. |
+| `MAX` | `optimize…` tests only: the largest value returned, proven if the line says no path returns more. |
+| `ROUNDING` | `rounding…` tests only: the largest rounding error found each way. Measured, never proven. |
+
+`MAX` and `ROUNDING` come from [experimental features](docs/experimental.md), which also cover unchecked
+wraps (`--unchecked-wraps`) and drawn inputs before the symbolic run (`--sample`).
 
 ## Fuzzing
 
@@ -283,8 +289,9 @@ ouroboros -vv                             # trace each counterexample's calls
 same harness. It is a snapshot fuzzer: every state worth keeping is stored in a tree as
 the change its call made, and each new call sequence starts from one of those states
 rather than from `setUp`. A state is worth keeping when its call covered something new:
-a path, a storage slot, a range of values, or a step closer to an unseen comparison
-outcome. The run takes 50,000 calls by default, across one campaign per CPU. See
+a path, a storage slot, a combination of mapping entries, or a step closer to an unseen
+comparison outcome. The run takes 50,000 calls by default, across one campaign per CPU
+but one, or a single one with `--seed`. See
 [What makes it different](#the-snapshot-fuzzer) and the
 [manual](crates/forge/README.md#fuzzing).
 
@@ -295,11 +302,11 @@ $ ouroboros fuzz --seed 1 --repro test/repro
     1) Vault.deposit(1) sender=0x20000
     2) Vault.deposit(113) sender=0x20000
   then invariant_assets_cover_shares() fails
-    repro: test/repro/Repro_VaultTest_invariant_assets_cover_shares.t.sol
+    repro: test/repro/Repro_VaultTest_invariant_assets_cover_shares.t.sol (`forge test` fails it)
 ```
 
-`--repro DIR` writes each failure as a forge test that inherits the test contract, so
-`forge test` reproduces the bug without ouroboros:
+`--repro DIR` writes each failure as a forge test and runs it, so `forge test` reproduces
+the bug without ouroboros:
 
 ```text
 $ forge test --match-path 'test/repro/*'

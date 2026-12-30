@@ -6,7 +6,9 @@
 //! - `(((x * d + (e - 1)) / e) * e) / d`, a quantity rounded up to a multiple of `e` and
 //!   divided back, is `x` when `x * d` and the addition don't wrap and `e - 1 < d`: the
 //!   rounded product lies in `[x * d, x * d + e - 1]`, and `d` exceeds that error. solc
-//!   adds `e - 1` as `+ e` then `- 1`, which is the same sum when neither wraps.
+//!   adds `e - 1` as `+ e` then `- 1`, which is the same sum when neither wraps;
+//! - `(x * c) / d`, both constants and one dividing the other, is `x * (c / d)` or
+//!   `x / (d / c)` when `x * c` doesn't wrap.
 //!
 //! The conditions come from the path's constraints ([`alias::Bounds`]): a product doesn't
 //! wrap when the path holds solc's checked-multiplication test on it, or when the factors'
@@ -39,6 +41,9 @@ pub(crate) fn cancelled(
             return Some(Word::from_expr(pool, factor));
         }
         if let Some(value) = rounded_back(pool, factor, other, divisor, facts) {
+            return Some(Word::from_expr(pool, value));
+        }
+        if let Some(value) = rescaled(pool, factor, other, divisor, facts) {
             return Some(Word::from_expr(pool, value));
         }
     }
@@ -78,6 +83,34 @@ fn rounded_back(
         && fits(pool, value, divisor, facts)
         && sum_fits(pool, product, added, facts))
     .then_some(value)
+}
+
+/// `x * (c / d)` for `(x * c) / d` when `d` divides `c`, or `x / (d / c)` when `c` divides
+/// `d`, if `x * c` doesn't wrap: unit conversions write `amount * 1e18 / 1e6` where another
+/// path writes `amount * 1e12`, and only one form lets the products cancel.
+fn rescaled(
+    pool: &mut ExprPool,
+    factor: ExprId,
+    scale: ExprId,
+    divisor: ExprId,
+    facts: &mut dyn alias::Bounds,
+) -> Option<ExprId> {
+    let scale_value = pool.const_value(scale).filter(|scale| !scale.is_zero())?;
+    let divisor_value = pool
+        .const_value(divisor)
+        .filter(|divisor| !divisor.is_zero())?;
+    let (op, ratio) = if (scale_value % divisor_value).is_zero() {
+        (BinOp::Mul, scale_value / divisor_value)
+    } else if (divisor_value % scale_value).is_zero() {
+        (BinOp::Div, divisor_value / scale_value)
+    } else {
+        return None;
+    };
+    if !fits(pool, factor, scale, facts) {
+        return None;
+    }
+    let ratio = pool.word(ratio);
+    Some(well_sorted(pool.bin(op, factor, ratio)))
 }
 
 /// The product and the constant added to it in `sum`, which adds `scale - 1` to it: as

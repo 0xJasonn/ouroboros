@@ -317,7 +317,7 @@ fn check_repairs_the_smallest_violated_basic_variable_first() {
 
 /// `s = x + y` must rise to 1; `x` also defines `t ≤ 0` and `y` defines the unbounded `u`.
 /// Raising `x`, the smallest candidate, would push `t` out of its bounds and cost a second
-/// pivot. Both columns are one row long, so only the count of bounded rows tells them apart:
+/// pivot. Both columns are two rows long, so only the count of bounded rows tells them apart:
 /// the entering rule picks `y`, and one pivot repairs everything.
 #[test]
 fn check_enters_the_variable_that_disturbs_no_bounded_row() {

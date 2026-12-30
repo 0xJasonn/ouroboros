@@ -43,6 +43,17 @@ pub enum Racer {
     Default,
 }
 
+impl Racer {
+    /// The racer as a query's log line names what decided it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Nlsat => "z3-nlsat",
+            Self::Smt => "z3-smt",
+            Self::Default => "z3-default",
+        }
+    }
+}
+
 pub const RACERS: [Racer; 3] = [Racer::Nlsat, Racer::Smt, Racer::Default];
 
 /// What the race made of a query.
@@ -56,8 +67,8 @@ pub enum Answer {
 }
 
 /// The race on `conjuncts`. Once `stop` is stopped, racers still running give up; the first
-/// racer to answer stops it too, so cuts running beside the race on the same `stop` end with it,
-/// and the race stops it when it returns, so a caller waiting on `stop` is woken.
+/// racer to answer stops it too, which ends the others, and the race stops it when it returns,
+/// so a caller waiting on `stop` is woken.
 pub fn check(pool: &ExprPool, conjuncts: &[ExprId], stop: &Stop) -> Answer {
     leave_sigint();
     let answer = Mutex::new(None);
@@ -186,8 +197,9 @@ fn params(bools: &[(&str, bool)], numbers: &[(&str, u32)]) -> Params {
     params
 }
 
-/// The translation as Z3 terms: every product exact, every axiom and identity asserted, since
-/// they hold whenever the products are right.
+/// The translation as Z3 terms: every product the lifter registers (the first
+/// [`Backend::PRODUCTS`]) exact, every axiom and identity asserted, since they hold whenever the
+/// products are right.
 #[derive(Default)]
 struct Ints {
     vars: Vec<Int>,
@@ -255,6 +267,7 @@ impl Ints {
 impl Backend for Ints {
     /// As many as the in-house solver: Z3 spends work it doesn't count on many (see `cuts`).
     const PRODUCTS: usize = 64;
+    const LAZY_AXIOMS: bool = false;
 
     fn new_var(&mut self, _integer: bool) -> usize {
         let x = self.vars.len();
@@ -345,6 +358,7 @@ fn parse(text: &str) -> Option<Rat> {
 
 #[cfg(test)]
 mod tests {
+    use ::z3::ast::Ast;
     use alloy_primitives::U256;
     use ouroboros_expr::{BinOp, Evaluator, Sort, Value, Width, evm};
 
@@ -473,6 +487,104 @@ mod tests {
                 "{racer:?}: {answer:?}"
             );
         }
+    }
+
+    /// ABDK's `mul` of signed 64.64 numbers, `(x·y) >> 64` rounded down: with `x ≥ 0 > y` it is
+    /// `−(x·−y >> 64)` or one less. As a fresh word, the shift took any value.
+    #[test]
+    fn every_racer_rounds_a_negative_fixed_point_product_down() {
+        let mut pool = ExprPool::new();
+        let (zero, one) = (pool.word(U256::ZERO), pool.word(U256::from(1u8)));
+        let (byte, amount) = (pool.word(U256::from(15u8)), pool.word(U256::from(64u8)));
+        let [x, y] = ["x", "y"].map(|name| {
+            let word = pool.var(name, Sort::BitVec(Width::WORD)).unwrap();
+            pool.bin(BinOp::SignExtend, byte, word).unwrap()
+        });
+        let product = pool.bin(BinOp::Mul, x, y).unwrap();
+        let rounded = pool.bin(BinOp::Sar, amount, product).unwrap();
+        let negated = pool.bin(BinOp::Sub, zero, y).unwrap();
+        let positive = pool.bin(BinOp::Mul, x, negated).unwrap();
+        let magnitude = pool.bin(BinOp::Sar, amount, positive).unwrap();
+        let sum = pool.bin(BinOp::Add, rounded, magnitude).unwrap();
+        let below = pool.bin(BinOp::Add, sum, one).unwrap();
+        let negative_x = pool.slt(x, zero).unwrap();
+        let exact = pool.eq(sum, zero).unwrap();
+        let one_less = pool.eq(below, zero).unwrap();
+        let conjuncts = [
+            pool.not(negative_x).unwrap(),
+            pool.slt(y, zero).unwrap(),
+            pool.not(exact).unwrap(),
+            pool.not(one_less).unwrap(),
+        ];
+        for racer in RACERS {
+            let answer = race(&pool, &conjuncts, racer, &Stop::default());
+            assert_eq!(answer, Some(Answer::Unsat(racer)));
+        }
+    }
+
+    /// `SAR` by amounts below, at and past the width, constant and chosen by the path, gives
+    /// the interpreter's result and no other, for words of both signs.
+    #[test]
+    fn arithmetic_shifts_give_the_evms_words() {
+        let minus = |n: u64| U256::ZERO - U256::from(n);
+        let min = U256::from(1u8) << 255;
+        for value in [U256::from(7u8), minus(7), minus(1), min, U256::MAX >> 1] {
+            for (amount, chosen) in [(0u64, false), (64, false), (255, false), (256, false)]
+                .into_iter()
+                .chain([(1, true), (1000, true)])
+            {
+                let mut pool = ExprPool::new();
+                let x = pool.var("x", Sort::BitVec(Width::WORD)).unwrap();
+                let long = pool.var("long", Sort::Bool).unwrap();
+                let mut by = pool.word(U256::from(amount));
+                if chosen {
+                    let other = pool.word(U256::from(3u8));
+                    by = pool.ite(long, by, other).unwrap();
+                }
+                let shifted = pool.bin(BinOp::Sar, by, x).unwrap();
+                let expected = pool.word(evm::sar(U256::from(amount), value));
+                let value = pool.word(value);
+                let right = pool.eq(shifted, expected).unwrap();
+                let wrong = pool.not(right).unwrap();
+                let is = pool.eq(x, value).unwrap();
+                let answer =
+                    |last| race(&pool, &[is, long, last], Racer::Default, &Stop::default());
+                let found = answer(right);
+                assert!(
+                    matches!(found, Some(Answer::Sat(..))),
+                    "{amount}: {found:?}"
+                );
+                let found = answer(wrong);
+                assert!(
+                    matches!(found, Some(Answer::Unsat(_))),
+                    "{amount}: {found:?}"
+                );
+            }
+        }
+    }
+
+    /// ABDK's `inv(inv(x))` is `x` for a negative 64.64 number of magnitude below 1: with
+    /// `a = 2^128 / |x|`, `a·(2^128 / a − |x|) < |x| ≤ a`. The word of each quotient, and the
+    /// case for each sign, hid this from every racer, though the path fixes both signs.
+    #[test]
+    fn a_small_negative_number_is_the_inverse_of_its_inverse() {
+        let mut pool = ExprPool::new();
+        let zero = pool.word(U256::ZERO);
+        let byte = pool.word(U256::from(15u8));
+        let one = pool.word(U256::from(1u8) << 128);
+        let least = pool.word(U256::ZERO - (U256::from(1u8) << 64));
+        let word = pool.var("x", Sort::BitVec(Width::WORD)).unwrap();
+        let x = pool.bin(BinOp::SignExtend, byte, word).unwrap();
+        let inverse = pool.bin(BinOp::SDiv, one, x).unwrap();
+        let back = pool.bin(BinOp::SDiv, one, inverse).unwrap();
+        let same = pool.eq(back, x).unwrap();
+        let conjuncts = [
+            pool.slt(x, zero).unwrap(),
+            pool.slt(least, x).unwrap(),
+            pool.not(same).unwrap(),
+        ];
+        let answer = check(&pool, &conjuncts, &Stop::default());
+        assert!(matches!(answer, Answer::Unsat(_)), "{answer:?}");
     }
 
     /// Factors below `2^128` have no high word.
@@ -645,5 +757,121 @@ mod tests {
         for c in conjuncts {
             assert_eq!(evaluator.eval(c), Value::Bool(true));
         }
+    }
+
+    /// `t < 0 < s` and `(t / s − 1)·s > t` over `int24`s, Uniswap V3's tick `compress`: each
+    /// racer ran out of work on it while the product multiplied two's-complement words.
+    #[test]
+    fn every_racer_refutes_a_rounded_down_tick_above_the_tick() {
+        let mut pool = ExprPool::new();
+        let (zero, one) = (pool.word(U256::ZERO), pool.word(U256::from(1u8)));
+        let byte = pool.word(U256::from(2u8));
+        let [t, s] = ["t", "s"].map(|name| {
+            let word = pool.var(name, Sort::BitVec(Width::WORD)).unwrap();
+            pool.bin(BinOp::SignExtend, byte, word).unwrap()
+        });
+        let quotient = pool.bin(BinOp::SDiv, t, s).unwrap();
+        let compressed = pool.bin(BinOp::Sub, quotient, one).unwrap();
+        let product = pool.bin(BinOp::Mul, compressed, s).unwrap();
+        let conjuncts = [
+            pool.slt(zero, s).unwrap(),
+            pool.slt(t, zero).unwrap(),
+            pool.slt(t, product).unwrap(),
+        ];
+        for racer in RACERS {
+            let answer = race(&pool, &conjuncts, racer, &Stop::default());
+            assert_eq!(answer, Some(Answer::Unsat(racer)));
+        }
+        // The other side of `compress`: with no remainder the quotient needs no rounding.
+        let remainder = pool.bin(BinOp::SMod, t, s).unwrap();
+        let exact = pool.bin(BinOp::Mul, quotient, s).unwrap();
+        let conjuncts = [
+            pool.slt(zero, s).unwrap(),
+            pool.slt(t, zero).unwrap(),
+            pool.eq(remainder, zero).unwrap(),
+            pool.slt(t, exact).unwrap(),
+        ];
+        for racer in RACERS {
+            let answer = race(&pool, &conjuncts, racer, &Stop::default());
+            assert_eq!(answer, Some(Answer::Unsat(racer)));
+        }
+    }
+
+    /// A Uniswap V2 swap that keeps `k` only up to rounding: `out = in·997·r1 / (r0·1000 +
+    /// in·997)` with a loss at `(r0·1000 + in·997)·(r1 − out) ≤ r0·r1·1000`, and Solidity's
+    /// overflow checks. No word of it is signed, and with `r1 − out` split into a sign and a
+    /// magnitude no racer found a model.
+    #[test]
+    fn a_product_of_an_unsigned_difference_has_a_model() {
+        let mut pool = ExprPool::new();
+        let zero = pool.word(U256::ZERO);
+        let [thousand, fee] = [1000u16, 997].map(|n| pool.word(U256::from(n)));
+        let [paid, r0, r1] = ["in", "r0", "r1"].map(|name| {
+            let narrow = pool
+                .var(name, Sort::BitVec(Width::new(112).unwrap()))
+                .unwrap();
+            pool.zero_extend(144, narrow).unwrap()
+        });
+        let paid_with_fee = pool.bin(BinOp::Mul, paid, fee).unwrap();
+        let numerator = pool.bin(BinOp::Mul, paid_with_fee, r1).unwrap();
+        let scaled = pool.bin(BinOp::Mul, r0, thousand).unwrap();
+        let denominator = pool.bin(BinOp::Add, scaled, paid_with_fee).unwrap();
+        let out = pool.bin(BinOp::Div, numerator, denominator).unwrap();
+        let left = pool.bin(BinOp::Sub, r1, out).unwrap();
+        let after = pool.bin(BinOp::Mul, denominator, left).unwrap();
+        let reserves = pool.bin(BinOp::Mul, r0, r1).unwrap();
+        let before = pool.bin(BinOp::Mul, reserves, thousand).unwrap();
+        let mut conjuncts = Vec::new();
+        for x in [paid, r0, r1] {
+            conjuncts.push(pool.ult(zero, x).unwrap());
+        }
+        let underflows = pool.ult(r1, out).unwrap();
+        conjuncts.push(pool.not(underflows).unwrap());
+        let divided_back = pool.bin(BinOp::Div, after, denominator).unwrap();
+        conjuncts.push(pool.eq(divided_back, left).unwrap());
+        let grew = pool.ult(before, after).unwrap();
+        conjuncts.push(pool.not(grew).unwrap());
+        let answer = check(&pool, &conjuncts, &Stop::default());
+        assert!(matches!(answer, Answer::Sat(..)), "{answer:?}");
+    }
+
+    /// How many of Z3's assertions for `conjuncts` are clauses of three, as the axioms on a pair
+    /// of products are.
+    fn clauses_of_three(pool: &ExprPool, conjuncts: &[ExprId]) -> usize {
+        with_z3_config(&Config::new(), || {
+            let bounds = Bounds::new(pool, conjuncts);
+            let mut lifter = Lifter::new(pool, bounds, Ints::default(), false);
+            lifter.encode(conjuncts);
+            let assertions = &lifter.backend.assertions;
+            assertions
+                .iter()
+                .filter(|clause| clause.decl().name() == "or" && clause.num_children() == 3)
+                .count()
+        })
+    }
+
+    /// Z3 is told how far apart two products of one factor are only where one is a division's
+    /// divisor times its quotient: told it of every pair, it took twice as long on Cetus.
+    #[test]
+    fn only_a_divisions_product_gets_its_gap_up_front() {
+        let mut pool = ExprPool::new();
+        let [x, y, z] = ["x", "y", "z"].map(|name| {
+            let half = pool.var(name, Sort::BitVec(Width::new(128).unwrap()));
+            pool.zero_extend(128, half.unwrap()).unwrap()
+        });
+        let one = pool.bin(BinOp::Mul, x, y).unwrap();
+        let other = pool.bin(BinOp::Mul, x, z).unwrap();
+        let products = [pool.ult(one, other).unwrap()];
+        // Each order of the pair, without its gap.
+        assert_eq!(clauses_of_three(&pool, &products), 2);
+
+        let quotient = pool.bin(BinOp::Div, y, x).unwrap();
+        let alone = [pool.ult(quotient, z).unwrap()];
+        let beside = [alone[0], pool.ult(other, y).unwrap()];
+        // Beside the division's `x·q`: each order of the pair and its gap.
+        assert_eq!(
+            clauses_of_three(&pool, &beside),
+            clauses_of_three(&pool, &alone) + 4
+        );
     }
 }

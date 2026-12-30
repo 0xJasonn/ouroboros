@@ -49,8 +49,8 @@ struct Spelling {
     swapped: bool,
 }
 
-/// `coefficient * atom`, a coefficient above `2^255` written as a subtraction by `negate`'s
-/// caller.
+/// `coefficient * atom`. [`sum`], its caller, negates a coefficient from `2^255` up and subtracts
+/// the term.
 fn term(pool: &mut ExprPool, atom: ExprId, coefficient: U256, swapped: bool) -> ExprId {
     if coefficient == U256::from(1u8) {
         return atom;
@@ -176,4 +176,38 @@ proptest! {
         let second = pool.unoptimize(second).unwrap();
         prop_assert_eq!(first, second);
     }
+}
+
+/// `acc *= c ? 7 : 43`, as Solar writes it, branchless: the normal form reads the factor
+/// as `43 - 36 * flag` where it adds it, but multiplies the choice, not the sum.
+#[test]
+fn a_choice_between_constants_is_multiplied_as_a_choice() {
+    let mut pool = ExprPool::new();
+    let a = pool.var("a", WORD).unwrap();
+    let acc = pool.var("acc", WORD).unwrap();
+    let zero = pool.word(U256::ZERO);
+    let cond = pool.eq(a, zero).unwrap();
+    let (yes, no) = (pool.word(U256::from(7u8)), pool.word(U256::from(43u8)));
+    let factor = pool.ite(cond, yes, no).unwrap();
+    let product = pool.bin(BinOp::Mul, factor, acc).unwrap();
+    let target = pool.word(U256::from(21u8));
+    let equation = pool.eq(product, target).unwrap();
+    let normal = pool.unoptimize(equation).unwrap();
+    let mut products = 0;
+    for id in pool.reachable(normal) {
+        if let &ouroboros_expr::Node::Bin(BinOp::Mul, x, y) = pool.node(id) {
+            products += 1;
+            for operand in [x, y] {
+                assert!(
+                    !matches!(
+                        pool.node(operand),
+                        ouroboros_expr::Node::Bin(BinOp::Add | BinOp::Sub, _, _)
+                    ),
+                    "a sum is multiplied: {:?}",
+                    pool.node(operand)
+                );
+            }
+        }
+    }
+    assert!(products > 0, "the product is still there");
 }

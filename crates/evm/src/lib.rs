@@ -17,6 +17,7 @@ pub mod expect {
 }
 mod calldata;
 mod dependence;
+mod difference;
 mod entries;
 mod env;
 mod flow;
@@ -37,7 +38,7 @@ mod storage;
 mod trail;
 mod word;
 
-pub use access::{Access, Branch, Comparison, Relation, Slot};
+pub use access::{Access, Branch, Comparison, Relation, Slot, Wrap, Wraps};
 pub use blocks::{Blocks, End, Target};
 pub use dependence::{Class, Dependence, Vertex};
 pub use entries::{Dispatch, Entry, EntryKind, JumpTable, Stuck as DispatchStuck, dispatch};
@@ -48,13 +49,13 @@ pub use interp::{
     Branches, CalldataChoice, CalldataTarget, Clock, ConcreteAccount, Config, Created, EnvOr,
     EnvType, Exploration, Fork, GAS_PREFIX, HISTORY, HISTORY_CODE, Halt, Host, Inconclusive, Log,
     NoArtifacts, Outcome, Path, Solved, State, Stuck, StuckReason, To, TxInput, cheat_args_overrun,
-    cheats, explore, explore_tx, explore_tx_until, precompiles,
+    cheat_signature, cheats, explore, explore_tx, explore_tx_until, precompiles,
 };
 pub use layout::OVERRUN;
 pub use memory::{Byte, MemSize, ReturnData, View};
 pub use opcode::{Depth, Opcode};
 pub use paths::{Edges, MAX_PATHS, NumberedPath, Numbering, PathEnd, Step};
-pub use program::{Instr, Pc, Program};
+pub use program::{Instr, Pc, Program, without_metadata};
 pub use relevance::{Relevance, is_target};
 pub use storage::{
     InitialStorage, MAX_BASE_ENTRIES, SlotLimit, Storage, fork_slots, fork_slots_account,

@@ -27,7 +27,7 @@ pub(super) const MAX_DEPTH: usize = 8;
 pub(super) const JOB_TIME: Duration = Duration::from_secs(10);
 
 /// What the symbolic worker did in a campaign: its descents, the requests it sent for them
-/// and for the gaps the directed calls gave up on, and what the campaign made of the answers.
+/// and for the branch sides no call took, and what the campaign made of the answers.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
     /// Descents started.

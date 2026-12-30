@@ -1,0 +1,11 @@
+# TickMath with checked products, built as halmos-sandbox builds it: the optimized code is
+# where each bit test's side computes `price`.
+[profile.default]
+src = "test"
+test = "test"
+out = "out"
+libs = []
+solc_version = "0.8.28"
+optimizer = true
+optimizer-runs = 10_000_000
+evm-version = "cancun"

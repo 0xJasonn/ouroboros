@@ -3,8 +3,9 @@
 //!
 //! Every [`STRIDE`]th check of the run goes to `<its number>.snap`, numbered in the order
 //! the checks ran: exploration is deterministic, so a run records the same checks each
-//! time, and a sample spread over the whole run keeps a long run's files few. A first
-//! comment line gives the check's answer, so a replay can be compared with it.
+//! time, and a sample spread over the whole run keeps a long run's files few. Checks that
+//! [`crate::check_indexed`] refutes from its index alone are neither counted nor written. A
+//! first comment line gives the check's answer, so a replay can be compared with it.
 
 use std::{
     fs,

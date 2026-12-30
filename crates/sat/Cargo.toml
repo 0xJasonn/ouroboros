@@ -1,5 +1,5 @@
 # platsat 0.5.0 (dewert99/platsat), with the fixes of the fork 0xJasonn/platsat at
-# 400fa18, vendored so the workspace builds without the fork beside it. MIT, as LICENSE says.
+# d7273f7 (branch `ouroboros`), vendored so the workspace builds without the fork beside it. MIT, as LICENSE says.
 [package]
 name = "platsat"
 version = "0.5.0"

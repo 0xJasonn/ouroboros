@@ -1,12 +1,11 @@
 //! State signatures: novelty for a combination of state no kept state had, where every
-//! slot and value bucket in it is old. Morpho's second market needs a state holding one
+//! slot in it is old. Morpho's second market needs a state holding one
 //! market and a second enabled ratio; each of its slots was set before, in other branches
-//! of the state tree, so path, slot and value coverage see nothing new there.
+//! of the state tree, so path and slot coverage see nothing new there.
 //!
 //! A state's signature is a hash of each mapping value's abstraction, from the storage
-//! layouts [`Buckets`](super::buckets::Buckets) places writes in: how many entries hold it
-//! nonzero, in log2 buckets. Fixed slots are left out: value buckets cover each on its own,
-//! and with them in, `InvOrder`'s two independent counters cost a quarter of its finds over
+//! layouts [`Entries`](super::entries::Entries) places writes in: how many entries hold it
+//! nonzero, in log2 buckets. Fixed slots are left out: with them in, `InvOrder`'s two independent counters cost a quarter of its finds over
 //! 100 seeds (57 to 42). It is an XOR of one term per variable, so a call's writes update the parent's
 //! signature in place. Signatures are relative to the root: setUp's own state is term 0.
 //!

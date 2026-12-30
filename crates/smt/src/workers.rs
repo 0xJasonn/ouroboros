@@ -8,12 +8,12 @@
 //!   starts first. The others are due once it has run for [`DELAY`], or at once on a
 //!   nonlinear query: see [`delay`].
 //! - **Main** runs are the leader and Bitwuzla, which every race runs. Main runs are never
-//!   stopped before the race is decided. **Rivals** are the others: they take only idle
+//!   stopped to free a slot. **Rivals** are the others: they take only idle
 //!   slots, and a main run of a race asked for that finds none stops the newest rival,
 //!   which waits for a slot again. A rival still waiting [`ESCALATION`] after it was due
 //!   starts as a main run.
-//! - A free slot goes to a race that has started before a new one, so a race's solvers
-//!   are all running by the time its delay is up, unless main runs hold every slot.
+//! - A free slot goes to a race that has started before a new prefetched one, so a race's
+//!   solvers are all running by the time its delay is up, unless main runs hold every slot.
 //! - A speculative race, prefetched but not yet asked for, leaves one slot for main runs of
 //!   the race asked for, and its main runs stop no rival.
 //! - The first `unsat` decides, as does Bitwuzla's `sat`, and stops the other runs. A
@@ -21,9 +21,9 @@
 //!   makes the answer unknown, and `unknown` there makes the rival's model the answer.
 //!   Under `fastest`, any `sat` decides.
 //! - A rival still going [`OVERRUN`] past its own time limit, counted from when its query
-//!   was written, is stopped, and answered unknown. Bitwuzla's limit has held, and its
-//!   answer must not depend on how many threads there are, so its runs are never stopped
-//!   for this, with workers or without.
+//!   was written, is stopped, and answered unknown. Bitwuzla's answer must not depend on
+//!   how many threads there are, so its runs are stopped for this only by workers under a
+//!   strict limit ([`crate::Solver::with_time_limit_at_most_ms`]).
 
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -66,7 +66,8 @@ const OVERRUN: Duration = Duration::from_secs(2);
 
 /// How the queries [`crate::Solver::check`] was asked about were found, with workers.
 /// A miss is a query nothing prefetched: with every consumer prefetching, only one asked
-/// again after its answer was taken, or after a discard.
+/// again after its answer was taken or after a discard, or the full-width text of one whose
+/// narrowed text's model failed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Lookups {
     /// Answered, or being solved, when asked for.
@@ -83,7 +84,7 @@ pub struct Activity {
     pub running: usize,
     /// Queries no solver has started on.
     pub queued: usize,
-    /// Queries decided so far.
+    /// Queries answered `sat` or `unsat` so far.
     pub decided: usize,
 }
 
@@ -161,8 +162,9 @@ enum Run {
         /// Stopped once past its time limit: it answered unknown.
         overdue: bool,
     },
-    /// Ended without deciding, after running this long: answered unknown, failed, or was
-    /// stopped once the race was decided. `note` says why, for an unknown answer.
+    /// Ended after running this long, zero if it never started: answered, failed, or was
+    /// stopped or no longer needed. `note` says why it gave no answer, if it answered
+    /// unknown or failed.
     Ended { ran: Duration, note: String },
 }
 
@@ -176,6 +178,8 @@ struct Race {
     leader: usize,
     /// When the leader started.
     started: Option<Instant>,
+    /// When it was decided.
+    ended: Option<Instant>,
     /// [`delay`] for the query's class.
     delay: Duration,
     /// Whether a consumer asked for it.
@@ -307,6 +311,11 @@ impl Workers {
         Self { shared, threads }
     }
 
+    /// How many threads run solvers.
+    pub(crate) fn count(&self) -> usize {
+        lock(&self.shared.queue).threads
+    }
+
     pub(crate) fn begin(&self, test: &str) {
         lock(&self.shared.queue).test = test.into();
     }
@@ -372,12 +381,20 @@ impl Workers {
     ) -> Result<Decided, SolverError> {
         let query = Arc::new(query);
         let mut queue = lock(&self.shared.queue);
+        let asked = Instant::now();
+        let mut ahead = Duration::ZERO;
         match queue.races.get_mut(&query) {
             None => {
                 queue.lookups.missed += 1;
                 add(&mut queue, &query, true, then.map(Arc::new));
             }
             Some(race) => {
+                if let Some(started) = race.started {
+                    ahead = race
+                        .ended
+                        .unwrap_or(asked)
+                        .saturating_duration_since(started);
+                }
                 race.wanted = true;
                 race.tickets = race.tickets.saturating_sub(1);
                 if race.started.is_some() || race.outcome.is_some() {
@@ -399,12 +416,15 @@ impl Workers {
                 if race.tickets > 0
                     && let Some(Ok(decided)) = &race.outcome
                 {
-                    return Ok(decided.clone());
+                    return Ok(Decided {
+                        ahead,
+                        ..decided.clone()
+                    });
                 }
                 if let Some(race) = queue.races.remove(&query)
                     && let Some(outcome) = race.outcome
                 {
-                    return outcome;
+                    return outcome.map(|decided| Decided { ahead, ..decided });
                 }
             }
             // Checked under the queue's lock, which `wake` takes to notify: a cancel can't
@@ -416,7 +436,10 @@ impl Workers {
                 }
                 release(&mut queue, &query);
                 self.shared.changed.notify_all();
-                return Ok(Cancel::given_up());
+                return Ok(Decided {
+                    ahead,
+                    ..Cancel::given_up()
+                });
             }
             queue = self.shared.wait(queue);
         }
@@ -455,6 +478,29 @@ impl Workers {
         pending(&lock(&self.shared.queue), ticket)
     }
 
+    /// Puts `ticket`'s race ahead of the prefetched ones, as if a consumer waited on it,
+    /// so its leader may stop a rival's run to start, a speculative race's first.
+    pub(crate) fn hurry(&self, Ticket(query): &Ticket) {
+        let mut queue = lock(&self.shared.queue);
+        let Some(race) = queue.races.get_mut(query) else {
+            return;
+        };
+        race.wanted = true;
+        if race.started.is_none() {
+            let id = race.id;
+            queue.urgent.push_back((Arc::clone(query), id));
+        }
+        preempt(&mut queue, Instant::now());
+        self.shared.changed.notify_all();
+    }
+
+    /// Whether asking for `ticket`'s answer would not wait on a solver: its race is
+    /// answered, and so is the query chained after it, if that went out. One no longer
+    /// held is settled too: asking solves it again, as it would have anyway.
+    pub(crate) fn settled(&self, ticket: &Ticket) -> bool {
+        settled(&lock(&self.shared.queue), ticket)
+    }
+
     /// Waits until one of `tickets` is answered or no longer pending.
     pub(crate) fn wait_any(&self, tickets: &[&Ticket]) {
         let mut queue = lock(&self.shared.queue);
@@ -464,6 +510,15 @@ impl Workers {
         {
             queue = self.shared.wait(queue);
         }
+    }
+
+    /// As [`Self::wait_any`], for `time` at most.
+    pub(crate) fn wait_any_for(&self, tickets: &[&Ticket], time: Duration) {
+        let queue = lock(&self.shared.queue);
+        let waiting = |queue: &mut Queue| {
+            (tickets.iter()).all(|ticket| !answered(queue, ticket) && pending(queue, ticket))
+        };
+        drop(self.shared.changed.wait_timeout_while(queue, time, waiting));
     }
 
     /// Gives up `ticket` without asking for its answer. Its race is dropped, and its runs
@@ -511,7 +566,6 @@ impl Drop for Workers {
     }
 }
 
-/// Queues a race for `query`, with the leader the scores pick.
 /// Drops one ticket of `query`'s race, and the race, stopping its runs, once no other
 /// prefetch holds it and no consumer waits on it. A race whose chained query went out
 /// releases one ticket of that too.
@@ -571,6 +625,7 @@ fn chain(queue: &mut Queue, query: &Arc<Query>) {
     }
 }
 
+/// Queues a race for `query`, with the leader the scores pick.
 fn add(queue: &mut Queue, query: &Arc<Query>, wanted: bool, then: Option<Arc<Query>>) {
     let id = queue.next_id;
     queue.next_id += 1;
@@ -610,6 +665,7 @@ fn add(queue: &mut Queue, query: &Arc<Query>, wanted: bool, then: Option<Arc<Que
             runs,
             leader,
             started: None,
+            ended: None,
             delay: delay(query.class),
             wanted,
             tickets: usize::from(!wanted),
@@ -639,6 +695,22 @@ fn pending(queue: &Queue, ticket: &Ticket) -> bool {
         .races
         .get(&ticket.0)
         .is_some_and(|race| race.outcome.is_none())
+}
+
+fn settled(queue: &Queue, ticket: &Ticket) -> bool {
+    let Some(race) = queue.races.get(&ticket.0) else {
+        return true;
+    };
+    if race.outcome.is_none() {
+        return false;
+    }
+    match (&race.then, race.chained) {
+        (Some(then), true) => queue
+            .races
+            .get(then)
+            .is_none_or(|next| next.outcome.is_some()),
+        (Some(_) | None, _) => true,
+    }
 }
 
 /// Kills a running run's process; it fails only for one that has exited already.
@@ -838,8 +910,8 @@ fn deadline(queue: &Queue, now: Instant) -> Option<Instant> {
         .min()
 }
 
-/// When the run at `index` of `query`'s race, if a rival asked and not yet stopped, is
-/// overdue.
+/// When the run at `index` of `query`'s race, if asked and not yet stopped, is overdue: a
+/// rival's, or any under a strict limit.
 fn overdue_at(query: &Query, index: usize, run: &Run) -> Option<Instant> {
     match run {
         Run::Running {
@@ -847,7 +919,7 @@ fn overdue_at(query: &Query, index: usize, run: &Run) -> Option<Instant> {
             preempted: false,
             overdue: false,
             ..
-        } if index > 0 => Some(*asked + query.time_limit(index)? + OVERRUN),
+        } if index > 0 || query.strict() => Some(*asked + query.time_limit(index)? + OVERRUN),
         Run::Running { .. } | Run::Waiting | Run::Ended { .. } => None,
     }
 }
@@ -983,7 +1055,8 @@ fn message(payload: &(dyn Any + Send)) -> &str {
         .unwrap_or("no message")
 }
 
-/// Starts runs as they become due: wakes the workers at each deadline, and stops a rival
+/// Starts runs as they become due: wakes the workers at each deadline, stops runs past their
+/// time, and stops a rival
 /// when a main run escalates with every slot taken.
 fn time(shared: &Shared) {
     let mut queue = lock(&shared.queue);
@@ -1091,6 +1164,7 @@ fn record(queue: &mut Queue, pick: &Pick, id: u64, result: Result<Raw, SolverErr
                     by: kind,
                     reason: String::new(),
                     fallback: false,
+                    ahead: Duration::ZERO,
                 },
             };
             let credit = (decided.raw.answer == Answer::Unsat).then_some((pick.index, ran));
@@ -1103,6 +1177,7 @@ fn record(queue: &mut Queue, pick: &Pick, id: u64, result: Result<Raw, SolverErr
                 by: kind,
                 reason: String::new(),
                 fallback: false,
+                ahead: Duration::ZERO,
             };
             conclude(queue, pick, Ok(decided), Some((pick.index, ran)), now);
         }
@@ -1150,6 +1225,7 @@ fn unknown(by: SolverKind, reason: String) -> Decided {
         by,
         reason,
         fallback: false,
+        ahead: Duration::ZERO,
     }
 }
 
@@ -1175,8 +1251,9 @@ fn settle(queue: &mut Queue, pick: &Pick, now: Instant) {
             by,
             reason: String::new(),
             fallback: true,
+            ahead: Duration::ZERO,
         };
-        // The one race a rival wins outright: Bitwuzla gave up.
+        // A rival's `sat` that waited is credited only here: Bitwuzla gave up.
         conclude(queue, pick, Ok(decided), Some((index, took)), now);
         return;
     }
@@ -1251,6 +1328,7 @@ fn conclude(
         };
     }
     race.outcome = Some(outcome);
+    race.ended = Some(now);
     if let (Some(log), Some(record)) = (&mut queue.log, record) {
         log.push(record);
     }

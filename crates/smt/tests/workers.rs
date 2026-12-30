@@ -280,3 +280,70 @@ fn the_memory_limit_answers_unknown() {
         assert!(reason.contains("memory limit 20 MB"), "{reason}");
     }
 }
+
+/// `x + 3 == target`: linear, so asked in one stage.
+fn sum_is(pool: &mut ExprPool, target: u64) -> ExprId {
+    let x = pool.var("x", WORD).unwrap();
+    let three = pool.word(U256::from(3u8));
+    let sum = pool.bin(BinOp::Add, x, three).unwrap();
+    let target = pool.word(U256::from(target));
+    pool.eq(sum, target).unwrap()
+}
+
+#[test]
+fn a_prefetched_answer_carries_its_head_start_and_a_cold_one_none() {
+    let _watchdog = Watchdog::new(120);
+    let mut pool = ExprPool::new();
+    let solver = Solver::default().with_threads(3);
+    let prefetched = sum_is(&mut pool, 10);
+    let prefetched = print(&pool, prefetched).unwrap();
+    let started = std::time::Instant::now();
+    // Held twice, so the first answer is taken while the race is still held, and the
+    // second as the race is dropped.
+    let ticket = solver.prefetch(&pool, &prefetched).unwrap();
+    solver.prefetch(&pool, &prefetched).unwrap();
+    solver.wait_any(&[&ticket]);
+    let answered = started.elapsed();
+    // Asked for well after it ended: the head start stops at its end.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    for _ in 0..2 {
+        let checked = solver.check_by(&pool, &prefetched).unwrap();
+        assert!(matches!(checked.verdict, Verdict::Sat(_)));
+        assert!(
+            !checked.ahead.is_zero() && checked.ahead <= answered,
+            "{:?} against {answered:?}",
+            checked.ahead
+        );
+    }
+    let cold = sum_is(&mut pool, 11);
+    let cold = print(&pool, cold).unwrap();
+    for solver in [&solver, &Solver::default()] {
+        let checked = solver.check_by(&pool, &cold).unwrap();
+        assert!(matches!(checked.verdict, Verdict::Sat(_)));
+        assert!(checked.ahead.is_zero(), "{:?}", checked.ahead);
+    }
+}
+
+/// A ticket is settled once nothing it asks is left to solve: a linear query when its one
+/// stage is answered, a product's when the real query its abstracted answer chained is
+/// answered too, so `check` then answers from the prefetch.
+#[test]
+fn a_ticket_is_settled_once_its_last_stage_is_answered() {
+    let _watchdog = Watchdog::new(120);
+    let mut pool = ExprPool::new();
+    let solver = Solver::default().with_threads(3);
+    let linear = sum_is(&mut pool, 10);
+    let linear = print(&pool, linear).unwrap();
+    let ticket = solver.prefetch(&pool, &linear).unwrap();
+    solver.wait_any(&[&ticket]);
+    assert!(solver.settled(&ticket));
+    let product = factoring(&mut pool, U256::from(143u8));
+    let product = print(&pool, product).unwrap();
+    let ticket = solver.prefetch(&pool, &product).unwrap();
+    while !solver.settled(&ticket) {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let checked = solver.check_by(&pool, &product).unwrap();
+    assert!(matches!(checked.verdict, Verdict::Sat(_)));
+    assert!(!checked.ahead.is_zero(), "answered from the prefetch");
+}

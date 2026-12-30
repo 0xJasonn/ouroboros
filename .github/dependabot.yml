@@ -1,0 +1,36 @@
+version: 2
+updates:
+  # The workspace only. fuzz/evm-smith-diff has a lockfile of its own and needs a checkout beside
+  # this one, which Dependabot doesn't have.
+  - package-ecosystem: cargo
+    directory: /
+    allow:
+      - dependency-type: all
+    schedule:
+      interval: weekly
+      day: monday
+    # Time for a bad or compromised release to be noticed and yanked.
+    cooldown:
+      default-days: 7
+    # Cargo.lock moves; the requirements in Cargo.toml are changed by hand.
+    versioning-strategy: lockfile-only
+    open-pull-requests-limit: 2
+    groups:
+      # A new Z3 can change what the branch checker decides and how fast, so it is measured alone.
+      z3:
+        patterns: ["z3", "z3-sys"]
+      cargo-weekly:
+        patterns: ["*"]
+        exclude-patterns: ["z3", "z3-sys"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 1
+    groups:
+      actions-weekly:
+        patterns: ["*"]

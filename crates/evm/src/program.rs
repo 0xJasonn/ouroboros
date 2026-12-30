@@ -57,8 +57,38 @@ pub(crate) struct NonceUses {
     pub(crate) creates: bool,
     /// A cheat that pranks.
     pub(crate) pranks: bool,
-    /// A cheat that reads any account's nonce: `getNonce`.
+    /// A `DELEGATECALL` or `CALLCODE`, which runs another account's code in this one, whose
+    /// nonce a create there reads.
+    pub(crate) delegates: bool,
+    /// An `EXTCODEHASH`, which reads whether an account without code has a nonce.
+    pub(crate) hashes: bool,
+    /// A cheat that reads any account's nonce, or gives any account code that may.
     pub(crate) reads: bool,
+}
+
+/// `code` without the metadata solc puts at its end, which never runs: a CBOR map whose first
+/// key is a string, and whose length the last two bytes give. Code without one is given whole.
+pub fn without_metadata(code: &[u8]) -> &[u8] {
+    let [.., high, low] = code else {
+        return code;
+    };
+    let trailer = usize::from(u16::from_be_bytes([*high, *low])) + 2;
+    code.len()
+        .checked_sub(trailer)
+        .and_then(|end| code.split_at_checked(end))
+        .filter(|(_, trailer)| matches!(trailer, [0xa1..=0xa4, 0x61..=0x77, ..]))
+        .map_or(code, |(code, _)| code)
+}
+
+impl NonceUses {
+    /// Code that isn't known may do all of it.
+    pub(crate) const ALL: Self = Self {
+        creates: true,
+        pranks: true,
+        delegates: true,
+        hashes: true,
+        reads: true,
+    };
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,41 +174,53 @@ impl Program {
         self.flow.get_or_init(|| Flow::new(self))
     }
 
-    /// Whether the code can create or prank, `cheat` telling what a selector pushed as a
-    /// constant would call: code with an instruction that isn't known, or a symbolic
-    /// 4-byte push, may do both.
+    /// Whether the code can create, prank, delegate, hash code or read a nonce, `cheat`
+    /// telling what a selector pushed as a constant would call: code with an instruction that
+    /// isn't known, or a symbolic 4-byte push, may do all of it. The compiler's metadata doesn't
+    /// count: its bytes, which follow names and comments, would have the search order follow them.
     pub(crate) fn nonce_uses(&self, cheat: impl Fn([u8; 4]) -> NonceUses) -> NonceUses {
         *self.nonce_uses.get_or_init(|| {
             if self.undetermined().is_some() {
-                return NonceUses {
-                    creates: true,
-                    pranks: true,
-                    reads: true,
-                };
+                return NonceUses::ALL;
             }
             let mut uses = NonceUses::default();
-            for instr in &self.instrs {
+            let end = without_metadata(&self.code).len();
+            for instr in self.instrs.iter().take_while(|instr| instr.pc.get() < end) {
                 let found = if matches!(instr.op, Opcode::Create | Opcode::Create2) {
                     NonceUses {
                         creates: true,
-                        pranks: false,
-                        reads: false,
+                        ..NonceUses::default()
+                    }
+                } else if matches!(instr.op, Opcode::DelegateCall | Opcode::CallCode) {
+                    NonceUses {
+                        delegates: true,
+                        ..NonceUses::default()
+                    }
+                } else if matches!(instr.op, Opcode::ExtCodeHash) {
+                    NonceUses {
+                        hashes: true,
+                        ..NonceUses::default()
                     }
                 } else if let Opcode::Push { size: 4, value } = instr.op {
                     if self.symbolic_push(instr.pc, 4).is_some() {
-                        NonceUses {
-                            creates: true,
-                            pranks: true,
-                            reads: true,
-                        }
+                        NonceUses::ALL
                     } else {
                         cheat(u32::try_from(value).unwrap_or(0).to_be_bytes())
+                    }
+                } else if let Opcode::Push { size: 32, value } = instr.op {
+                    // `abi.encodeWithSignature` has its selector at the top of a whole word.
+                    let word: [u8; 32] = value.to_be_bytes();
+                    match word {
+                        [a, b, c, d, rest @ ..] if rest == [0; 28] => cheat([a, b, c, d]),
+                        _ => NonceUses::default(),
                     }
                 } else {
                     NonceUses::default()
                 };
                 uses.creates |= found.creates;
                 uses.pranks |= found.pranks;
+                uses.delegates |= found.delegates;
+                uses.hashes |= found.hashes;
                 uses.reads |= found.reads;
             }
             uses

@@ -1,7 +1,8 @@
-//! forge's `vm.addr`, `vm.sign` and `vm.signCompact`, and the `ecrecover` precompile. A
-//! key or signature the path doesn't decide is valid or not splits the call first
-//! ([`Machine::validity_split`]), so each runs with its outcome known: a key outside `[1, n)` reverts as forge does, and a
-//! signature the precompile rejects returns no data.
+//! forge's `vm.addr`, `vm.sign` and `vm.signCompact`, its cheats that sign and attach EIP-7702
+//! delegations, and the `ecrecover` precompile. A key or signature the path doesn't decide is
+//! valid or not splits the call first ([`Machine::validity_split`]), so each runs with its
+//! outcome known: a key outside `[1, n)` reverts as forge does, and a signature the precompile
+//! rejects returns no data.
 
 use std::rc::Rc;
 
@@ -232,11 +233,8 @@ impl Machine {
         let nonce = u64::try_from(concrete_arg(pool, args, 3)?).map_err(|_| unsupported())?;
         let implementation =
             narrow_address(concrete_arg(pool, args, 4)?).ok_or_else(&unsupported)?;
-        let cross_chain = if cross_chain_arg {
-            table::bool_arg(concrete_arg(pool, args, 5)?).ok_or_else(&unsupported)?
-        } else {
-            false
-        };
+        let cross_chain = cross_chain_arg
+            && table::bool_arg(concrete_arg(pool, args, 5)?).ok_or_else(&unsupported)?;
         let chain_id = self.delegation_chain(cross_chain)?;
         let written = self.write_delegation(
             pool,

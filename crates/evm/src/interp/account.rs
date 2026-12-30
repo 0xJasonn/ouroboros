@@ -2,12 +2,14 @@
 //! `BALANCE`, value transfers and `vm.deal` take any address. Code is kept by concrete
 //! address: a lookup at a symbolic one splits on each account it could be, in address
 //! order, and an address that is none of them is a fresh account, with no code, nonce
-//! zero and no storage, so it never runs code. A call also splits on each precompile, which
-//! runs as the precompile, and assumes a symbolic callee is none of the cheat, svm and
-//! console addresses: they exist only in tests and run no code. It may be the test
-//! contract, which forge's tests can call too. A pranked symbolic sender that creates is
-//! resolved the same way, without the precompiles, and a fresh one becomes an account at its symbolic address, so its nonce counts from then on. Its contract's
-//! address is the hash of its address and nonce, assumed to differ from its own.
+//! zero and no storage, so it never runs code. `EXTCODESIZE` alone doesn't split: it is a
+//! choice between the accounts' sizes ([`Machine::size_choice`]). A call also splits on each
+//! precompile, which runs as the precompile, and assumes a symbolic callee is none of the
+//! cheat, svm and console addresses: they exist only in tests and run no code. It may be the
+//! test contract, which forge's tests can call too. A pranked symbolic sender that creates is
+//! resolved the same way, without the precompiles, and a fresh one becomes an account at its
+//! symbolic address, so its nonce counts from then on. Its contract's address is the hash of
+//! its address and nonce, assumed to differ from its own.
 
 use alloy_primitives::{Address, B256, U256};
 use ouroboros_expr::{BinOp, ExprId, ExprPool};
@@ -28,7 +30,7 @@ pub fn precompiles() -> impl Iterator<Item = Address> {
 
 /// Whether a call to `address` doesn't run an account's code: a precompile of
 /// `hardfork`, or a cheat or console address.
-fn special(address: Address, hardfork: Hardfork) -> bool {
+pub(super) fn special(address: Address, hardfork: Hardfork) -> bool {
     address == CHEATCODES
         || address == SVM
         || address == CONSOLE
@@ -70,8 +72,8 @@ fn address_mask() -> U256 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Resolved {
     Account(Address),
-    /// None of the accounts with code or a nonce, nor a special address for a call: the
-    /// address as a key.
+    /// None of the accounts that exist, nor a special address for a call: the address as a
+    /// key.
     Fresh(Word),
 }
 
@@ -90,9 +92,14 @@ pub(super) enum CreateTarget {
 /// What an address is looked up for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Lookup {
-    /// `EXTCODESIZE`, `EXTCODEHASH` or `EXTCODECOPY`.
+    /// `EXTCODESIZE` at a concrete address, `EXTCODECOPY`, a create's target, or the account
+    /// most cheats name.
     Code,
-    /// A call, which can't reach a special address on a fresh account's side.
+    /// As `Code`, for what tells an account without code by its nonce, as a pranked sender's:
+    /// `EXTCODEHASH` and the cheats that read or change a nonce.
+    Nonce,
+    /// A call, which can't reach a special address on a fresh account's side, or `vm.store`
+    /// or `vm.etch`, which refuse a precompile.
     Call,
     /// A pranked sender that creates: never a special address, which has no code to run
     /// a create and no key to send one.
@@ -131,22 +138,11 @@ impl Machine {
             }
             return Ok(Ok(Resolved::Account(account)));
         };
-        let accounts: Vec<Address> = self
-            .world
-            .code
-            .keys()
-            .copied()
-            .filter(|&account| lookup == Lookup::Code || !special(account, self.hardfork))
-            .collect();
-        for account in accounts {
-            let account_word = self.world.account_word(account).expr(pool);
-            let same = well_sorted(pool.eq(sym_key, account_word));
-            match self.decided(pool, same) {
-                Some(true) => return Ok(Ok(Resolved::Account(account))),
-                Some(false) => {}
-                None => return Ok(Err(same)),
-            }
-        }
+        // The precompiles before the accounts, since the side of a split that isn't the
+        // address tried runs first: the last tried are the first called. A contract is what
+        // a call to an unknown address is worth following into, where a precompile takes a
+        // path for each size of its input: nine of them took 38 s ahead of the first
+        // contract when a payload's length was free.
         if lookup == Lookup::Call {
             let hardfork = self.hardfork;
             for precompile in precompiles().filter(|&address| hardfork.has_precompile(address)) {
@@ -159,7 +155,55 @@ impl Machine {
                 }
             }
         }
+        let accounts: Vec<Address> = self
+            .world
+            .code
+            .keys()
+            .copied()
+            .chain(self.world.nonces.iter().filter_map(|(&account, &nonce)| {
+                let read = matches!(lookup, Lookup::Nonce | Lookup::Sender) && nonce != 0;
+                (read && !self.world.code.contains_key(&account)).then_some(account)
+            }))
+            .filter(|&account| {
+                matches!(lookup, Lookup::Code | Lookup::Nonce) || !special(account, self.hardfork)
+            })
+            .collect();
+        for account in accounts {
+            let account_word = self.world.account_word(account).expr(pool);
+            let same = well_sorted(pool.eq(sym_key, account_word));
+            match self.decided(pool, same) {
+                Some(true) => return Ok(Ok(Resolved::Account(account))),
+                Some(false) => {}
+                None => return Ok(Err(same)),
+            }
+        }
         Ok(Ok(Resolved::Fresh(key)))
+    }
+
+    /// `EXTCODESIZE` at a symbolic address, `None` at a concrete one: a choice between the sizes
+    /// of the accounts it could be, 0 for any other, rather than a path for each. Solidity
+    /// checks `target.code.length` before a call it may make much later or never, and the
+    /// address stays free until then.
+    pub(super) fn size_choice(&self, pool: &mut ExprPool, address: Word) -> Option<Word> {
+        let Word::Symbolic(key) = account_key(pool, address) else {
+            return None;
+        };
+        let mut size = pool.word(U256::ZERO);
+        for (&account, program) in &self.world.code {
+            // No two accounts share an address, so one with no code needs no arm of its own.
+            if program.code().is_empty() {
+                continue;
+            }
+            let word = self.world.account_word(account).expr(pool);
+            let same = well_sorted(pool.eq(key, word));
+            let len = pool.word(U256::from(program.code().len()));
+            match self.decided(pool, same) {
+                Some(true) => return Some(Word::from_expr(pool, len)),
+                Some(false) => {}
+                None => size = well_sorted(pool.ite(same, len, size)),
+            }
+        }
+        Some(Word::from_expr(pool, size))
     }
 
     /// Where a `CREATE2` from `deployer`, as a word, with `salt` and `initcode` deploys, or

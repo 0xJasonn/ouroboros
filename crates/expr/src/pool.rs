@@ -100,6 +100,35 @@ pub enum Interpretation {
     },
 }
 
+/// Whose signatures a run has seen, any of which it may use again, and whether a query
+/// assumed that nobody else signed.
+#[derive(Clone, Debug, Default)]
+pub struct Signers {
+    known: FxHashSet<U256>,
+    /// Whether a symbolic key signed, whose address may be any.
+    any: bool,
+    assumed: bool,
+}
+
+impl Signers {
+    /// Whether the run has a signature that may recover to `address`: one a known key
+    /// made, whatever it signed, or a concrete one it recovered the address from.
+    pub fn may_be(&self, address: U256) -> bool {
+        self.any || self.known.contains(&address)
+    }
+
+    /// Records that a query took the signature of an address nobody signed for as a
+    /// forgery.
+    pub fn assume(&mut self) {
+        self.assumed = true;
+    }
+
+    /// Whether [`Signers::assume`] was called.
+    pub fn assumed(&self) -> bool {
+        self.assumed
+    }
+}
+
 /// Result of a local simplification rule.
 #[derive(Clone, Copy)]
 enum Folded {
@@ -173,7 +202,7 @@ pub struct ExprPool {
     /// Each constant's value, by [`ConstId`], and the ID of each value.
     consts: Vec<U256>,
     const_ids: FxHashMap<U256, ConstId>,
-    /// Every application's arguments, one run each, and the handle of each list.
+    /// Every application's arguments, one run each.
     args: Vec<ExprId>,
     /// Each run in `args`, hashed and compared through `args`, so a list is stored once.
     arg_runs: HashTable<Args>,
@@ -185,7 +214,8 @@ pub struct ExprPool {
     arguments: FxHashSet<ExprId>,
     /// The inputs of the hashes [`ExprPool::keccak_bytes`] computed, the empty input's,
     /// and those of the slot numbers below [`KNOWN_SLOTS`], which solc folds into
-    /// literals for dynamic arrays. Ordered, so a hash plus an offset finds its hash.
+    /// literals for dynamic arrays, and of [`PROXY_SLOTS`]. Ordered, so a hash plus an offset
+    /// finds its hash.
     preimages: BTreeMap<U256, Vec<u8>>,
     /// Each hash in `preimages` by its low 160 bits, the address a contract derives from
     /// it, which is all that may reach a query once `setUp` has stored it.
@@ -195,10 +225,13 @@ pub struct ExprPool {
     /// Each signature [`ExprPool::vm_sign`] computed from a concrete key and digest, by
     /// its `r`.
     signatures: FxHashMap<U256, Signing>,
+    signers: Signers,
+    /// The hashes [`ExprPool::guess_keccak`] alone computed.
+    guessed_hashes: FxHashSet<U256>,
     /// Each address [`ExprPool::created_address`] made, with its hash, in the order made.
     created: Vec<(ExprId, ExprId)>,
-    created_set: FxHashSet<ExprId>,
-    /// What [`ExprPool::precompile`] computed from concrete bytes, by precompile, part and
+    created_hash: FxHashMap<ExprId, ExprId>,
+    /// What the pool's precompiles computed from concrete bytes, by precompile, part and
     /// input, so final queries can give an application at an equal input the same value.
     precompiled: BTreeMap<(u16, precompile::Part, Vec<u8>), U256>,
     /// Whether a hash of an input that isn't concrete may equal a constant no known input
@@ -207,6 +240,8 @@ pub struct ExprPool {
     /// The literals [`ExprPool::storage_key`] searches for folded slots, until a storage
     /// key needs it; empty once searched.
     slot_literals: Vec<U256>,
+    /// [`ExprPool::selector_keys`].
+    selector_keys: Vec<U256>,
 }
 
 /// A signature the pool computed, with what it signed.
@@ -268,19 +303,39 @@ impl Default for ExprPool {
             by_address: FxHashMap::default(),
             keys: FxHashMap::default(),
             signatures: FxHashMap::default(),
+            signers: Signers::default(),
+            guessed_hashes: FxHashSet::default(),
             created: Vec::new(),
-            created_set: FxHashSet::default(),
+            created_hash: FxHashMap::default(),
             precompiled: BTreeMap::new(),
             chosen_preimages: false,
             slot_literals: Vec::new(),
+            selector_keys: Vec::new(),
         };
         for slot in 0..KNOWN_SLOTS {
             pool.keccak_bytes(&U256::from(slot).to_be_bytes::<32>());
+        }
+        for name in PROXY_SLOTS {
+            pool.keccak_bytes(name.as_bytes());
         }
         pool.keccak_bytes(&[]);
         pool
     }
 }
+
+/// The names whose hashes, or the numbers just below them, are where proxies keep their
+/// implementation and admin: OpenZeppelin's before EIP-1967 (USDC's), EIP-1967's and
+/// EIP-1822's. solc folds the hash, so a deployed proxy's code doesn't hold the name, and
+/// without it a write to a mapping's entry at a symbolic key might replace the implementation.
+const PROXY_SLOTS: [&str; 7] = [
+    "org.zeppelinos.proxy.implementation",
+    "org.zeppelinos.proxy.admin",
+    "eip1967.proxy.implementation",
+    "eip1967.proxy.admin",
+    "eip1967.proxy.beacon",
+    "eip1967.proxy.rollback",
+    "PROXIABLE",
+];
 
 /// The low 160 bits, an address's.
 fn address_mask() -> U256 {
@@ -319,6 +374,9 @@ fn submasks(mask: U256, limit: usize) -> Option<Vec<U256>> {
 
 /// How far down [`ExprPool::zero_in`] looks: enough for solc's masked merges.
 const KNOWN_ZERO_DEPTH: u8 = 4;
+
+/// How many levels of choices [`ExprPool::unmasked`] looks through.
+const UNMASK_DEPTH: u8 = 4;
 
 /// How far down [`ExprPool::known_bits`] looks: enough for solc's short `bytes` length,
 /// `and(shr(1, or(and(data, not(0xff)), length * 2)), 0x7f)`.
@@ -586,7 +644,7 @@ impl ExprPool {
     }
 
     /// The children whose sets [`ExprPool::values_of`] needs: none for a remainder by a
-    /// small constant or a mask with few bits, whose values don't depend on the operand.
+    /// constant or a mask with one, whose set is read from the constant alone.
     fn value_children(&self, id: ExprId) -> Vec<ExprId> {
         match *self.node(id) {
             Node::Bin(BinOp::Mod, _, b) if self.const_value(b).is_some() => Vec::new(),
@@ -909,7 +967,12 @@ impl ExprPool {
             self.var_ids.insert(name.to_owned(), var);
             var
         };
-        Ok(self.intern(Node::Var(var), sort))
+        Ok(self.var_expr(var))
+    }
+
+    /// The expression that reads `var`, a fresh one included.
+    pub fn var_expr(&mut self, var: VarId) -> ExprId {
+        self.intern(Node::Var(var), self.var_sort(var))
     }
 
     /// A new variable that no other call returns, named `prefix#n` for display. It is
@@ -1172,8 +1235,21 @@ impl ExprPool {
     /// input, or it can't tell a symbolic hash equal to it from one that isn't.
     pub fn keccak_bytes(&mut self, bytes: &[u8]) -> U256 {
         let hash = U256::from_be_bytes(alloy_primitives::keccak256(bytes).0);
+        self.guessed_hashes.remove(&hash);
         self.preimages.entry(hash).or_insert_with(|| bytes.to_vec());
         self.by_address.entry(hash & address_mask()).or_insert(hash);
+        hash
+    }
+
+    /// As [`ExprPool::keccak_bytes`], for an input the engine made up rather than the
+    /// program: [`ExprPool::keccaks_of_len`] leaves it out unless the program hashes it too,
+    /// or one round of guesses would be the next one's candidates.
+    pub fn guess_keccak(&mut self, bytes: &[u8]) -> U256 {
+        let hash = U256::from_be_bytes(alloy_primitives::keccak256(bytes).0);
+        if !self.preimages.contains_key(&hash) {
+            self.keccak_bytes(bytes);
+            self.guessed_hashes.insert(hash);
+        }
         hash
     }
 
@@ -1184,8 +1260,8 @@ impl ExprPool {
             .flatten()
     }
 
-    /// What [`ExprPool::precompile`] computed from concrete bytes: each precompile, part
-    /// and input, with the value.
+    /// What the pool's precompiles computed from concrete bytes: each precompile, part and
+    /// input, with the value.
     pub fn precompiled(&self) -> impl Iterator<Item = (u16, precompile::Part, &[u8], U256)> {
         self.precompiled
             .iter()
@@ -1197,12 +1273,33 @@ impl ExprPool {
         self.preimages.get(&hash).map(Vec::as_slice)
     }
 
+    /// The known hashes of inputs of `len` bytes, seeded ones included, ascending, but not
+    /// those only [`ExprPool::guess_keccak`] computed.
+    pub fn keccaks_of_len(&self, len: usize) -> impl Iterator<Item = U256> {
+        self.preimages
+            .iter()
+            .filter(move |(hash, input)| input.len() == len && !self.guessed_hashes.contains(*hash))
+            .map(|(&hash, _)| hash)
+    }
+
     /// Searches `literals` for slots solc folded into constants ([`crate::slot_inputs`]) when
     /// [`ExprPool::storage_key`] first meets a key no known input hashes to, rather than now:
     /// the search hashes hundreds of thousands of candidates, and most tests never use such
     /// a key. Replaces literals given before that weren't searched.
     pub fn search_slots_later(&mut self, literals: Vec<U256>) {
+        self.selector_keys = literals
+            .iter()
+            .copied()
+            .filter_map(crate::selector_key)
+            .take(crate::slots::SELECTOR_KEYS)
+            .collect();
         self.slot_literals = literals;
+    }
+
+    /// The `bytes4` mapping keys among the literals [`ExprPool::search_slots_later`] was
+    /// last given: the selectors a program's sources and code name.
+    pub fn selector_keys(&self) -> &[U256] {
+        &self.selector_keys
     }
 
     /// A concrete storage key about to be read or written. If it may be a hash no known
@@ -1282,10 +1379,22 @@ impl ExprPool {
     pub fn created_address(&mut self, hash: ExprId) -> Result<ExprId, SortError> {
         let mask = self.word((U256::from(1u8) << 160usize) - U256::from(1u8));
         let address = self.bin(BinOp::And, hash, mask)?;
-        if self.const_value(address).is_none() && self.created_set.insert(address) {
+        if self.const_value(address).is_none() && self.created_hash.insert(address, hash).is_none()
+        {
             self.created.push((address, hash));
         }
         Ok(address)
+    }
+
+    /// The hash the created address `address` was made from, if it is one.
+    pub(crate) fn created_from(&self, address: ExprId) -> Option<ExprId> {
+        self.created_hash.get(&address).copied()
+    }
+
+    /// Whether `id` is a hash the pool couldn't compute.
+    pub(crate) fn is_symbolic_hash(&self, id: ExprId) -> bool {
+        matches!(*self.node(id), Node::Apply { fun, args: _ }
+            if self.fun(fun).interpretation == Some(Interpretation::Keccak))
     }
 
     /// Each address [`ExprPool::created_address`] made, with its hash.
@@ -1302,6 +1411,14 @@ impl ExprPool {
     /// private key: constants if both are, which the pool then remembers for
     /// [`ExprPool::signing`].
     pub fn vm_sign(&mut self, key: ExprId, digest: ExprId) -> Result<[ExprId; 3], SortError> {
+        match self.const_value(key).map(crypto::address) {
+            Some(Some(signer)) => {
+                self.signers.known.insert(signer);
+            }
+            // No key: nothing it gives is a signature.
+            Some(None) => {}
+            None => self.signers.any = true,
+        }
         if let (Some(key_value), Some(digest_value)) =
             (self.const_value(key), self.const_value(digest))
             && let Some(signed) = crypto::sign(key_value, digest_value)
@@ -1345,7 +1462,9 @@ impl ExprPool {
     ) -> Result<ExprId, SortError> {
         let values = [digest, v, r, s].map(|arg| self.const_value(arg));
         if let [Some(digest), Some(v), Some(r), Some(s)] = values {
-            return Ok(self.word(crypto::recover(digest, v, r, s)));
+            let signer = crypto::recover(digest, v, r, s);
+            self.signers.known.insert(signer);
+            return Ok(self.word(signer));
         }
         let [_, v_value, r_value, s_value] = values;
         let parity = |v: U256| v == U256::from(27u8) || v == U256::from(28u8);
@@ -1358,6 +1477,17 @@ impl ExprPool {
         }
         let fun = self.crypto_fun("ecrecover", 4, Width::ADDRESS, Interpretation::EcRecover)?;
         self.address_word(fun, &[digest, v, r, s])
+    }
+
+    /// Whose signatures the run has seen.
+    pub fn signers(&self) -> &Signers {
+        &self.signers
+    }
+
+    /// As [`ExprPool::signers`], to record an assumption, or to take one test's signers
+    /// back out before the next.
+    pub fn signers_mut(&mut self) -> &mut Signers {
+        &mut self.signers
     }
 
     pub fn apply(&mut self, fun: FunId, args: &[ExprId]) -> Result<ExprId, SortError> {
@@ -1470,6 +1600,18 @@ impl ExprPool {
         if let Some(c) = self.bool_value(cond) {
             return Ok(if c { then } else { other });
         }
+        // Under `cond` an inner choice on `cond` takes its first arm, and otherwise its
+        // second: a merged `a && b` tests `a` once more inside the arm `a` chose.
+        if let &Node::Ite(inner, first, _) = self.node(then)
+            && inner == cond
+        {
+            return self.ite(cond, first, other);
+        }
+        if let &Node::Ite(inner, _, second) = self.node(other)
+            && inner == cond
+        {
+            return self.ite(cond, then, second);
+        }
         if then == other {
             return Ok(then);
         }
@@ -1528,6 +1670,9 @@ impl ExprPool {
         {
             return Ok(each);
         }
+        if let Some(each) = self.against_own_arm(a, b, &mut |pool, x, y| pool.eq(x, y))? {
+            return Ok(each);
+        }
         for (k, other) in [(a, b), (b, a)] {
             let Some(k) = self.const_value(k) else {
                 continue;
@@ -1561,6 +1706,15 @@ impl ExprPool {
             }
             if let Some(check) = self.overflow_check(k, other)? {
                 return Ok(check);
+            }
+            // `c * flag == k` is the choice `flag ? c : 0` against `k`, which folds as the
+            // sum the flag's multiple was folded into, `flag ? k2 + c : k2`, does.
+            if let Some(choice) = self.as_choice(other)?
+                && self.constant_arms(choice).is_some()
+            {
+                let width = self.width_of(other)?;
+                let k = self.mk_const(k, width);
+                return self.eq(choice, k);
             }
         }
         for (x, quotient) in [(a, b), (b, a)] {
@@ -1601,8 +1755,9 @@ impl ExprPool {
         if let Some(same) = self.hashes_eq(a, b)? {
             return Ok(same);
         }
-        let created_constant =
-            |x: ExprId, y: ExprId| self.created_set.contains(&x) && self.const_value(y).is_some();
+        let created_constant = |x: ExprId, y: ExprId| {
+            self.created_hash.contains_key(&x) && self.const_value(y).is_some()
+        };
         if created_constant(a, b) || created_constant(b, a) {
             return Ok(self.bool_const(false));
         }
@@ -1663,6 +1818,11 @@ impl ExprPool {
     /// one, such as a selector, can be brute-forced and is left alone.
     pub fn allow_chosen_preimages(&mut self) {
         self.chosen_preimages = true;
+    }
+
+    /// Whether [`ExprPool::allow_chosen_preimages`] was called.
+    pub fn chosen_preimages(&self) -> bool {
+        self.chosen_preimages
     }
 
     /// `a == b` as the program tests it, with an EVM `EQ` or `ISZERO`: [`ExprPool::eq`],
@@ -1852,6 +2012,9 @@ impl ExprPool {
         {
             return Ok(each);
         }
+        if let Some(each) = self.against_own_arm(a, b, &mut |pool, x, y| pool.ult(x, y))? {
+            return Ok(each);
+        }
         // Bounds settle a comparison with a constant: `c < x` fails if `x` can't exceed
         // `c`, and `x < c` holds if `x` can't reach it.
         if ca.is_some_and(|x| self.upper_bound(b) <= x) {
@@ -1866,6 +2029,21 @@ impl ExprPool {
             && x == a
         {
             return self.ult(a, y);
+        }
+        // `0 < x >> k` is `2^k - 1 < x`: Solar compiles the MSB steps' `gt(r, 2^k - 1)`
+        // to the first, solc keeps the second, and one form lets the two meet.
+        if ca == Some(U256::ZERO)
+            && let &Node::Bin(BinOp::Shr, k, x) = self.node(b)
+            && let Some(k) = self.const_value(k).and_then(|k| usize::try_from(k).ok())
+            && k < 256
+        {
+            let below = self.mk_const((U256::from(1u8) << k) - U256::from(1u8), width);
+            return self.ult(below, x);
+        }
+        // `0 < y` is `y != 0`, which `iszero` and solc's rounding test write.
+        if ca == Some(U256::ZERO) {
+            let is_zero = self.eq(b, a)?;
+            return self.not(is_zero);
         }
         // Masking only clears bits, so `x & m` never exceeds `x`.
         if let &Node::Bin(BinOp::And, p, q) = self.node(b)
@@ -1900,6 +2078,9 @@ impl ExprPool {
         if !self.two_flags(a, b)
             && let Some(each) = self.per_leaf(a, b, &mut |pool, x, y| pool.slt(x, y))?
         {
+            return Ok(each);
+        }
+        if let Some(each) = self.against_own_arm(a, b, &mut |pool, x, y| pool.slt(x, y))? {
             return Ok(each);
         }
         Ok(self.intern(Node::Slt(a, b), Sort::Bool))
@@ -1937,6 +2118,14 @@ impl ExprPool {
             && let Some(each) = self.per_leaf(a, b, &mut |pool, x, y| pool.bin(op, x, y))?
         {
             return Ok(each);
+        }
+        // A pair that one condition swaps, combined in either order: the sum, product or `XOR`
+        // of a sorted pair is that of the pair.
+        if op.is_commutative()
+            && let (&Node::Ite(c, p, q), &Node::Ite(d, r, s)) = (self.node(a), self.node(b))
+            && (c, p, q) == (d, s, r)
+        {
+            return self.bin(op, p, q);
         }
         if let Some(rewritten) = self.rewritten_bin(op, a, b, width)? {
             return Ok(rewritten);
@@ -2008,6 +2197,12 @@ impl ExprPool {
     /// - In an `OR`, a product with or quotient by `2^k` is the shift it is as bits.
     /// - The sum of two shifts by constants with no bit both may set is their `OR`.
     ///
+    /// Others let Solar's forms meet solc's:
+    /// - Two shifts the same way by constants are one by their sum.
+    /// - `(x << k) >> k` is a mask of the low bits, and so is a remainder by `2^k`.
+    /// - `t + x * ite(c, 1, 0)` is `ite(c, t + x, t)` when `t + x` folds.
+    /// - `SIGNEXTEND` drops a mask that keeps every byte it reads.
+    ///
     /// Elsewhere products with flags or powers of two, and quotients by powers of two, stay
     /// as they are: solc's overflow checks, the mulDiv lemmas and the lifter's product
     /// lemmas look for them.
@@ -2032,7 +2227,27 @@ impl ExprPool {
                     return self.bin(BinOp::And, a, kept).map(Some);
                 }
             }
+            BinOp::Shl | BinOp::Shr
+                if let &Node::Bin(inner, k2, x) = self.node(b)
+                    && inner == op
+                    && let (Some(k1), Some(k2)) = (self.const_value(a), self.const_value(k2)) =>
+            {
+                // Two shifts the same way by constants are one by their sum: Solar folds
+                // log2's `shr(128, shr(127, r * r))` to `shr(255, r * r)`, solc doesn't.
+                let total = self.word(k1.saturating_add(k2));
+                return self.bin(op, total, x).map(Some);
+            }
             BinOp::Shr => {
+                // `(x << k) >> k` keeps the low `256 - k` bits: Solar's cast to a narrower
+                // unsigned type, which solc writes as the mask.
+                if let Some(k) = self.const_value(a).and_then(|k| usize::try_from(k).ok())
+                    && k < 256
+                    && let &Node::Bin(BinOp::Shl, k2, x) = self.node(b)
+                    && self.const_value(k2) == self.const_value(a)
+                {
+                    let low = self.word(U256::MAX >> k);
+                    return self.bin(BinOp::And, low, x).map(Some);
+                }
                 if let Some(k) = self.const_value(a).and_then(|k| usize::try_from(k).ok())
                     && k < 256
                     && let &Node::Bin(BinOp::And, p, q) = self.node(b)
@@ -2097,6 +2312,38 @@ impl ExprPool {
                 }
             }
             BinOp::Add if width == Width::WORD => {
+                // `t + x * flag` is `ite(flag, t + x, t)` when `t + x` folds: Solar's branchless
+                // `lo + (hi - lo) * c` for `c ? hi : lo`.
+                for (t, product) in [(a, b), (b, a)] {
+                    let Some(choice) = self.as_choice(product)? else {
+                        continue;
+                    };
+                    let &Node::Ite(cond, then, other) = self.node(choice) else {
+                        continue;
+                    };
+                    let (u, then_is_u) = if self.const_value(other) == Some(U256::ZERO) {
+                        (then, true)
+                    } else if self.const_value(then) == Some(U256::ZERO) {
+                        (other, false)
+                    } else {
+                        continue;
+                    };
+                    // A sum that folded only into another choice, as `t` a multiple of the
+                    // same flag does, would nest choices no simpler than the sum.
+                    let merged = self.bin(BinOp::Add, t, u)?;
+                    if matches!(
+                        self.node(merged),
+                        Node::Bin(BinOp::Add, _, _) | Node::Ite(_, _, _)
+                    ) {
+                        continue;
+                    }
+                    return if then_is_u {
+                        self.ite(cond, merged, t)
+                    } else {
+                        self.ite(cond, t, merged)
+                    }
+                    .map(Some);
+                }
                 let shifted = |pool: &Self, id: ExprId| {
                     matches!(pool.node(id), &Node::Bin(BinOp::Shl | BinOp::Shr, k, _)
                         if pool.const_value(k).is_some())
@@ -2107,6 +2354,27 @@ impl ExprPool {
                     if zeros == width.mask() {
                         return self.bin(BinOp::Or, a, b).map(Some);
                     }
+                }
+            }
+            // A remainder by `2^k` is the low `k` bits, the form Solar writes it in.
+            BinOp::Mod
+                if let Some(m) = self.const_value(b)
+                    && m.is_power_of_two() =>
+            {
+                let low = self.mk_const(m - U256::from(1u8), width);
+                return self.bin(BinOp::And, a, low).map(Some);
+            }
+            // Sign extension from byte `n` reads only the low `n + 1` bytes, so a mask that
+            // keeps them changes nothing: Solar masks an `int24` it then extends, solc
+            // doesn't.
+            BinOp::SignExtend
+                if let Some(n) = self.const_value(a).and_then(|n| usize::try_from(n).ok())
+                    && n < 31 =>
+            {
+                let read = U256::MAX >> (248 - 8 * n);
+                let stripped = self.unmasked(b, read, UNMASK_DEPTH)?;
+                if stripped != b {
+                    return self.bin(BinOp::SignExtend, a, stripped).map(Some);
                 }
             }
             BinOp::Or
@@ -2124,6 +2392,61 @@ impl ExprPool {
             | BinOp::SignExtend => {}
         }
         Ok(None)
+    }
+
+    /// `x` with every mask that keeps all of `read` removed, through up to `depth` levels of
+    /// choices: equal to `x` on the bits in `read`.
+    fn unmasked(&mut self, x: ExprId, read: U256, depth: u8) -> Result<ExprId, SortError> {
+        match *self.node(x) {
+            Node::Bin(BinOp::And, p, q) => {
+                for (mask, inner) in [(p, q), (q, p)] {
+                    if self.const_value(mask).is_some_and(|m| m & read == read) {
+                        return self.unmasked(inner, read, depth);
+                    }
+                }
+                Ok(x)
+            }
+            Node::Ite(cond, then, other) if depth > 0 => {
+                let then_kept = self.unmasked(then, read, depth - 1)?;
+                let other_kept = self.unmasked(other, read, depth - 1)?;
+                if (then_kept, other_kept) == (then, other) {
+                    return Ok(x);
+                }
+                self.ite(cond, then_kept, other_kept)
+            }
+            Node::Bool(_)
+            | Node::Const { value: _, width: _ }
+            | Node::Var(_)
+            | Node::Bin(_, _, _)
+            | Node::Not(_)
+            | Node::And(_, _)
+            | Node::Or(_, _)
+            | Node::Ite(_, _, _)
+            | Node::Eq(_, _)
+            | Node::Ult(_, _)
+            | Node::Slt(_, _)
+            | Node::Clz(_)
+            | Node::AddMod(_, _, _)
+            | Node::MulMod(_, _, _)
+            | Node::MulHigh(_, _)
+            | Node::MulDiv(_, _, _)
+            | Node::Concat(_, _)
+            | Node::ZeroExtend { by: _, arg: _ }
+            | Node::Extract {
+                hi: _,
+                lo: _,
+                arg: _,
+            }
+            | Node::BvNot(_)
+            | Node::ConstArray { index: _, value: _ }
+            | Node::Select { array: _, index: _ }
+            | Node::Store {
+                array: _,
+                index: _,
+                value: _,
+            }
+            | Node::Apply { fun: _, args: _ } => Ok(x),
+        }
     }
 
     /// A product with a flag, `x * ite(c, 1, 0)`, as the choice `ite(c, x, 0)` it equals;
@@ -2316,6 +2639,32 @@ impl ExprPool {
         self.leafwise(a, b, f).map(Some)
     }
 
+    /// The comparison `f` of a word that chooses between two with one of the two, arm by arm:
+    /// on that arm it is `f(x, x)`, a constant, so the term doesn't grow. Where the choice
+    /// itself compares the two, as in `max(x, k) >= x`, the rest often folds with it.
+    fn against_own_arm(
+        &mut self,
+        a: ExprId,
+        b: ExprId,
+        f: &mut impl FnMut(&mut Self, ExprId, ExprId) -> Result<ExprId, SortError>,
+    ) -> Result<Option<ExprId>, SortError> {
+        if self.sort(a) == Sort::Bool {
+            return Ok(None);
+        }
+        let (cond, then, other) = match (self.node(a), self.node(b)) {
+            (&Node::Ite(cond, then, other), _) if then == b || other == b => {
+                (cond, (then, b), (other, b))
+            }
+            (_, &Node::Ite(cond, then, other)) if then == a || other == a => {
+                (cond, (a, then), (a, other))
+            }
+            _ => return Ok(None),
+        };
+        let then = f(self, then.0, then.1)?;
+        let other = f(self, other.0, other.1)?;
+        self.choose(cond, then, other).map(Some)
+    }
+
     /// Whether `id` is a word that is 1 where a condition holds and 0 elsewhere: a
     /// comparison turned into a word. Its products and sums stay as they are, as solc's
     /// overflow checks, the mulDiv lemmas and linear normal forms read them, and a
@@ -2432,9 +2781,9 @@ impl ExprPool {
 
     /// `EXP` in operations the solvers take exactly, where there are some, so a model needn't
     /// fail its replay: a known exponent by repeated squaring, and a power-of-two base,
-    /// as solc's packed storage indexes by `256 ** offset`, as a shift. Any other `EXP`
-    /// stays one node, which the printer leaves uninterpreted. Exponents 0 and 1, and base
-    /// 1, are folded before this.
+    /// as solc's packed storage indexes by `256 ** offset`, as a shift. Another known base
+    /// goes to [`ExprPool::power_table`]. Any other `EXP` stays one node, which the printer
+    /// leaves uninterpreted. Exponents 0 and 1, and base 1, are folded before this.
     fn exact_power(&mut self, base: ExprId, exponent: ExprId) -> Result<Option<ExprId>, SortError> {
         if let Some(n) = self.const_value(exponent) {
             let mut power = None;
@@ -2715,9 +3064,10 @@ impl ExprPool {
     }
 
     /// An upper bound on the bit length of the bitvector `id`'s value, read from its
-    /// structure [`LENGTH_DEPTH`] levels down: a constant's length, a zero extension's argument, an
-    /// extract's width, a product's lengths added, a quotient's dividend, a remainder's
-    /// divisor, a mask's shorter side and a right shift's operand less the shift.
+    /// structure [`LENGTH_DEPTH`] levels down: a constant's length, a zero extension's argument,
+    /// an extract's width, a product's lengths added, a quotient's dividend, a remainder's
+    /// divisor, an `AND`'s shorter side, the longer side of an `OR`, an `XOR` or a choice, and a
+    /// right shift's operand less the shift.
     pub(crate) fn length_bound(&self, id: ExprId) -> u16 {
         self.length_bound_to(id, LENGTH_DEPTH)
     }
@@ -2929,6 +3279,15 @@ impl ExprPool {
                         continue;
                     }
                 }
+                // A mask that keeps every bit read of a word joined from parts: solc's
+                // `abi.encodeCall` packs a word four bytes past a word boundary through
+                // `and(x, 2^224 - 1)`, and without this the word read back is another
+                // expression than the one written. Any other masked word is read whole, to
+                // join back into itself.
+                Node::Bin(BinOp::And, a, b) if let Some(kept) = self.kept_by_mask(a, b, hi, lo) => {
+                    arg = kept;
+                    continue;
+                }
                 Node::Bool(_)
                 | Node::Const { value: _, width: _ }
                 | Node::Var(_)
@@ -2967,6 +3326,17 @@ impl ExprPool {
             return Ok(self.mk_const(U256::ZERO, result));
         }
         Ok(self.intern(Node::Extract { hi, lo, arg }, Sort::BitVec(result)))
+    }
+
+    /// The operand of `a & b` that the other, a constant, leaves as it is in bits `hi` down to
+    /// `lo`, if it is a word joined from parts.
+    fn kept_by_mask(&self, a: ExprId, b: ExprId, hi: u16, lo: u16) -> Option<ExprId> {
+        let ones = Width::new(hi - lo + 1)?.mask();
+        [(a, b), (b, a)].into_iter().find_map(|(mask, kept)| {
+            let mask = self.const_value(mask)?;
+            let joined = matches!(self.node(kept), Node::Concat(_, _));
+            (joined && evm::extract(mask, hi, lo) == ones).then_some(kept)
+        })
     }
 
     /// Whether bits `hi` down to `lo` of `id` are known to be zero, from the bounded look
@@ -3245,7 +3615,7 @@ impl ExprPool {
                     // A created address is no constant, as for `eq`.
                     let apart = match (target, self.const_value(*stored)) {
                         (Some(target), Some(stored)) => target != stored,
-                        (None, Some(_)) => self.created_set.contains(&index),
+                        (None, Some(_)) => self.created_hash.contains_key(&index),
                         (Some(_) | None, None) => false,
                     };
                     if apart {
@@ -3407,8 +3777,8 @@ thread_local! {
 
 /// Each listed node's position in its list, in a table by node ID: a lookup is an index,
 /// where a map from IDs would hash. The table spans the pool and lives per thread, like
-/// `Visited`'s, outside the pool, which threads share; only the listed nodes' entries are set, and dropping
-/// clears just those.
+/// `Visited`'s, outside the pool, which threads share; only the listed nodes' entries are set,
+/// and dropping clears just those.
 pub struct Positions<'a> {
     table: Vec<u32>,
     ids: &'a [ExprId],

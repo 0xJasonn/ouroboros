@@ -3,7 +3,7 @@ pragma solidity ^0.8.20;
 
 import {Cheats} from "./Cheats.sol";
 
-/// Ternaries and short-circuit conditions, whose `JUMPI`s `--merge-diamonds` merges.
+/// Ternaries and short-circuit conditions, whose `JUMPI`s merge unless `--no-merge-diamonds`.
 contract MergedDiamondsTest is Cheats {
     mapping(uint256 => uint256) internal balances;
 

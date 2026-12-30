@@ -1,16 +1,16 @@
 //! forge's storage hooks, as forge 1.8.6 and the engine run them: after an `SLOAD` or
 //! `SSTORE` of an account `vm.registerSloadHook` or `vm.registerSstoreHook` named, a call
-//! from the cheat address to the contract that registered the hook, which runs with the
-//! frame's gas left and gives none back, and never runs inside another. A mapping hook runs
-//! for an `SSTORE` at a slot the account computed in the transaction as a chain of 64-byte
-//! hashes from the hook's root.
+//! from the cheat address to the contract that registered the hook, which runs with as much
+//! gas as the frame has left, costs the frame none of it, and never runs inside another. A
+//! mapping hook runs for an `SSTORE` at a slot the account computed in the transaction as a
+//! chain of 64-byte hashes from the hook's root.
 
 use std::collections::BTreeMap;
 
 use alloy_primitives::{Address, U256};
 
 /// The function a hook calls back: `selector` of `account`, the one that registered it.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Callback {
     account: Address,
     selector: [u8; 4],
@@ -24,7 +24,7 @@ pub(crate) struct Hook {
 
 /// The hooks registered, by the account whose storage accesses run them, which forge keeps
 /// from one transaction to the next and no revert undoes.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub(crate) struct Hooks {
     load: BTreeMap<Address, Callback>,
     store: BTreeMap<Address, Callback>,

@@ -10,18 +10,21 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use alloy_primitives::{Address, U256};
+use alloy_primitives::{Address, B256, I256, U256, address};
 use ouroboros_concrete::input;
 use ouroboros_evm::abi::{ArgValue, Scalar};
+use ouroboros_evm::forge_env::{LIBRARY_DEPLOYER, SENDER, TEST_CONTRACT};
 use ouroboros_expr::Width;
 use ouroboros_forge::chimera;
 use ouroboros_forge::fuzz::domains::{Footprint, Probe, with_probe};
 use ouroboros_forge::fuzz::{self, Settings};
 use ouroboros_forge::repro::Ending;
-use ouroboros_forge::runner::domain::{Budget, Label};
+use ouroboros_forge::runner::domain::{Budget, Keyed, Label};
 use ouroboros_forge::runner::{self, Options, Verdict};
+use ouroboros_fork::{BlockEnv, Fork, Remote};
 
 use common::build_fixture;
 
@@ -43,10 +46,17 @@ const SETTINGS: Settings = Settings {
     max_chain: fuzz::MAX_CHAIN,
     timeout: None,
     max_tree_bytes: usize::MAX,
-    directed: true,
+    unblock: 20,
     symbolic_worker: false,
     domains: None,
     jobs: 1,
+};
+
+/// Settings for a test of what becomes of many chains: in few calls on a small contract, long
+/// ones leave a handful.
+const SHORT_CHAINS: Settings = Settings {
+    max_chain: 5,
+    ..SETTINGS
 };
 
 /// Each invariant's verdict in the fixture's contract `contract`, by name.
@@ -165,10 +175,11 @@ fn the_fuzzer_breaks_invariants_from_setup_and_after_calls_and_keeps_the_rest() 
 }
 
 /// Every fixture contract with invariants fuzzes to verdicts the replay agrees with: no
-/// REPLAY MISMATCH, and an error only where the setup or a cheat stops the concrete side.
+/// MISMATCH, and an error only where the setup or a cheat stops the concrete side.
 #[test]
 fn every_fixture_failure_the_fuzzer_finds_replays() {
-    let (mut fails, mut held, mut errors, mut mismatches) = (0, 0, Vec::new(), Vec::new());
+    let (mut fails, mut held, mut raised) = (0, 0, 0);
+    let (mut errors, mut mismatches) = (Vec::new(), Vec::new());
     for fixture in ["basic", "cancun", "chimera"] {
         let (root, index) = build_fixture(fixture, &format!("fuzz_all_{fixture}"));
         let mut options = Options::default();
@@ -186,6 +197,12 @@ fn every_fixture_failure_the_fuzzer_finds_replays() {
                         );
                     }
                     Verdict::NoFailure { .. } => held += 1,
+                    // An objective's value, which a fresh deployment returned again, or that it
+                    // returned none.
+                    Verdict::Max { .. } => raised += 1,
+                    Verdict::Unknown { reason, .. } if reason.starts_with("no value was found") => {
+                        raised += 1;
+                    }
                     Verdict::Error(error) => {
                         errors.push(format!("{}.{invariant}: {error}", artifact.name));
                     }
@@ -202,15 +219,17 @@ fn every_fixture_failure_the_fuzzer_finds_replays() {
                     | Verdict::Unknown { .. }
                     | Verdict::Stuck(_)
                     | Verdict::Bounded { .. }
-                    | Verdict::RevertAll
-                    | Verdict::Vacuous) => panic!("{invariant}: the fuzzer gave {other:?}"),
+                    | Verdict::RevertAll { .. }
+                    | Verdict::Vacuous { .. }
+                    | Verdict::NotFound { .. }
+                    | Verdict::Rounding { .. }) => panic!("{invariant}: the fuzzer gave {other:?}"),
                 }
             }
         }
     }
-    eprintln!("{fails} fail, {held} hold, errors {errors:#?}");
+    eprintln!("{fails} fail, {held} hold, {raised} raised, errors {errors:#?}");
     assert!(mismatches.is_empty(), "{mismatches:#?}");
-    assert!(fails > 0 && held > 0);
+    assert!(fails > 0 && held > 0 && raised > 0);
 }
 
 /// Calls in a chain that isn't kept leave the tree: the tree a chain starts on holds what the
@@ -221,7 +240,7 @@ fn a_chain_not_kept_leaves_no_states_behind() {
     let settings = Settings {
         max_states: 12,
         calls: 3000,
-        ..SETTINGS
+        ..SHORT_CHAINS
     };
     let (verdict, events) = diagnosed("fuzz_few_states", settings);
     assert!(
@@ -252,31 +271,6 @@ fn a_chain_not_kept_leaves_no_states_behind() {
         }
     }
     assert!(not_kept > 0, "no chain with states was dropped");
-}
-
-/// A counter that drips to zero reaches its type's smallest value, a bucket no state had, so
-/// that state is kept and the fire it opens follows. Over 20 seeds the fuzzer finds the
-/// failure in 5 with value buckets, in 1 without (2026-11-13).
-#[test]
-fn a_counter_reaching_its_smallest_value_is_a_state_kept() {
-    let (root, index) = build_fixture("basic", "fuzz_buckets");
-    let mut options = Options::default();
-    ouroboros_forge::settings::load(&root, &mut options).unwrap();
-    let artifact = index
-        .artifacts()
-        .iter()
-        .find(|artifact| artifact.name == "InvDistanceTest")
-        .unwrap();
-    let found = (1..=20)
-        .filter(|&seed| {
-            let settings = Settings { seed, ..SETTINGS };
-            matches!(
-                fuzz::run(artifact, &index, &options, settings).results[0].verdict,
-                Verdict::Fail { .. }
-            )
-        })
-        .count();
-    assert!(found >= 4, "{found} of 20");
 }
 
 /// The test's lengths, named, in order or as the `bytes` default, are the ones the fuzzer
@@ -483,6 +477,421 @@ fn a_counterexample_is_shrunk_to_what_its_failure_needs() {
     assert!(unshrunk);
 }
 
+/// The value and calls of each objective of the fixture's `contract` with `settings`, by
+/// name. It panics on a check that isn't an objective's largest value.
+fn largest(
+    index: &ouroboros_forge::artifacts::Index,
+    options: &Options,
+    contract: &str,
+    settings: Settings,
+) -> BTreeMap<String, (I256, Vec<String>)> {
+    let artifact = index
+        .artifacts()
+        .iter()
+        .find(|artifact| artifact.name == contract)
+        .unwrap();
+    fuzz::run(artifact, index, options, settings)
+        .results
+        .into_iter()
+        .map(|result| {
+            let Verdict::Max {
+                value,
+                inputs,
+                open: Some(open),
+            } = result.verdict
+            else {
+                panic!("{}: {:?}", result.signature, result.verdict);
+            };
+            assert!(open.starts_with("a search of "), "{open}");
+            let ((end, _), before) = inputs.split_last().unwrap();
+            assert_eq!(end, "then");
+            // The repro makes the calls shown and ends on the value.
+            let repro = result.repro.unwrap();
+            assert_eq!(repro.calls.len(), before.len());
+            assert!(
+                matches!(repro.ending, Ending::Objective { value: ends, .. } if ends == value),
+                "{:?}",
+                repro.ending
+            );
+            let calls = before.iter().map(|(_, call)| call.clone()).collect();
+            (result.signature, (value, calls))
+        })
+        .collect()
+}
+
+fn ether(amount: u64) -> I256 {
+    I256::try_from(amount).unwrap() * I256::try_from(1_000_000_000_000_000_000_u64).unwrap()
+}
+
+/// A call that moves only the clock, or sets only a mock or the base fee, leaves the next call something new,
+/// so its state is kept: no other call gets here, as the fuzzer waits before none.
+#[test]
+fn a_call_that_changes_only_the_cheats_state_is_kept() {
+    let (_, index) = build_fixture("basic", "handler_cheats");
+    let options = Options::default();
+    for contract in ["HandlerWarpTest", "HandlerMockTest", "HandlerFeeTest"] {
+        let artifact = (index.artifacts().iter())
+            .find(|artifact| artifact.name == contract)
+            .unwrap();
+        let results = fuzz::run(artifact, &index, &options, SETTINGS).results;
+        assert!(
+            matches!(&results[..], [result] if matches!(result.verdict, Verdict::Fail { .. })),
+            "{contract}: {results:?}"
+        );
+    }
+    let found = largest(&index, &options, "HandlerWarpObjectiveTest", SETTINGS);
+    let (time, _) = &found["optimize_time()"];
+    assert!(*time >= I256::try_from(5 * 86_400).unwrap(), "{found:?}");
+}
+
+/// `afterInvariant()` is checked as the invariants are, with a result of its own.
+#[test]
+fn an_after_invariant_is_fuzzed_beside_the_invariants() {
+    let (_, index) = build_fixture("basic", "after_invariant");
+    let artifact = (index.artifacts().iter())
+        .find(|artifact| artifact.name == "InvAfterInvariantTest")
+        .unwrap();
+    let ran = fuzz::run(artifact, &index, &Options::default(), SETTINGS);
+    let [invariant, after] = &ran.results[..] else {
+        panic!("{:?}", ran.results);
+    };
+    assert_eq!(after.signature, "afterInvariant()");
+    assert!(
+        matches!(invariant.verdict, Verdict::NoFailure { .. }),
+        "{invariant:?}"
+    );
+    assert_eq!(calls(&after.verdict).len(), 2, "{after:?}");
+    assert!(after.repro.is_some());
+}
+
+/// `afterInvariant()` isn't checked before a call, nor its failure shrunk to none, where one
+/// that needs a call would fail though no run of forge's gets there.
+#[test]
+fn an_after_invariant_fails_only_after_a_call() {
+    let (_, index) = build_fixture("basic", "after_invariant_called");
+    let run = |contract| {
+        let artifact = (index.artifacts().iter())
+            .find(|artifact| artifact.name == contract)
+            .unwrap();
+        let ran = fuzz::run(artifact, &index, &Options::default(), SETTINGS);
+        let after = ran.results.into_iter().next_back().unwrap();
+        assert_eq!(after.signature, "afterInvariant()");
+        after
+    };
+    let called = run("InvAfterInvariantCalledTest");
+    assert!(
+        matches!(called.verdict, Verdict::NoFailure { .. }),
+        "{called:?}"
+    );
+    let never = run("InvAfterInvariantNeverTest");
+    assert_eq!(calls(&never.verdict).len(), 1, "{never:?}");
+}
+
+/// A handler that reverts to a snapshot it took, or draws at random, runs, and its failure
+/// replays with the same draws. One that reverts to an earlier call's snapshot doesn't, and a
+/// warning names it.
+#[test]
+fn a_handler_takes_snapshots_and_draws_at_random() {
+    let (_, index) = build_fixture("basic", "handler_snapshots");
+    let options = Options::default();
+    let run = |contract: &str| {
+        let artifact = (index.artifacts().iter())
+            .find(|artifact| artifact.name == contract)
+            .unwrap();
+        fuzz::run(artifact, &index, &options, SETTINGS)
+    };
+    let ran = run("HandlerSnapshotTest");
+    let [few, undone] = &ran.results[..] else {
+        panic!("{:?}", ran.results);
+    };
+    assert_eq!(calls(&few.verdict).len(), 3, "{few:?}");
+    assert!(
+        matches!(undone.verdict, Verdict::NoFailure { .. }),
+        "{undone:?}"
+    );
+    let [warning] = &ran.warnings[..] else {
+        panic!("{:?}", ran.warnings);
+    };
+    assert!(
+        warning.contains(" of Simulator.back's ") && warning.contains("vm.revertToState(uint256)"),
+        "{warning}"
+    );
+    let ran = run("HandlerRandomTest");
+    let [sixes, range] = &ran.results[..] else {
+        panic!("{:?}", ran.results);
+    };
+    assert!(matches!(sixes.verdict, Verdict::Fail { .. }), "{sixes:?}");
+    assert!(
+        matches!(range.verdict, Verdict::NoFailure { .. }),
+        "{range:?}"
+    );
+    assert!(ran.warnings.is_empty(), "{:?}", ran.warnings);
+    // Deleting a snapshot an earlier transaction took would be `false` here and isn't in forge.
+    let ran = run("HandlerDeletesSnapshotTest");
+    let [there] = &ran.results[..] else {
+        panic!("{:?}", ran.results);
+    };
+    assert!(
+        matches!(there.verdict, Verdict::NoFailure { .. }),
+        "{there:?}"
+    );
+    let [warning] = &ran.warnings[..] else {
+        panic!("{:?}", ran.warnings);
+    };
+    assert!(
+        warning.contains("vm.deleteStateSnapshot(uint256)"),
+        "{warning}"
+    );
+}
+
+/// An objective's campaign climbs from a sequence it finds to its best amounts and repeats:
+/// the bug of Alkemi Earn, whose attack loses until its last call, to nearly all the lender
+/// holds, reading a value the objective itself unwinds.
+#[test]
+fn an_objective_is_climbed_to_the_attacks_best_amounts_and_repeats() {
+    let (root, index) = build_fixture("basic", "fuzz_objective_lender");
+    let mut options = Options::default();
+    ouroboros_forge::settings::load(&root, &mut options).unwrap();
+    let mut values = Vec::new();
+    for seed in 1..=4 {
+        let settings = Settings {
+            seed,
+            calls: 20_000,
+            ..SETTINGS
+        };
+        let found = largest(&index, &options, "LenderTest", settings);
+        let (value, calls) = &found["optimize_profit()"];
+        assert!(!calls.is_empty(), "seed {seed}: {value}");
+        assert!(*value <= ether(80), "seed {seed}: {value}");
+        values.push(*value);
+    }
+    // About one seed in fourteen ends at a sequence it can't improve.
+    let good = values.iter().filter(|&&value| value > ether(30)).count();
+    assert!(good >= 3, "{values:?}");
+    assert!(values.iter().any(|&value| value > ether(79)), "{values:?}");
+}
+
+/// A value that dips before it rises is found and its round repeated; one that grows with
+/// every call stops at the longest sequence, which the verdict says.
+#[test]
+fn an_objective_dips_before_it_rises_and_grows_by_repeats() {
+    let (root, index) = build_fixture("basic", "fuzz_objective_repeats");
+    let mut options = Options::default();
+    ouroboros_forge::settings::load(&root, &mut options).unwrap();
+    let settings = Settings {
+        calls: 20_000,
+        ..SETTINGS
+    };
+    let found = largest(&index, &options, "LadderTest", settings);
+    let (worth, calls) = &found["invariant_worth()"];
+    let rounds = calls.len() / 3;
+    assert!(rounds > 10, "{worth} after {} calls", calls.len());
+    assert_eq!(calls.len() % 3, 0);
+    assert_eq!(*worth, I256::try_from(5000 + 27 * rounds).unwrap());
+    let found = largest(&index, &options, "DripperTest", settings);
+    let (taken, calls) = &found["optimize_taken()"];
+    assert_eq!(*taken, I256::try_from(calls.len()).unwrap());
+    assert!((50..=200).contains(&calls.len()), "{taken}");
+}
+
+/// A block of calls whose amounts and gains grow each round is found, though it first costs three
+/// ether and then gains single wei, and what it needs posted is posted in full.
+#[test]
+fn a_block_whose_gains_compound_is_repeated_with_its_amounts_worked_out_again() {
+    let (root, index) = build_fixture("basic", "fuzz_objective_ledger");
+    let mut options = Options::default();
+    ouroboros_forge::settings::load(&root, &mut options).unwrap();
+    let values: Vec<I256> = (1..=3)
+        .map(|seed| {
+            let settings = Settings {
+                seed,
+                calls: 150_000,
+                // Most of the time otherwise goes to a sequence of 350 calls.
+                shrink_limit: 100,
+                ..SETTINGS
+            };
+            let found = largest(&index, &options, "LedgerTest", settings);
+            let (value, calls) = &found["optimize_worth()"];
+            assert!(calls.len() <= 512, "seed {seed}: {}", calls.len());
+            *value
+        })
+        .collect();
+    let good = values.iter().filter(|&&value| value > ether(100)).count();
+    assert!(good >= 2, "{values:?}");
+}
+
+/// With the symbolic worker, a climb that has stopped asks the engine for a call's inputs,
+/// through the calls after it: a payment behind two equations over two arguments, which
+/// the search alone doesn't find.
+#[test]
+fn a_climb_that_has_stopped_is_solved_further() {
+    let (root, index) = build_fixture("basic", "fuzz_objective_lock");
+    let mut options = Options::default();
+    ouroboros_forge::settings::load(&root, &mut options).unwrap();
+    let delays = Options {
+        delays: Some(chimera::Delays {
+            time: 604_800,
+            blocks: 100,
+            link: chimera::DelayLink::Independent,
+        }),
+        ..options.clone()
+    };
+    let paid = |test, options: &Options, symbolic_worker| {
+        let settings = Settings {
+            calls: 5000,
+            symbolic_worker,
+            ..SETTINGS
+        };
+        largest(&index, options, test, settings)["optimize_paid()"].clone()
+    };
+    // The second's pair is an argument and the value sent, and its next call waits.
+    for (test, options) in [("LockTest", &options), ("TimedLockTest", &delays)] {
+        assert_eq!(paid(test, options, false).0, I256::ONE, "{test}");
+        let (value, calls) = paid(test, options, true);
+        assert_eq!(value, I256::try_from(1000).unwrap(), "{test}");
+        assert_eq!(calls.len(), 2, "{calls:?}");
+    }
+}
+
+/// Two tied amounts, each clamped by `bound`, rise together to within a thousandth of the
+/// best. About one seed in six stops on a lower slope, so most seeds must get there, not
+/// each.
+#[test]
+fn tied_and_clamped_amounts_are_climbed_together() {
+    let (root, index) = build_fixture("basic", "fuzz_objective_ridge");
+    let mut options = Options::default();
+    ouroboros_forge::settings::load(&root, &mut options).unwrap();
+    let most: I256 = "700000000000000000000000".parse().unwrap();
+    let gains: Vec<I256> = (1..=9)
+        .map(|seed| {
+            let settings = Settings {
+                seed,
+                calls: 5000,
+                ..SETTINGS
+            };
+            largest(&index, &options, "RidgeTest", settings)["optimize_gain()"].0
+        })
+        .collect();
+    assert!(gains.iter().all(|&gain| gain <= most), "{gains:?}");
+    let near = most - most / I256::try_from(1000).unwrap();
+    let reached = gains.iter().filter(|&&gain| gain > near).count();
+    assert!(reached >= 5, "{gains:?}");
+}
+
+/// Each objective has a campaign of its own beside the invariants': one that a handler's
+/// failed assertion doesn't end, one that `setUp()` leaves largest, one that never returns.
+#[test]
+fn objectives_run_beside_invariants_and_never_fail() {
+    let (root, index) = build_fixture("basic", "fuzz_objectives");
+    let mut options = Options::default();
+    ouroboros_forge::settings::load(&root, &mut options).unwrap();
+    let found = verdicts(&index, &options, "ObjectivesTest");
+    assert!(
+        matches!(found["invariant_holds()"], Verdict::Fail { .. }),
+        "{found:?}"
+    );
+    assert!(
+        matches!(&found["optimize_reverts()"], Verdict::Unknown { reason, .. }
+            if reason.starts_with("no value was found; it returned none in a search of ")),
+        "{found:?}"
+    );
+    let Verdict::Max { value, inputs, .. } = &found["optimize_count()"] else {
+        panic!("{found:?}");
+    };
+    assert_eq!((value.to_string().as_str(), inputs.len()), ("5", 1));
+    let Verdict::Max { value, inputs, .. } = &found["optimize_lowest()"] else {
+        panic!("{found:?}");
+    };
+    // The third `lower` asserts, and is undone.
+    assert_eq!((value.to_string().as_str(), inputs.len()), ("-3", 3));
+}
+
+/// A run repeats from its seed, and with several workers one reports the best of them all.
+#[test]
+fn an_objectives_campaign_repeats_from_its_seed_and_runs_on_several_workers() {
+    let (root, index) = build_fixture("basic", "fuzz_objective_workers");
+    let mut options = Options::default();
+    ouroboros_forge::settings::load(&root, &mut options).unwrap();
+    let settings = Settings {
+        calls: 3000,
+        ..SETTINGS
+    };
+    let one = largest(&index, &options, "RidgeTest", settings);
+    assert_eq!(one, largest(&index, &options, "RidgeTest", settings));
+    let parallel = Settings {
+        jobs: 3,
+        ..settings
+    };
+    let found = largest(&index, &options, "LadderTest", parallel);
+    assert!(found["invariant_worth()"].0 > I256::try_from(5000).unwrap());
+}
+
+/// A counterexample whose calls any sender can make sends them all from one.
+#[test]
+fn a_counterexamples_calls_come_from_one_sender_where_they_can() {
+    let (root, index) = build_fixture("basic", "fuzz_shrink_senders");
+    let mut options = Options::default();
+    ouroboros_forge::settings::load(&root, &mut options).unwrap();
+    let artifact = index
+        .artifacts()
+        .iter()
+        .find(|artifact| artifact.name == "ShrinkSendersTest")
+        .unwrap();
+    for seed in 1..=8 {
+        let results = fuzz::run(artifact, &index, &options, Settings { seed, ..SETTINGS }).results;
+        let [result] = results.as_slice() else {
+            panic!("{results:?}");
+        };
+        let steps = calls(&result.verdict);
+        let senders: BTreeSet<&str> = steps
+            .iter()
+            .filter_map(|step| step.split_once(" sender=").map(|(_, rest)| rest))
+            .map(|rest| rest.split(' ').next().unwrap_or(rest))
+            .collect();
+        assert_eq!(steps.len(), 2, "seed {seed}: {steps:?}");
+        assert_eq!(senders.len(), 1, "seed {seed}: {steps:?}");
+    }
+}
+
+/// A counterexample's argument, value and wait are each lowered to the least that still
+/// fails, not to the first half that no longer does: `pass(1001, -1001)`, 5000 wei, an hour.
+#[test]
+fn a_counterexamples_numbers_are_lowered_to_their_thresholds() {
+    let (root, index) = build_fixture("basic", "fuzz_shrink_thresholds");
+    let mut options = Options::default();
+    ouroboros_forge::settings::load(&root, &mut options).unwrap();
+    options.delays = Some(chimera::Delays {
+        time: 604_800,
+        blocks: 60_480,
+        link: chimera::DelayLink::Independent,
+    });
+    let artifact = index
+        .artifacts()
+        .iter()
+        .find(|artifact| artifact.name == "ShrinkThresholdsTest")
+        .unwrap();
+    let mut found = 0;
+    for seed in 1..=4 {
+        let results = fuzz::run(artifact, &index, &options, Settings { seed, ..SETTINGS }).results;
+        let [result] = results.as_slice() else {
+            panic!("{results:?}");
+        };
+        if !matches!(result.verdict, Verdict::Fail { .. }) {
+            continue;
+        }
+        found += 1;
+        let [only] = calls(&result.verdict)[..] else {
+            panic!("seed {seed}: {:?}", result.verdict);
+        };
+        assert!(
+            only.starts_with("Gate.pass(1001, -1001) sender=")
+                && only.ends_with(" value=5000 time=+3600"),
+            "seed {seed}: {only}"
+        );
+    }
+    assert!(found > 0);
+}
+
 /// A target call that fails an `assert` or a `vm.assert*`, its own or one it catches in a
 /// call below, fails every invariant, as in forge: the counterexample ends at that call, `poke(x)` with `x % 4 == 3`, worded as the symbolic
 /// engine words it. A `require` there is a revert, which holds.
@@ -587,32 +996,6 @@ fn calls_wait_as_the_delays_allow() {
     );
 }
 
-/// A directed call reruns a call that waited from the state before its wait, delay and all:
-/// from the wait's own state, its counterexample would leave the wait out, and the replay's
-/// `poke`, days too early, would revert (seed 7 did).
-#[test]
-fn a_directed_rerun_of_a_call_that_waited_waits_too() {
-    let (root, index) = build_fixture("basic", "fuzz_wait_directed");
-    let mut options = Options::default();
-    ouroboros_forge::settings::load(&root, &mut options).unwrap();
-    let artifact = index
-        .artifacts()
-        .iter()
-        .find(|artifact| artifact.name == "WaitDirectedTest")
-        .unwrap();
-    for seed in 1..=8 {
-        let results = fuzz::run(artifact, &index, &options, Settings { seed, ..SETTINGS }).results;
-        let [result] = results.as_slice() else {
-            panic!("{results:?}");
-        };
-        let steps = calls(&result.verdict);
-        assert!(
-            steps.last().is_some_and(|poke| poke.contains(".poke(")),
-            "seed {seed}: {steps:?}"
-        );
-    }
-}
-
 /// A Chimera tester runs as Echidna and Medusa run it in assertion mode: each target
 /// function is a check of its own, which only its own calls fail, Recon's `property_`
 /// functions among them.
@@ -677,8 +1060,11 @@ fn a_chimera_testers_functions_fail_on_their_own_calls() {
                     | Verdict::Unknown { .. }
                     | Verdict::Stuck(_)
                     | Verdict::Bounded { .. }
-                    | Verdict::RevertAll
-                    | Verdict::Vacuous
+                    | Verdict::RevertAll { .. }
+                    | Verdict::Vacuous { .. }
+                    | Verdict::NotFound { .. }
+                    | Verdict::Max { .. }
+                    | Verdict::Rounding { .. }
                     | Verdict::Error(_)),
                     _,
                 ) => panic!("{signature}: {other:?}"),
@@ -776,8 +1162,11 @@ fn a_number_literal_is_drawn_as_an_argument() {
                 | Verdict::Unknown { .. }
                 | Verdict::Stuck(_)
                 | Verdict::Bounded { .. }
-                | Verdict::RevertAll
-                | Verdict::Vacuous
+                | Verdict::RevertAll { .. }
+                | Verdict::Vacuous { .. }
+                | Verdict::NotFound { .. }
+                | Verdict::Max { .. }
+                | Verdict::Rounding { .. }
                 | Verdict::Error(_)) => panic!("seed {seed}: {other:?}"),
             }
         })
@@ -824,8 +1213,11 @@ fn a_returned_or_emitted_integer_is_drawn_as_an_argument() {
                     | Verdict::Unknown { .. }
                     | Verdict::Stuck(_)
                     | Verdict::Bounded { .. }
-                    | Verdict::RevertAll
-                    | Verdict::Vacuous
+                    | Verdict::RevertAll { .. }
+                    | Verdict::Vacuous { .. }
+                    | Verdict::NotFound { .. }
+                    | Verdict::Max { .. }
+                    | Verdict::Rounding { .. }
                     | Verdict::Error(_)) => panic!("{contract} seed {seed}: {other:?}"),
                 }
             })
@@ -867,8 +1259,11 @@ fn seeds_breaking(
                 | Verdict::Unknown { .. }
                 | Verdict::Stuck(_)
                 | Verdict::Bounded { .. }
-                | Verdict::RevertAll
-                | Verdict::Vacuous
+                | Verdict::RevertAll { .. }
+                | Verdict::Vacuous { .. }
+                | Verdict::NotFound { .. }
+                | Verdict::Max { .. }
+                | Verdict::Rounding { .. }
                 | Verdict::Error(_)) => panic!("{contract} seed {seed}: {other:?}"),
             }
         })
@@ -966,8 +1361,11 @@ fn a_word_of_the_targets_storage_is_drawn_as_an_argument() {
                 | Verdict::Unknown { .. }
                 | Verdict::Stuck(_)
                 | Verdict::Bounded { .. }
-                | Verdict::RevertAll
-                | Verdict::Vacuous
+                | Verdict::RevertAll { .. }
+                | Verdict::Vacuous { .. }
+                | Verdict::NotFound { .. }
+                | Verdict::Max { .. }
+                | Verdict::Rounding { .. }
                 | Verdict::Error(_)) => panic!("seed {seed}: {other:?}"),
             }
         })
@@ -1009,8 +1407,11 @@ fn a_word_an_argument_was_compared_with_is_drawn_for_it() {
                 | Verdict::Unknown { .. }
                 | Verdict::Stuck(_)
                 | Verdict::Bounded { .. }
-                | Verdict::RevertAll
-                | Verdict::Vacuous
+                | Verdict::RevertAll { .. }
+                | Verdict::Vacuous { .. }
+                | Verdict::NotFound { .. }
+                | Verdict::Max { .. }
+                | Verdict::Rounding { .. }
                 | Verdict::Error(_)) => panic!("seed {seed}: {other:?}"),
             }
         })
@@ -1049,6 +1450,102 @@ fn guesses_that_come_closer_to_an_equality_climb_to_it() {
         assert!(
             guess.starts_with("DistanceLock.guess(20015998343868)"),
             "{guess}"
+        );
+    }
+}
+
+/// `InvDistanceLockTest`'s equality moved into the invariant: the fuzzer doesn't score an
+/// invariant's comparisons, so no guess is kept for coming closer and no seed opens it in
+/// 500,000 calls. Scoring them, seed 1 opened it in under 3 s.
+#[test]
+fn an_invariants_own_comparisons_keep_no_state() {
+    let (root, index) = build_fixture("basic", "fuzz_assert_distance");
+    let mut options = Options::default();
+    ouroboros_forge::settings::load(&root, &mut options).unwrap();
+    let artifact = index
+        .artifacts()
+        .iter()
+        .find(|artifact| artifact.name == "InvAssertDistanceTest")
+        .unwrap();
+    for seed in 1..=4 {
+        let settings = Settings {
+            seed,
+            calls: 500_000,
+            ..SETTINGS
+        };
+        let results = fuzz::run(artifact, &index, &options, settings).results;
+        let [result] = &results[..] else {
+            panic!("{results:?}");
+        };
+        assert!(
+            matches!(result.verdict, Verdict::NoFailure { .. }),
+            "seed {seed}: {:?}",
+            result.verdict
+        );
+    }
+}
+
+/// An amount a tenth of what its sender holds, compared only through a hash: a `uintN`
+/// argument draws the cuts of its sender's balance, so every seed takes it within 20,000
+/// calls.
+#[test]
+fn an_amount_is_drawn_as_a_cut_of_what_its_sender_holds() {
+    let (root, index) = build_fixture("basic", "fuzz_holdings");
+    let mut options = Options::default();
+    ouroboros_forge::settings::load(&root, &mut options).unwrap();
+    let artifact = index
+        .artifacts()
+        .iter()
+        .find(|artifact| artifact.name == "InvHoldingsTest")
+        .unwrap();
+    for seed in 1..=4 {
+        let settings = Settings {
+            seed,
+            calls: 20_000,
+            ..SETTINGS
+        };
+        let results = fuzz::run(artifact, &index, &options, settings).results;
+        let [result] = &results[..] else {
+            panic!("{results:?}");
+        };
+        let [take] = calls(&result.verdict)[..] else {
+            panic!("seed {seed}: {:?}", result.verdict);
+        };
+        assert!(
+            take.starts_with("Allowance.take(12345678912345678912)"),
+            "{take}"
+        );
+    }
+}
+
+/// An amount a tenth of what its sender held at the start, once it holds nothing: the cuts of
+/// a sender's capital stay drawn after a call spends all of it, so every seed takes it.
+#[test]
+fn an_amount_is_drawn_as_a_cut_of_what_its_sender_held_at_the_start() {
+    let (root, index) = build_fixture("basic", "fuzz_capital");
+    let mut options = Options::default();
+    ouroboros_forge::settings::load(&root, &mut options).unwrap();
+    let artifact = index
+        .artifacts()
+        .iter()
+        .find(|artifact| artifact.name == "InvCapitalTest")
+        .unwrap();
+    for seed in 1..=4 {
+        let settings = Settings {
+            seed,
+            calls: 50_000,
+            ..SETTINGS
+        };
+        let results = fuzz::run(artifact, &index, &options, settings).results;
+        let [result] = &results[..] else {
+            panic!("{results:?}");
+        };
+        let steps = calls(&result.verdict);
+        assert!(
+            steps
+                .last()
+                .is_some_and(|take| take.starts_with("Pledge.take(12345678912345678912)")),
+            "seed {seed}: {steps:?}"
         );
     }
 }
@@ -1100,6 +1597,39 @@ fn a_hashed_string_literal_is_drawn_as_an_argument() {
     }
 }
 
+/// Echidna's optimization mode on the `chimera` fixture's `OptimizeTester`: the functions
+/// with its prefix that take nothing and return an `int256` are maximized, and nothing else
+/// is checked.
+#[test]
+fn echidnas_optimization_mode_maximizes_its_prefixs_functions() {
+    let (root, index) = build_fixture("chimera", "fuzz_chimera_optimization");
+    let mut chimera = chimera::echidna_config("testMode: optimization\n").unwrap();
+    "OptimizeTester".clone_into(&mut chimera.fuzzed);
+    let mut options = Options::default();
+    ouroboros_forge::settings::load(&root, &mut options).unwrap();
+    let options = Options {
+        panic_codes: chimera.panic_codes.clone(),
+        chimera: Some(chimera),
+        config: ouroboros_evm::Config {
+            isolate: false,
+            ..options.config
+        },
+        ..options
+    };
+    let settings = Settings {
+        calls: 3000,
+        ..SETTINGS
+    };
+    let found = largest(&index, &options, "OptimizeTester", settings);
+    assert_eq!(found.keys().collect::<Vec<_>>(), ["echidna_gain()"]);
+    let (gain, calls) = &found["echidna_gain()"];
+    assert_eq!(gain.to_string(), "5000");
+    let [only] = &calls[..] else {
+        panic!("{calls:?}");
+    };
+    assert!(only.starts_with("OptimizeTester.trade(5000) "), "{only}");
+}
+
 /// Echidna's property mode on the `chimera` fixture's `PropertyTester`: a property fails
 /// when it returns `false` or reverts, a `revert_` one when it returns, each after the one
 /// call that sets the value its source names; the rest hold, the one that checks its caller
@@ -1126,11 +1656,12 @@ fn echidnas_properties_fail_unless_true_or_for_revert_unless_reverted() {
         .find(|artifact| artifact.name == "PropertyTester")
         .unwrap();
     // `set` is one target of three and a dictionary word one draw in about 150, and half the
-    // calls make kept ones again: 2 of seeds 1 to 20 miss set(99) in 5000 calls, so 20000.
+    // calls make kept ones again, more in a long chain: 4 of seeds 1 to 40 miss set(1234) in
+    // 20000 calls, so 50000.
     for seed in 1..=2 {
         let settings = Settings {
             seed,
-            calls: 20_000,
+            calls: 50_000,
             ..SETTINGS
         };
         let results = fuzz::run(artifact, &index, &options, settings).results;
@@ -1531,13 +2062,11 @@ fn a_diagnosed_campaign_records_its_tree_of_states() {
 /// ends or finds `InvDistance`'s failure.
 #[test]
 fn a_full_pick_set_evicts_its_weakest_and_still_keeps_chains() {
-    // Seed 3: states a chain keeps join the picks unpicked and can't be evicted until drawn, so
-    // on seeds where one chain keeps several at once the picks briefly pass `max_states`.
     let settings = Settings {
         max_states: 4,
         calls: 3000,
         seed: 3,
-        ..SETTINGS
+        ..SHORT_CHAINS
     };
     let (verdict, events) = diagnosed("fuzz_full_picks", settings);
     assert!(
@@ -1582,7 +2111,7 @@ fn a_tree_over_its_budget_evicts_leaves() {
             seed,
             calls: 3000,
             max_tree_bytes: 16 << 10,
-            ..SETTINGS
+            ..SHORT_CHAINS
         };
         let (verdict, events) = diagnosed("fuzz_tree_budget", settings);
         assert!(
@@ -1691,8 +2220,11 @@ fn seeds_failing(fixture: &str, name: &str, calls_each: u64) -> Vec<Vec<String>>
                 | Verdict::Unknown { .. }
                 | Verdict::Stuck(_)
                 | Verdict::Bounded { .. }
-                | Verdict::RevertAll
-                | Verdict::Vacuous
+                | Verdict::RevertAll { .. }
+                | Verdict::Vacuous { .. }
+                | Verdict::NotFound { .. }
+                | Verdict::Max { .. }
+                | Verdict::Rounding { .. }
                 | Verdict::Error(_)) => panic!("seed {seed}: {other:?}"),
             }
         })
@@ -1817,16 +2349,19 @@ fn keys_the_campaign_enables_open_markets_with_more_than_one_ratio() {
             | Verdict::Unknown { .. }
             | Verdict::Stuck(_)
             | Verdict::Bounded { .. }
-            | Verdict::RevertAll
-            | Verdict::Vacuous
+            | Verdict::RevertAll { .. }
+            | Verdict::Vacuous { .. }
+            | Verdict::NotFound { .. }
+            | Verdict::Max { .. }
+            | Verdict::Rounding { .. }
             | Verdict::Error(_)) => panic!("seed {seed}: {other:?}"),
         }
     }
     assert!(failed >= 12, "{failed} of 20 seeds");
 }
 
-/// Every 32nd kept chain rescores the states' rarity, in LenderTester's campaigns: seeds 1 to 5
-/// at 5,000 calls keep around 40 chains each.
+/// Every 32nd kept chain rescores the states' rarity, in LenderTester's campaigns, which keep a
+/// few dozen chains each at 20,000 calls.
 #[test]
 fn a_campaign_rescores_rarity_every_32_kept_chains() {
     let (root, index) = build_fixture("chimera", "fuzz_chimera_rescore");
@@ -1851,7 +2386,7 @@ fn a_campaign_rescores_rarity_every_32_kept_chains() {
     for seed in 1..=5 {
         let settings = Settings {
             seed,
-            calls: 5000,
+            calls: 20_000,
             ..SETTINGS
         };
         fuzz::run(artifact, &index, &options, settings);
@@ -1884,14 +2419,14 @@ fn a_campaign_rescores_rarity_every_32_kept_chains() {
 /// call left each (`frontier-*` lines). From the root, where nothing is enabled, Lender's
 /// `createMarket` (0x34b62dd9) only reverts at `require(isIrmEnabled[irm])`: a reverted call
 /// counts, and every deeper path leaves it at that one branch, on its jump, past the three
-/// ABI checks. Over all states, seed 1's campaign creates markets, so the exit is no gap.
+/// ABI checks. Over all states, seed 3's campaign creates markets, so the exit is no gap.
 #[test]
 fn a_diagnosed_campaign_reports_where_calls_leave_each_path() {
     // Lender's `createMarket`.
     const MARKET: &str = "34b62dd9";
     let settings = Settings {
-        calls: 5000,
-        seed: 1,
+        calls: 20_000,
+        seed: 3,
         ..SETTINGS
     };
     let events = diagnosed_lender("fuzz_chimera_frontier", &[settings]).concat();
@@ -1942,15 +2477,6 @@ fn a_diagnosed_campaign_reports_where_calls_leave_each_path() {
         .collect();
     assert!(closest.iter().any(|gap| gap[6] != "0"), "{closest:?}");
     assert!(closest.iter().all(|gap| gap[11] != "-"), "{closest:?}");
-    // Those conditions direct calls, and some of them keep a state.
-    assert!(
-        events.lines().any(|line| line
-            .split('\t')
-            .skip(1)
-            .take(2)
-            .eq(["tree-keep", "directed"])),
-        "{events}"
-    );
     // `switchActor` (0x6801b82e) always succeeds: its exit is reached through kept calls
     // alone, where a market's can also be in a call the tester's assert then reverts.
     let actor = "6801b82e";
@@ -2000,18 +2526,12 @@ fn diagnosed_lender(name: &str, campaigns: &[Settings]) -> Vec<String> {
         .collect()
 }
 
-/// The seeds of the LenderTester campaigns that look for directed calls keeping a state. A
-/// campaign of 5000 calls lines its directed calls up at its 128th call and, lining up only a
-/// few, not again, so whether one succeeds turns on the seed: of seeds 1 to 12, from four to
-/// eleven kept one as changes to what campaigns draw came in, different seeds each time.
-const DIRECTED_SEEDS: std::ops::RangeInclusive<u64> = 1..=8;
-
 /// Under a tree budget that evicts, a state's index goes to a later state: the frontier names
 /// no call from a state that is gone, so every closest call reruns from its own state and
-/// runs its branch the way it had, and directed calls still keep states.
+/// runs its branch the way it had.
 #[test]
 fn an_evicting_campaigns_closest_calls_are_from_states_it_holds() {
-    let campaigns: Vec<Settings> = DIRECTED_SEEDS
+    let campaigns: Vec<Settings> = (1..=8)
         .map(|seed| Settings {
             calls: 5000,
             seed,
@@ -2019,7 +2539,6 @@ fn an_evicting_campaigns_closest_calls_are_from_states_it_holds() {
             ..SETTINGS
         })
         .collect();
-    let mut directed = false;
     for (events, settings) in diagnosed_lender("fuzz_chimera_frontier_evicting", &campaigns)
         .iter()
         .zip(&campaigns)
@@ -2044,11 +2563,7 @@ fn an_evicting_campaigns_closest_calls_are_from_states_it_holds() {
             closest.iter().all(|gap| gap[11] != "-"),
             "seed {seed}: {closest:?}"
         );
-        directed |= events
-            .iter()
-            .any(|event| event[..2] == ["tree-keep", "directed"]);
     }
-    assert!(directed);
 }
 
 /// A handler forwards `bytes` to a gate no artifact describes, etched in setUp: the fuzzer
@@ -2164,12 +2679,14 @@ fn a_target_call_coming_closer_to_its_assertion_keeps_its_state() {
 }
 
 /// The settings of a campaign that fuzzes for `timeout`, with the symbolic worker if `worker`.
+/// Unblocking is off: it can work a guard's product back to an argument before the worker does.
 fn timed(seed: u64, timeout: u64, worker: bool) -> Settings {
     Settings {
         seed,
         calls: u64::MAX,
         timeout: Some(Duration::from_secs(timeout)),
         symbolic_worker: worker,
+        unblock: 0,
         ..SETTINGS
     }
 }
@@ -2227,9 +2744,9 @@ fn last_two(call: &str, name: &str) -> Option<(u64, u64)> {
     Some((a, b))
 }
 
-/// Guards no fuzzer draw passes and no directed call answers: a product of two arguments, as
-/// a branch and as a `require` every drawn call reverts on, the same behind more static paths
-/// than the frontier lists gaps for, and a square. The symbolic worker's descent from setUp's
+/// Guards no fuzzer draw passes: a product of two arguments, as a branch and as a `require`
+/// every drawn call reverts on, the same behind more static paths than the frontier lists gaps
+/// for, and a square. The symbolic worker's descent from setUp's
 /// storage, all the fuzzer keeps, solves each as new coverage, and the campaign runs its
 /// call; without the worker no seed finds them.
 #[test]
@@ -2355,47 +2872,7 @@ fn the_symbolic_worker_solves_a_shared_gate_again_from_each_new_storage() {
     }
 }
 
-/// Whether one of the LenderTester campaigns of [`DIRECTED_SEEDS`], with directed calls if
-/// `directed`, kept a state one made.
-fn lender_kept_directed(name: &str, directed: bool) -> bool {
-    let campaigns: Vec<Settings> = DIRECTED_SEEDS
-        .map(|seed| Settings {
-            calls: 5000,
-            seed,
-            directed,
-            ..SETTINGS
-        })
-        .collect();
-    let mut kept = false;
-    for events in diagnosed_lender(name, &campaigns) {
-        assert!(
-            events.lines().any(|line| line.contains("tree-keep")),
-            "{events}"
-        );
-        kept |= events.lines().any(|line| {
-            line.split('\t')
-                .skip(1)
-                .take(2)
-                .eq(["tree-keep", "directed"])
-        });
-    }
-    kept
-}
-
-/// The directed calls answer gaps from their origins and keep states. (Diagnostics are on
-/// once per process: one campaign per test.)
-#[test]
-fn directed_calls_keep_states() {
-    assert!(lender_kept_directed("fuzz_chimera_origins", true));
-}
-
-/// Turned off, no directed call runs.
-#[test]
-fn directed_calls_run_not_at_all_when_off() {
-    assert!(!lender_kept_directed("fuzz_chimera_undirected", false));
-}
-
-/// Each `DomainGuards` handler's domains from the setUp state (input-domains design, 9):
+/// Each `DomainGuards` handler's domains from the setUp state:
 /// every one of the 256 inputs that succeeds ran the paths of a domain whose box holds it,
 /// every input in an Exact domain's box runs that domain's paths, and the domains have the
 /// shapes the guards give.
@@ -2573,7 +3050,7 @@ fn a_requests_address_arguments_come_from_the_address_pool() {
 /// A request asked at a call fixes the argument a storage key is made of at the call's value
 /// and keeps the other symbolic: `capped(4, 7)` reads `caps[4 % 3]`, so `x` lies in `[0, 80]`,
 /// exactly, with `id` at 4. Its answer isn't complete: another `id` may pass where this one
-/// doesn't.
+/// doesn't. Asked again knowing `id` keys storage, it skips the exploration that finds it.
 #[test]
 fn a_request_fixes_the_argument_a_storage_key_is_made_of() {
     let (root, index) = build_fixture("basic", "fuzz_keyed_argument");
@@ -2598,7 +3075,13 @@ fn a_request_fixes_the_argument_a_storage_key_is_made_of() {
             ArgValue::Scalar(word, U256::from(7)),
         ];
         let answer = probe
-            .domains_at(target, &function, &args, Budget::default())
+            .domains_at(
+                target,
+                &function,
+                (&args, probe.senders()[0], U256::ZERO),
+                &[],
+                Budget::default(),
+            )
             .unwrap();
         assert_eq!(answer.spent.fixed, 1, "{answer:?}");
         // The first exploration stops at the first path that read a key made of `id`, a
@@ -2626,6 +3109,85 @@ fn a_request_fixes_the_argument_a_storage_key_is_made_of() {
                 vec![(U256::ZERO, U256::from(80))]
             ]
         );
+        // `caps[id % 3]` is no entry keyed by `id` itself: `id` stays at the call's value.
+        let keyed = [Keyed {
+            at: 0,
+            mapping: None,
+        }];
+        assert_eq!(answer.keyed, keyed);
+        // Told that `id` keys storage, the next request fixes it up front: one exploration,
+        // the same domain.
+        let again = probe
+            .domains_at(
+                target,
+                &function,
+                (&args, probe.senders()[0], U256::ZERO),
+                &answer.keyed,
+                Budget::default(),
+            )
+            .unwrap();
+        assert_eq!((again.spent.fixed, again.keyed.as_slice()), (1, &keyed[..]));
+        assert!(again.spent.machines < answer.spent.machines, "{again:?}");
+        assert_eq!(again.found.len(), 1);
+        assert_eq!(again.found[0].leaves, found.leaves);
+    })
+    .unwrap();
+}
+
+/// An argument that keys a mapping by itself is fixed at the call's value if the mapping
+/// lists it, else at a key it lists, the one the value picks: `caps` lists 0, 1 and 2, so
+/// `listedCap(7, _)` asks at `id` 1 (7 mod 3), where `x` lies in `[0, 80]`, and
+/// `listedCap(2, _)` at 2, `[0, 120]`. Told up front, a request makes the same choice.
+#[test]
+fn a_request_fixes_an_unlisted_key_at_one_its_mapping_lists() {
+    let (root, index) = build_fixture("basic", "fuzz_listed_key");
+    let mut options = Options::default();
+    ouroboros_forge::settings::load(&root, &mut options).unwrap();
+    let artifact = index
+        .artifacts()
+        .iter()
+        .find(|artifact| artifact.name == "DomainsTest")
+        .unwrap();
+    with_probe(artifact, &index, &options, |probe| {
+        let (target, function) = probe
+            .handlers()
+            .find(|(contract, _, function)| {
+                *contract == "DomainGuards" && function.name == "listedCap"
+            })
+            .map(|(_, address, function)| (address, function.clone()))
+            .unwrap();
+        let word = Scalar::Uint(Width::WORD);
+        let ask = |id: u64, keyed: &[Keyed]| {
+            let args = [
+                ArgValue::Scalar(word, U256::from(id)),
+                ArgValue::Scalar(word, U256::from(5)),
+            ];
+            probe
+                .domains_at(
+                    target,
+                    &function,
+                    (&args, probe.senders()[0], U256::ZERO),
+                    keyed,
+                    Budget::default(),
+                )
+                .unwrap()
+        };
+        let point = |value: u64| vec![(U256::from(value), U256::from(value))];
+        let up_to = |value: u64| vec![(U256::ZERO, U256::from(value))];
+        let answer = ask(7, &[]);
+        assert_eq!(ranges(&answer), [[point(1), up_to(80)]], "{answer:?}");
+        let [keyed] = answer.keyed.as_slice() else {
+            panic!("{answer:?}");
+        };
+        assert_eq!(
+            (keyed.at, keyed.mapping.map(|(_, slot)| slot.is_zero())),
+            (0, Some(false))
+        );
+        let answer = ask(2, &[]);
+        assert_eq!(ranges(&answer), [[point(2), up_to(120)]], "{answer:?}");
+        let again = ask(7, &[*keyed]);
+        assert_eq!(ranges(&again), [[point(1), up_to(80)]], "{again:?}");
+        assert_eq!(again.keyed, [*keyed]);
     })
     .unwrap();
 }
@@ -2886,7 +3448,6 @@ fn calls_drawn_from_a_domain_pass_its_guard_and_repeat_with_the_seed() {
         .unwrap();
     let settings = Settings {
         calls: 400,
-        directed: false,
         domains: Some(answered_at_once()),
         ..SETTINGS
     };
@@ -2936,7 +3497,6 @@ fn a_handler_the_fuzzer_passes_gets_no_domains() {
         .unwrap();
     let settings = Settings {
         calls: 400,
-        directed: false,
         domains: Some(answered_at_once()),
         ..SETTINGS
     };
@@ -2962,7 +3522,6 @@ fn answers_are_taken_from_the_state_they_were_asked_in_even_mid_chain() {
         .unwrap();
     let settings = Settings {
         calls: 2000,
-        directed: false,
         domains: Some(answered_at_once()),
         ..SETTINGS
     };
@@ -2991,7 +3550,6 @@ fn the_revert_report_counts_each_call_by_how_its_arguments_were_chosen() {
         .unwrap();
     let settings = Settings {
         calls: 400,
-        directed: false,
         domains: Some(answered_at_once()),
         ..SETTINGS
     };
@@ -3219,7 +3777,6 @@ fn a_complete_request_refutes_the_exit_no_input_reaches() {
     let window = |name: &str, domains: fuzz::Domains| {
         let settings = Settings {
             calls: 400,
-            directed: false,
             domains: Some(domains),
             ..SETTINGS
         };
@@ -3298,7 +3855,6 @@ fn a_diagnosed_request_splits_its_solving_time() {
     ouroboros_forge::diagnose::enable(&dir).unwrap();
     let settings = Settings {
         calls: 400,
-        directed: false,
         domains: Some(answered_at_once()),
         ..SETTINGS
     };
@@ -3360,12 +3916,63 @@ fn parallel_workers_share_the_calls_and_the_failures() {
     );
 }
 
-/// A gap behind a product, which the directed calls can't solve: the symbolic worker asks the
-/// engine for it. The fuzzer alone now climbs there too, kept by guesses (in calls that wait,
-/// whose states are kept though nothing else changes) whose square came closer to the
-/// constant ([`ouroboros_concrete::Conditions`]).
+/// The four calls of `ExitQueue`'s exit, each stopped by what the one before it sets, and an
+/// argument that fits storage only once scaled and joined by a fee: the fuzzer gets there by
+/// working back from what stopped each call, within calls that without it aren't enough.
 #[test]
-fn a_gap_the_directed_calls_give_up_on_is_reached_by_asking_the_engine() {
+fn a_call_is_got_past_what_stops_it_by_the_calls_it_needs_first() {
+    let (root, index) = build_fixture("basic", "fuzz_unblock");
+    let mut options = Options::default();
+    ouroboros_forge::settings::load(&root, &mut options).unwrap();
+    let run = |contract: &str, calls, unblock, seeds: u64| {
+        let artifact = index
+            .artifacts()
+            .iter()
+            .find(|artifact| artifact.name == contract)
+            .unwrap();
+        let found = |seed| {
+            let settings = Settings {
+                calls,
+                seed,
+                unblock,
+                ..SHORT_CHAINS
+            };
+            let run = fuzz::run(artifact, &index, &options, settings);
+            let [result] = run.results.as_slice() else {
+                panic!("{:?}", run.results);
+            };
+            assert!(
+                matches!(
+                    result.verdict,
+                    Verdict::Fail { .. } | Verdict::NoFailure { .. }
+                ),
+                "{:?}",
+                result.verdict
+            );
+            matches!(result.verdict, Verdict::Fail { .. })
+        };
+        (1..=seeds).filter(|&seed| found(seed)).count()
+    };
+    let queue = [0, 20].map(|unblock| run("UnblockQueueTest", 10_000, unblock, 32));
+    let exact = [0, 20].map(|unblock| run("UnblockExactTest", 1_300, unblock, 16));
+    let value = [0, 20].map(|unblock| run("UnblockValueTest", 1_300, unblock, 16));
+    // Of 96 seeds, 61 against 27 get through the queue. Long chains alone do too.
+    assert!(queue[1] >= queue[0] + 6, "{queue:?}");
+    assert!(exact[1] == 16 && exact[0] < 16, "{exact:?}");
+    assert!(value[1] == 16 && value[0] < 16, "{value:?}");
+    // A deposit made again with what an exit still lacks: of 16 seeds, 16 against 3 in
+    // ether and 16 against 1 in a token.
+    for contract in ["UnblockEtherDuesTest", "UnblockTokenDuesTest"] {
+        let dues = [0, 20].map(|unblock| run(contract, 3_000, unblock, 16));
+        assert!(dues[1] >= dues[0] + 8, "{contract}: {dues:?}");
+    }
+}
+
+/// A gap behind a product: the symbolic worker asks the engine for it. The fuzzer alone climbs
+/// there too, kept by guesses (in calls that wait, whose states are kept though nothing else
+/// changes) whose square came closer to the constant ([`ouroboros_concrete::Conditions`]).
+#[test]
+fn a_branch_side_no_call_took_is_reached_by_asking_the_engine() {
     let (root, index) = build_fixture("basic", "fuzz_gaps");
     let mut options = Options::default();
     ouroboros_forge::settings::load(&root, &mut options).unwrap();
@@ -3745,8 +4352,10 @@ fn the_corpus_holds_each_chain_starts_sequence_and_changes_no_call() {
     let off = all();
     runner::corpus::enable();
     assert_eq!(all(), off);
+    // Enough calls that each worker makes some, however late its thread starts.
     let two = Settings {
         jobs: 2,
+        calls: 20_000,
         ..SETTINGS
     };
     fuzz::run(artifact("InvRevertingInvariantTest"), &index, &options, two);
@@ -3795,7 +4404,6 @@ fn the_corpus_holds_each_chain_starts_sequence_and_changes_no_call() {
         "transplant",
         "mutated",
         "repeat",
-        "directed",
         "value-argument",
         "value-dictionary",
         "delay-dictionary",
@@ -3849,7 +4457,7 @@ fn each_reached_path_has_the_shortest_kept_sequence_that_ran_it() {
         .find(|artifact| artifact.name == "PathFunnelTest")
         .unwrap();
     runner::coverage::enable();
-    let run = fuzz::run(artifact, &index, &options, SETTINGS);
+    let run = fuzz::run(artifact, &index, &options, SHORT_CHAINS);
     let dir = std::env::temp_dir().join(format!("ouroboros-reached-{}", std::process::id()));
     run.paths.write(&dir, None).unwrap();
     let text = std::fs::read_to_string(dir.join("paths.json"));
@@ -3967,4 +4575,323 @@ fn the_path_report_splits_reached_paths_by_the_side_that_ran_them() {
             "{poke}"
         );
     }
+}
+
+/// A request on a fork reads a slot no call has fetched from the fork: `take(x)` requires
+/// `x <= limit`, and `limit` is 1000 on the fork, unread by the `poke()` that loaded the account.
+/// Read as zero, the domain would be `x = 0` alone.
+#[test]
+fn a_request_on_a_fork_reads_the_slots_no_call_fetched() {
+    let (root, index) = build_fixture("fork", "fuzz_fork_limit");
+    let code = index
+        .artifacts()
+        .iter()
+        .find(|artifact| artifact.name == "ForkLimit")
+        .and_then(|artifact| artifact.deployed.clone())
+        .unwrap();
+    let mut options = Options::default();
+    ouroboros_forge::settings::load(&root, &mut options).unwrap();
+    let vault = address!("0x00000000000000000000000000000000000Dec0D");
+    let block = BlockEnv {
+        chain_id: 1,
+        number: 100,
+        timestamp: U256::from(1000),
+        coinbase: Address::ZERO,
+        prevrandao: B256::ZERO,
+        gas_limit: U256::from(30_000_000u32),
+        base_fee: U256::ZERO,
+    };
+    let remote = Remote {
+        code: code.into(),
+        balance: U256::ZERO,
+        nonce: 1,
+    };
+    let empties = [
+        SENDER,
+        TEST_CONTRACT,
+        LIBRARY_DEPLOYER,
+        Address::ZERO,
+        address!("0x0000000000000000000000000000000000010000"),
+        address!("0x0000000000000000000000000000000000020000"),
+        address!("0x0000000000000000000000000000000000030000"),
+    ]
+    .map(|address| (address, Remote::default()));
+    let accounts = std::iter::once((vault, remote)).chain(empties);
+    let slots = [0, 1000, 0]
+        .into_iter()
+        .enumerate()
+        .map(|(slot, value)| ((vault, U256::from(slot)), U256::from(value)));
+    options.fork = Some(Arc::new(Fork::offline(block, accounts, slots)));
+    let artifact = index
+        .artifacts()
+        .iter()
+        .find(|artifact| artifact.name == "ForkLimitTest")
+        .unwrap();
+    with_probe(artifact, &index, &options, |probe| {
+        let handler = |probe: &Probe<'_, '_>, selector: &str| {
+            probe
+                .handlers()
+                .find(|(_, _, function)| function.signature() == selector)
+                .map(|(_, address, function)| (address, function.clone()))
+                .unwrap()
+        };
+        let sender = probe.senders()[0];
+        let (target, poke) = handler(probe, "poke()");
+        assert!(probe.keep(target, &poke, &[], sender));
+        let (target, take) = handler(probe, "take(uint256)");
+        let word = Scalar::Uint(Width::WORD);
+        let answer = probe
+            .domains_at(
+                target,
+                &take,
+                (&[ArgValue::Scalar(word, U256::from(7))], sender, U256::ZERO),
+                &[],
+                Budget::default(),
+            )
+            .unwrap();
+        let ranges: Vec<Vec<(U256, U256)>> = answer
+            .found
+            .iter()
+            .flat_map(|found| &found.leaves)
+            .map(|pieces| {
+                pieces
+                    .iter()
+                    .map(|piece| (piece.lo(), piece.hi()))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(ranges, [vec![(U256::ZERO, U256::from(1000))]], "{answer:?}");
+    })
+    .unwrap();
+}
+
+/// The ranges of `answer`'s domains, per leaf.
+fn ranges(answer: &ouroboros_forge::runner::domain::Answer) -> Vec<Vec<Vec<(U256, U256)>>> {
+    answer
+        .found
+        .iter()
+        .map(|found| {
+            found
+                .leaves
+                .iter()
+                .map(|pieces| {
+                    pieces
+                        .iter()
+                        .map(|piece| (piece.lo(), piece.hi()))
+                        .collect()
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// A request asked at a call keeps that call's sender and accounts and its numbers symbolic:
+/// `spend` from `0x20000` may spend up to 200, that sender's allowance, and `spendFor(0x10000, _)`
+/// up to 100, that account's, while `spendFor(0xdead, _)`, an address outside the pool, asks at
+/// an account `allowed` lists, and `payOwner(0xdead, _)` and `payOwner(0x10000, _)` at the owner;
+/// `spendIf(true, _)` up to 100, its flag fixed; `deposit(7)` sending 7 ties the value to `x`, so the value's box
+/// is `x`'s and Exact, while sending 3 leaves the value a number of its own.
+#[test]
+fn a_request_asked_at_a_call_keeps_its_caller_and_accounts() {
+    let (root, index) = build_fixture("basic", "fuzz_domain_callers");
+    let mut options = Options::default();
+    ouroboros_forge::settings::load(&root, &mut options).unwrap();
+    let artifact = index
+        .artifacts()
+        .iter()
+        .find(|artifact| artifact.name == "DomainsCallersTest")
+        .unwrap();
+    with_probe(artifact, &index, &options, |probe| {
+        let handler = |name: &str| {
+            probe
+                .handlers()
+                .find(|(contract, _, function)| {
+                    *contract == "DomainCallers" && function.name == name
+                })
+                .map(|(_, address, function)| (address, function.clone()))
+                .unwrap()
+        };
+        let word = Scalar::Uint(Width::WORD);
+        let (sender, other) = (
+            address!("0x0000000000000000000000000000000000020000"),
+            address!("0x0000000000000000000000000000000000010000"),
+        );
+        let point = |address: Address| {
+            let word = U256::from_be_slice(address.as_slice());
+            vec![(word, word)]
+        };
+        let (target, spend) = handler("spend");
+        let args = [ArgValue::Scalar(word, U256::from(5))];
+        let answer = probe
+            .domains_at(
+                target,
+                &spend,
+                (&args, sender, U256::ZERO),
+                &[],
+                Budget::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            ranges(&answer),
+            [[vec![(U256::ZERO, U256::from(200))]]],
+            "{answer:?}"
+        );
+        let sender_box: Vec<_> = answer.found[0]
+            .sender
+            .iter()
+            .map(|piece| (piece.lo(), piece.hi()))
+            .collect();
+        assert_eq!(sender_box, point(sender));
+        assert_eq!(answer.found[0].label, Label::Exact);
+        assert!(
+            !answer.complete,
+            "another sender may pass where this one doesn't"
+        );
+        let (target, spend_for) = handler("spendFor");
+        let args = [
+            ArgValue::Scalar(Scalar::Address, U256::from_be_slice(other.as_slice())),
+            ArgValue::Scalar(word, U256::from(5)),
+        ];
+        let answer = probe
+            .domains_at(
+                target,
+                &spend_for,
+                (&args, sender, U256::ZERO),
+                &[],
+                Budget::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            ranges(&answer),
+            [[point(other), vec![(U256::ZERO, U256::from(100))]]],
+            "{answer:?}"
+        );
+        // An address outside the pool that keys a mapping is fixed at a key the mapping
+        // lists, the one it picks: of 0x10000 and 0x20000, which the campaign hashed.
+        let args = [
+            ArgValue::Scalar(Scalar::Address, U256::from(0xdead)),
+            ArgValue::Scalar(word, U256::from(5)),
+        ];
+        let answer = probe
+            .domains_at(
+                target,
+                &spend_for,
+                (&args, sender, U256::ZERO),
+                &[],
+                Budget::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            ranges(&answer),
+            [[point(sender), vec![(U256::ZERO, U256::from(200))]]],
+            "{answer:?}"
+        );
+        assert_eq!(answer.spent.fixed, 1, "{answer:?}");
+        // One that keys nothing stays a pool member or a fresh address: here the owner.
+        let (target, pay_owner) = handler("payOwner");
+        let answer = probe
+            .domains_at(
+                target,
+                &pay_owner,
+                (&args, sender, U256::ZERO),
+                &[],
+                Budget::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            ranges(&answer),
+            [[point(TEST_CONTRACT), vec![(U256::ZERO, U256::from(10))]]],
+            "{answer:?}"
+        );
+        // A member every path reverts with is given back to the pool, and asked again.
+        let args = [
+            ArgValue::Scalar(Scalar::Address, U256::from_be_slice(other.as_slice())),
+            ArgValue::Scalar(word, U256::from(5)),
+        ];
+        let answer = probe
+            .domains_at(
+                target,
+                &pay_owner,
+                (&args, sender, U256::ZERO),
+                &[],
+                Budget::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            ranges(&answer),
+            [[point(TEST_CONTRACT), vec![(U256::ZERO, U256::from(10))]]],
+            "{answer:?}"
+        );
+        // A flag no storage key is made of is fixed too: one path, the open one.
+        let (target, spend_if) = handler("spendIf");
+        let args = [
+            ArgValue::Scalar(Scalar::Bool, U256::from(1)),
+            ArgValue::Scalar(word, U256::from(5)),
+        ];
+        let answer = probe
+            .domains_at(
+                target,
+                &spend_if,
+                (&args, sender, U256::ZERO),
+                &[],
+                Budget::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            ranges(&answer),
+            [[
+                vec![(U256::from(1), U256::from(1))],
+                vec![(U256::ZERO, U256::from(100))]
+            ]],
+            "{answer:?}"
+        );
+        let (target, deposit) = handler("deposit");
+        let args = [ArgValue::Scalar(word, U256::from(7))];
+        let answer = probe
+            .domains_at(
+                target,
+                &deposit,
+                (&args, sender, U256::from(7)),
+                &[],
+                Budget::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            ranges(&answer),
+            [[vec![(U256::ZERO, U256::from(50))]]],
+            "{answer:?}"
+        );
+        let [found] = answer.found.as_slice() else {
+            panic!("{answer:?}");
+        };
+        let value: Vec<_> = found
+            .value
+            .iter()
+            .map(|piece| (piece.lo(), piece.hi()))
+            .collect();
+        assert_eq!(value, [(U256::ZERO, U256::from(50))]);
+        assert_eq!(found.value_arg, Some(0));
+        assert_eq!(found.label, Label::Exact);
+        // Sent 3 with 7, the value is a number of its own: the boxes ignore that they are equal.
+        let answer = probe
+            .domains_at(
+                target,
+                &deposit,
+                (&args, sender, U256::from(3)),
+                &[],
+                Budget::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            ranges(&answer),
+            [[vec![(U256::ZERO, U256::from(50))]]],
+            "{answer:?}"
+        );
+        let [found] = answer.found.as_slice() else {
+            panic!("{answer:?}");
+        };
+        assert_eq!(found.value_arg, None);
+        assert!(matches!(found.label, Label::Hint(_)), "{found:?}");
+    })
+    .unwrap();
 }

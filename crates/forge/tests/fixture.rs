@@ -1,5 +1,5 @@
-//! The runner on a forge project of our own, built with forge's defaults: each test's
-//! verdict is the one its comment in `fixtures/basic/test/Counter.t.sol` gives.
+//! The runner on forge projects of our own, those under `fixtures/`, most of them built with
+//! forge's defaults: each test's verdict is the one its comment in the fixture gives.
 //! Needs `forge` and `bitwuzla` on PATH, for the racing test `cvc5` and `yices-smt2`, and for
 //! the Solar build `solar`.
 
@@ -17,9 +17,11 @@ mod target;
 use evm2_replay as reference;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use alloy_primitives::{Address, U256, address};
 use ouroboros_evm::forge_env::StartBlock;
@@ -48,8 +50,8 @@ fn tmp_dir() -> PathBuf {
     dir
 }
 
-/// Builds fixture `name` into an output directory of `test`'s own, since tests run in
-/// parallel, and indexes it.
+/// Builds fixture `name` into the output directory `test`, and indexes it. Tests run in
+/// parallel: one that names the same directory waits until this one has read what it built.
 fn build(name: &str, test: &str) -> Index {
     build_with(name, test, &[])
 }
@@ -59,6 +61,9 @@ fn build_with(name: &str, test: &str, args: &[&str]) -> Index {
     let root = Path::new(FORGE).join("tests/fixtures").join(name);
     let dir = tmp_dir().join(test);
     let (out, cache) = (dir.join("out"), dir.join("cache"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let lock = File::create(dir.join("lock")).unwrap();
+    lock.lock().unwrap();
     let status = Command::new("forge")
         .args([
             "build",
@@ -254,7 +259,18 @@ fn run_fixture(name: &str, contract: &str) -> Vec<TestResult> {
     run_fixture_with(name, contract, contract, &Options::default())
 }
 
-/// Builds into `dir`, which no other test may share.
+/// For a test of how paths fork: merging joins the diamonds it counts.
+fn run_forking(name: &str, contract: &str) -> Vec<TestResult> {
+    run_fixture_with(name, contract, contract, &forking())
+}
+
+fn forking() -> Options {
+    let mut options = Options::default();
+    options.config.merge_diamonds = false;
+    options
+}
+
+/// Builds into `dir`, as [`build`] does.
 fn run_fixture_with(name: &str, contract: &str, dir: &str, options: &Options) -> Vec<TestResult> {
     let index = build(name, dir);
     let artifact = index
@@ -340,12 +356,15 @@ fn counter_tests_get_the_verdicts_their_comments_give() {
         verdict(&results, "check_assumed_small(uint256)"),
         Verdict::Pass { .. }
     ));
-    for test in [
-        "check_assume_nothing(uint256)",
-        "check_assume_a_zero_hash(uint256)",
-    ] {
-        assert_eq!(verdict(&results, test), &Verdict::Vacuous, "{test}");
-    }
+    assert_eq!(
+        verdict(&results, "check_assume_nothing(uint256)"),
+        &Verdict::Vacuous { limits: Vec::new() }
+    );
+    let zero_hash = verdict(&results, "check_assume_a_zero_hash(uint256)");
+    assert!(
+        matches!(zero_hash, Verdict::Vacuous { limits } if matches!(limits[..], [Limit::Preimage(_)])),
+        "{zero_hash:?}"
+    );
     assert!(matches!(
         verdict(&results, "check_expect_revert()"),
         Verdict::Pass { .. }
@@ -513,6 +532,19 @@ fn a_transformed_guess_opens_the_distance_lock() {
     );
 }
 
+/// The lock's equality moved into the invariant is the same equation for the engine.
+#[test]
+fn a_transformed_guess_fails_the_invariants_own_equality() {
+    let results = run_fixture("basic", "InvAssertDistanceTest");
+    assert_eq!(
+        sequence(verdict(&results, "invariant_unguessed()")),
+        [
+            "DistanceStore.guess(20015998343868)",
+            "then invariant_unguessed()"
+        ]
+    );
+}
+
 /// A symbolic callee may be the test contract, as in forge, where a call to it with these
 /// inputs fails the test.
 #[test]
@@ -576,7 +608,7 @@ fn the_replay_rejects_inputs_that_dont_fail() {
             start: StartBlock::FORGE,
             installs: Vec::new(),
             deployer: Address::ZERO,
-            created: Vec::new(),
+            created: Some(Vec::new()),
             index: &index,
             env: &no_env,
             isolate: true,
@@ -627,7 +659,7 @@ fn the_replay_rejects_an_arbitrary_value_the_path_didnt_generate() {
             start: StartBlock::FORGE,
             installs: Vec::new(),
             deployer: Address::ZERO,
-            created: Vec::new(),
+            created: Some(Vec::new()),
             index: &index,
             env: &no_env,
             isolate: true,
@@ -655,7 +687,7 @@ fn tests_that_cant_pass_get_their_own_verdicts() {
     let results = run_fixture("basic", "VerdictsTest");
     assert_eq!(
         verdict(&results, "check_revert_all(uint256)"),
-        &Verdict::RevertAll
+        &Verdict::RevertAll { limits: Vec::new() }
     );
     let Verdict::Error(reason) = verdict(&results, "check_unsupported(function)") else {
         panic!("a function pointer argument is an error: {results:?}");
@@ -1004,22 +1036,22 @@ fn the_binary_runs_the_projects_evm_version() {
 }
 
 #[test]
-fn an_evm_version_before_berlin_is_an_error() {
+fn an_evm_version_after_osaka_is_an_error() {
     let fixture = Path::new(FORGE).join("tests/fixtures/cancun");
-    let dir = tmp_dir().join("istanbul_binary");
-    build("cancun", "istanbul_binary");
+    let dir = tmp_dir().join("amsterdam_binary");
+    build("cancun", "amsterdam_binary");
     std::fs::copy(fixture.join("foundry.toml"), dir.join("foundry.toml")).unwrap();
     let output = binary()
         .arg("--root")
         .arg(&dir)
         .arg("--no-build")
-        .env("FOUNDRY_EVM_VERSION", "istanbul")
+        .env("FOUNDRY_EVM_VERSION", "amsterdam")
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
-        "evm_version istanbul isn't supported: the oldest supported is berlin\n"
+        "evm_version amsterdam isn't supported: the newest supported is osaka\n"
     );
 }
 
@@ -1114,7 +1146,7 @@ fn the_block_is_forges_default_in_the_engine_and_the_replay() {
         verdict(&results, "check_gas_limit()"),
         Verdict::Pass { .. }
     ));
-    // FAIL, not REPLAY_MISMATCH: evm2's block has the same gas limit.
+    // FAIL, not MISMATCH: evm2's block has the same gas limit.
     assert_eq!(
         verdict(&results, "check_gas_limit_differs(uint256)"),
         &Verdict::Fail {
@@ -1194,7 +1226,7 @@ fn the_replay_tells_svm_calls_the_path_didnt_make_from_unsupported_cheats() {
         start: StartBlock::FORGE,
         installs: Vec::new(),
         deployer: Address::ZERO,
-        created,
+        created: Some(created),
         index: &index,
         env: &no_env,
         isolate: true,
@@ -1221,7 +1253,7 @@ fn the_replay_tells_svm_calls_the_path_didnt_make_from_unsupported_cheats() {
 
 #[test]
 fn loops_are_bounded_per_side_per_loop_head_per_frame() {
-    let results = run_fixture("basic", "LoopsTest");
+    let results = run_forking("basic", "LoopsTest");
     let Verdict::Bounded { paths, limits } = verdict(&results, "check_symbolic_loop(uint256)")
     else {
         panic!("a symbolic loop is cut at the bound: {results:?}");
@@ -1259,7 +1291,7 @@ fn loops_are_bounded_per_side_per_loop_head_per_frame() {
 /// feasible: `a` from 0 to 3, and 4 or more.
 #[test]
 fn a_higher_loop_bound_covers_a_symbolic_branch_in_a_fixed_loop() {
-    let mut options = Options::default();
+    let mut options = forking();
     options.config.loop_bound = Some(4);
     let results = run_fixture_with("basic", "LoopsTest", "loop_bound_4", &options);
     assert!(
@@ -1350,6 +1382,103 @@ fn a_query_the_solver_doesnt_decide_is_unknown_never_pass_or_fail() {
             Verdict::Unknown { .. }
         ),
         "{undecided:?}"
+    );
+}
+
+/// `--panic-error-codes` names the codes that fail every test, as the tag does for one: the
+/// overflow that only ends a path by default fails the test with `0x11` and with `*`, and a
+/// code that isn't a number is an error before any test runs.
+#[test]
+fn the_panic_codes_flag_fails_a_test_on_a_checked_overflow() {
+    let test = [
+        "--contract",
+        "NatspecTest",
+        "--match-test",
+        "^check_overflow_reverts",
+    ];
+    let (code, stdout, stderr) = ouroboros("panic_flag", &test);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert!(stdout.contains("[PASS] check_overflow_reverts"), "{stdout}");
+    for codes in ["0x11", "*"] {
+        let args = [&test[..], &["--panic-error-codes", codes]].concat();
+        let (code, stdout, stderr) = ouroboros("panic_flag", &args);
+        assert_eq!(code, Some(1), "{codes}: {stdout}{stderr}");
+        assert!(
+            stdout.contains("[FAIL] check_overflow_reverts"),
+            "{codes}: {stdout}"
+        );
+    }
+    let args = [&test[..], &["--panic-error-codes", "0x1g"]].concat();
+    let (code, stdout, stderr) = ouroboros("panic_flag", &args);
+    assert_eq!(code, Some(2), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("`0x1g` in `--panic-error-codes 0x1g` isn't a code"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn the_unchecked_wraps_flag_fails_a_test_where_arithmetic_wraps() {
+    let verdicts = |stdout: &str| -> Vec<String> {
+        let mut lines: Vec<String> = (stdout.lines())
+            .filter_map(|line| line.strip_prefix('['))
+            .filter_map(|line| line.split_once('('))
+            .map(|(verdict, _)| verdict.replace("] ", " "))
+            .collect();
+        lines.sort();
+        lines
+    };
+    let test = ["--contract", "WrapsTest"];
+    let (code, stdout, stderr) = ouroboros("unchecked_wraps", &test);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    for (kind, failing) in [
+        (
+            "unsigned",
+            &[
+                "check_concrete_sub",
+                "check_small_signed_mul",
+                "check_unchecked_mul",
+            ][..],
+        ),
+        ("signed", &["check_unchecked_mul"][..]),
+    ] {
+        let args = [&test[..], &["--unchecked-wraps", kind]].concat();
+        let (code, stdout, stderr) = ouroboros("unchecked_wraps", &args);
+        assert_eq!(code, Some(1), "{kind}: {stdout}{stderr}");
+        let mut expected: Vec<String> = [
+            "check_abandoned_merge",
+            "check_caught_revert",
+            "check_checked_mul",
+            "check_compared_difference",
+            "check_concrete_sub",
+            "check_guarded_negated_add",
+            "check_guarded_sub",
+            "check_merged_side",
+            "check_newton_sqrt",
+            "check_small_signed_mul",
+            "check_unchecked_mul",
+        ]
+        .iter()
+        .map(|name| {
+            let verdict = if failing.contains(name) {
+                "FAIL"
+            } else {
+                "PASS"
+            };
+            format!("{verdict} {name}")
+        })
+        .collect();
+        expected.sort();
+        assert_eq!(verdicts(&stdout), expected, "{kind}: {stdout}");
+        assert!(stdout.contains("wraps = Mul at pc "), "{kind}: {stdout}");
+        assert!(!stdout.contains("MISMATCH"), "{kind}: {stdout}");
+    }
+    let args = [&test[..], &["--unchecked-wraps", "both"]].concat();
+    let (code, stdout, stderr) = ouroboros("unchecked_wraps", &args);
+    assert_eq!(code, Some(2), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("is neither unsigned nor signed"),
+        "{stderr}"
     );
 }
 
@@ -1540,7 +1669,7 @@ fn memory_is_capped_where_forges_gas_runs_out() {
     );
     assert_eq!(
         verdict(&results, "check_memory_past_the_gas()"),
-        &Verdict::RevertAll
+        &Verdict::RevertAll { limits: Vec::new() }
     );
 }
 
@@ -1672,7 +1801,7 @@ fn equal_hashes_of_encodings_mean_equal_arrays() {
     assert!(
         matches!(
             verdict(&results, "check_long_concrete_hash(uint256[])"),
-            Verdict::Vacuous
+            Verdict::Vacuous { .. }
         ),
         "{results:?}"
     );
@@ -1945,7 +2074,7 @@ fn the_replay_never_confirms_an_enable_in_a_failed_call() {
         start: StartBlock::FORGE,
         installs: Vec::new(),
         deployer: Address::ZERO,
-        created: vec![storage],
+        created: Some(vec![storage]),
         index: &index,
         env: &no_env,
         isolate: true,
@@ -2026,6 +2155,39 @@ fn signatures_follow_forge_and_the_precompile() {
             verdict(&results, test)
         );
     }
+    let forged = "check_no_signature_is_forged(bytes32,uint8,bytes32,bytes32)";
+    let Verdict::Bounded { limits, .. } = verdict(&results, forged) else {
+        panic!("{results:?}");
+    };
+    assert_eq!(limits, &[Limit::Forgery]);
+    let needs_one = "check_a_call_that_needs_a_signature_reverts(bytes32,uint8,bytes32,bytes32)";
+    let reverts = verdict(&results, needs_one);
+    let limits = vec![Limit::Forgery];
+    assert_eq!(reverts, &Verdict::RevertAll { limits });
+    let (label, detail) = runner::show(reverts);
+    assert_eq!(label, "REVERT_ALL");
+    assert_eq!(
+        detail,
+        "every path reverted; assumed no signature of an address that signed nothing in the run"
+    );
+    let assumes_one = "check_an_assumed_signature_checks_nothing(bytes32,uint8,bytes32,bytes32)";
+    let vacuous = verdict(&results, assumes_one);
+    let limits = vec![Limit::Forgery];
+    assert_eq!(vacuous, &Verdict::Vacuous { limits });
+    let (label, detail) = runner::show(vacuous);
+    assert_eq!(label, "VACUOUS");
+    assert_eq!(
+        detail,
+        "no input reaches the end of any path; assumed no signature of an address that signed nothing in the run"
+    );
+    let unchecked = "check_a_signature_nobody_checked_can_be_used(uint8,bytes32,bytes32)";
+    assert!(
+        !matches!(
+            verdict(&results, unchecked),
+            Verdict::Pass { .. } | Verdict::Bounded { .. }
+        ),
+        "{results:?}"
+    );
     let fails = |test: &str| {
         let Verdict::Fail { counterexample } = verdict(&results, test) else {
             panic!("{test} fails, confirmed by evm2: {results:?}");
@@ -2047,6 +2209,12 @@ fn signatures_follow_forge_and_the_precompile() {
     assert!(key >= ouroboros_expr::crypto::SECP256K1_ORDER, "{key}");
     fails("check_flipping_v_by_xor_fails(uint256,bytes32)");
     fails("check_some_signature_is_invalid(bytes32,uint256,bytes32,bytes32)");
+    fails("check_a_signature_can_be_used_again(bytes32,bytes32,uint8,bytes32,bytes32)");
+    let again = verdict(
+        &results,
+        "check_a_concrete_signature_can_be_used_again(uint8,bytes32,bytes32)",
+    );
+    assert!(!matches!(again, Verdict::Pass { .. }), "{again:?}");
 }
 
 #[test]
@@ -2154,7 +2322,7 @@ fn the_replay_rejects_random_values_forge_cant_draw() {
                 start: StartBlock::FORGE,
                 installs: Vec::new(),
                 deployer: Address::ZERO,
-                created: vec![replay::Created::Word(value)],
+                created: Some(vec![replay::Created::Word(value)]),
                 index: &index,
                 env: &no_env,
                 isolate: true,
@@ -3314,10 +3482,13 @@ fn invariants_follow_forge() {
             | Verdict::ReplayMismatch { .. }
             | Verdict::Unknown { .. }
             | Verdict::Stuck(_)
-            | Verdict::RevertAll
-            | Verdict::Vacuous
+            | Verdict::RevertAll { .. }
+            | Verdict::Vacuous { .. }
+            | Verdict::Max { .. }
+            | Verdict::Rounding { .. }
             | Verdict::Error(_)
-            | Verdict::NoFailure { .. } => panic!("{contract} {signature}: {verdict:?}"),
+            | Verdict::NoFailure { .. }
+            | Verdict::NotFound { .. } => panic!("{contract} {signature}: {verdict:?}"),
         };
         (limits, states.to_vec())
     };
@@ -3547,7 +3718,12 @@ fn invariants_follow_forge() {
             "InvAlwaysRevertingInvariantTest",
             "invariant_always_reverts()"
         ),
-        (&Verdict::RevertAll, &[1, 1, 1][..])
+        (
+            &Verdict::RevertAll {
+                limits: vec![Limit::Depth(2)]
+            },
+            &[1, 1, 1][..]
+        )
     );
     assert_eq!(
         reverted_on(
@@ -4033,7 +4209,7 @@ fn calls_take_inputs_and_outputs_of_symbolic_size() {
 
 #[test]
 fn recursion_through_calls_counts_toward_the_loop_bound() {
-    let results = run_fixture("basic", "RecursionTest");
+    let results = run_forking("basic", "RecursionTest");
     let test = "check_symbolic_recursion_is_bounded(uint256)";
     assert!(
         matches!(
@@ -4060,7 +4236,7 @@ fn recursion_through_calls_counts_toward_the_loop_bound() {
 
 #[test]
 fn the_width_caps_the_paths_followed_only_when_given() {
-    let results = run_fixture("basic", "WidthTest");
+    let results = run_forking("basic", "WidthTest");
     let test = "check_every_path_without_a_width(uint256)";
     assert!(
         matches!(verdict(&results, test), Verdict::Pass { paths: 16_384, .. }),
@@ -4122,7 +4298,11 @@ fn create2_deploys_at_symbolic_addresses() {
         "check_the_same_create_twice(uint256,bytes32)",
         "check_equal_arguments_swapped(uint256,uint256,bytes32)",
     ] {
-        assert_eq!(verdict(&results, test), &Verdict::RevertAll, "{test}");
+        assert_eq!(
+            verdict(&results, test),
+            &Verdict::RevertAll { limits: Vec::new() },
+            "{test}"
+        );
     }
     let Verdict::Fail { counterexample } = verdict(&results, "check_a_salt_fails(bytes32)") else {
         panic!("{results:?}");
@@ -4194,8 +4374,6 @@ fn create2_deploys_at_symbolic_addresses() {
     );
 }
 
-/// Options whose solver has `workers`, and a time limit far above any fixture's queries,
-/// so that no answer depends on how busy the machine is.
 /// Aborts the test binary if the test that holds it runs past `seconds`: a waiting loop
 /// that never ends then fails the run at once instead of hanging it.
 struct Watchdog(Option<std::sync::mpsc::Sender<()>>);
@@ -4204,7 +4382,7 @@ impl Watchdog {
     fn new(seconds: u64) -> Self {
         let (done, wait) = std::sync::mpsc::channel::<()>();
         std::thread::spawn(move || {
-            if wait.recv_timeout(std::time::Duration::from_secs(seconds))
+            if wait.recv_timeout(Duration::from_secs(seconds))
                 == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
             {
                 #[expect(clippy::print_stderr, reason = "abort says nothing about why")]
@@ -4225,6 +4403,8 @@ impl Drop for Watchdog {
     }
 }
 
+/// Options whose solver has `threads` workers, and a time limit far above any fixture's queries,
+/// so that no answer depends on how busy the machine is.
 fn with_threads(threads: usize) -> Options {
     Options {
         solver: ouroboros_smt::Solver::default()
@@ -4254,28 +4434,33 @@ fn solving_ahead_changes_no_result() {
         // A refinement's query pins values from the model before it, so nothing could
         // have prefetched it: compared on a solver of its own, outside the lookups below.
         // UserProxyIdTest's CREATE2 address is refined the same way, OdosTest's
-        // precompile outputs, and PreimageTest's truncated hash. HashSizeTest's sizes ask
+        // precompile outputs, PreimageTest's truncated hash, and SignaturesTest's signatures
+        // used again. HashSizeTest's sizes ask
         // for a model of the path when they split, which nothing prefetches either.
         // SymbolicCreatorTest's sender may be forge's library deployer, an account with a
         // balance, and the address it creates at is refined too. StorageAliasTest's
-        // counterexamples pin real Keccak values at the model's hash inputs.
+        // counterexamples pin real Keccak values at the model's hash inputs. An optimize
+        // test's bisection asks for a value above the last model's.
         if artifact.name.ends_with("RefineTest")
+            || artifact.name.starts_with("OptimizeTest")
             || artifact.name == "StorageAliasTest"
             || artifact.name == "UserProxyIdTest"
             || artifact.name == "SymbolicCreatorTest"
             || artifact.name == "OdosTest"
             || artifact.name == "PreimageTest"
+            || artifact.name == "SignaturesTest"
             || artifact.name == "HashSizeTest"
         {
             assert_eq!(run(&with_threads(3)), run(&serial), "{}", artifact.name);
             continue;
         }
         assert_eq!(run(&ahead), run(&serial), "{}", artifact.name);
+        // Every query the judging asked about was one prefetched by the same builder: a miss
+        // would mean the two built different text, which loses the speedup but no result.
+        let lookups = ahead.solver.lookups();
+        assert_eq!(lookups.missed, 0, "{}: {lookups:?}", artifact.name);
     }
-    // Every query the judging asked about was one prefetched by the same builder: a miss
-    // would mean the two built different text, which loses the speedup but no result.
     let lookups = ahead.solver.lookups();
-    assert_eq!(lookups.missed, 0, "{lookups:?}");
     assert!(lookups.answered > 0, "{lookups:?}");
 }
 
@@ -4751,6 +4936,16 @@ fn fuzz_cli(name: &str, dir: &str, args: &[&str]) -> (Option<i32>, String, Strin
     )
 }
 
+/// A contract whose only tests are objectives is fuzzed.
+#[test]
+fn fuzz_maximizes_the_objective_of_a_contract_that_has_no_invariant() {
+    let args = "--contract RidgeTest --calls 300 --seed 1";
+    let args: Vec<&str> = args.split(' ').collect();
+    let (code, stdout, stderr) = fuzz_cli("basic", "fuzz_cli_objective", &args);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert!(stdout.contains("[MAX] optimize_gain()"), "{stdout}{stderr}");
+}
+
 #[test]
 fn fuzz_prints_a_failures_calls_and_a_holding_invariants_calls_and_seed() {
     let deep = ["--calls", "300", "--seed", "7", "--contract", "InvDeepTest"];
@@ -4900,6 +5095,11 @@ fn fuzz_refuses_what_it_cant_run() {
             "0",
             "error: invalid value '0' for '--max-states <N>': isn't a count above 0",
         ),
+        (
+            "--unblock",
+            "101",
+            "error: invalid value '101' for '--unblock <P>': isn't a percentage from 0 to 100",
+        ),
     ] {
         let output = binary().args(["fuzz", flag, value]).output().unwrap();
         assert_eq!(output.status.code(), Some(2), "{flag}");
@@ -5034,8 +5234,9 @@ fn fuzz_runs_a_chimera_tester_in_property_mode_and_forge_fails_its_repros() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
-/// A repro sends each call from its sender with `vm.startPrank`, so a handler that pranks
-/// itself still runs in forge, which refuses `vm.startPrank` under a single `vm.prank`.
+/// A repro sends each call from its sender under the kind of prank its handler makes, so one
+/// that calls `vm.startPrank` and one that calls `vm.prank` both run in forge, which refuses
+/// either under the other.
 #[test]
 fn forge_replays_a_repro_whose_handler_pranks() {
     let fixture = Path::new(FORGE).join("tests/fixtures/chimera");
@@ -5093,6 +5294,300 @@ fn forge_replays_a_repro_whose_handler_pranks() {
         "{stdout}"
     );
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A repro runs the tester's own bytecode at its own address, created in the first block, so a
+/// tester that depends on its bytecode, its deployment's time and its deployer fails in forge
+/// as it does here. One with an `invariant` function that takes arguments, which forge refuses
+/// in a test contract, has a repro that runs too.
+#[test]
+fn forge_replays_a_repro_of_a_tester_that_depends_on_its_deployment() {
+    let fixture = Path::new(FORGE).join("tests/fixtures/chimera");
+    let root = tmp_dir().join("fuzz_cli_chimera_deployment_repro");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::copy(fixture.join("foundry.toml"), root.join("foundry.toml")).unwrap();
+    std::fs::write(
+        root.join("src/DeployedTester.sol"),
+        "// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.13;
+
+contract Child {}
+
+contract DeployedTester {
+    uint256 internal immutable deployedAt = block.timestamp;
+    address internal immutable deployer = msg.sender;
+    Child internal immutable child = new Child();
+
+    function check(uint8 seen) public view {
+        assert(
+            seen != uint8(uint256(address(this).codehash)) || deployedAt != 1524785992
+                || deployer != 0x1804c8AB1F12E6bbf3894d4083f33e07309d1f38
+                || address(child) != 0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f
+        );
+    }
+
+    function invariant_takes(uint256 value) public pure {
+        assert(value < 1000);
+    }
+}
+",
+    )
+    .unwrap();
+    std::fs::write(root.join("echidna.yaml"), "testMode: assertion\n").unwrap();
+    let output = binary()
+        .arg("fuzz")
+        .args([
+            "--no-status",
+            "--calls",
+            "20000",
+            "--seed",
+            "1",
+            "--contract",
+            "DeployedTester",
+        ])
+        .arg("--root")
+        .arg(&root)
+        .arg("--repro")
+        .arg(root.join("test/repro"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    for line in ["[FAIL] check(uint8)", "[FAIL] invariant_takes(uint256)"] {
+        assert!(stdout.contains(line), "{line}: {stdout}");
+    }
+    let output = Command::new("forge")
+        .args(["test", "--match-path", "test/repro/*"])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in [
+        "[FAIL: call 0 fails] test_check()",
+        "[FAIL: call 0 fails] test_invariant_takes()",
+    ] {
+        assert!(stdout.contains(line), "{line}: {stdout}");
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A tester's call that sets ds-test's flag, or clears it by a revert to a snapshot, fails its
+/// own function alone: the functions called after it set nothing.
+#[test]
+fn a_testers_ds_test_failure_is_its_functions_alone() {
+    let fixture = Path::new(FORGE).join("tests/fixtures/chimera");
+    let root = tmp_dir().join("fuzz_cli_chimera_ds_test");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::copy(fixture.join("foundry.toml"), root.join("foundry.toml")).unwrap();
+    std::fs::write(
+        root.join("src/FlagTester.sol"),
+        "// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.13;
+
+interface Vm {
+    function store(address account, bytes32 slot, bytes32 value) external;
+    function snapshotState() external returns (uint256);
+    function revertToState(uint256 id) external returns (bool);
+}
+
+contract FlagTester {
+    Vm internal constant vm = Vm(address(uint160(uint256(keccak256(\"hevm cheat code\")))));
+    uint256 public calls;
+
+    function fail() internal {
+        vm.store(address(vm), bytes32(\"failed\"), bytes32(uint256(1)));
+    }
+
+    function flags() external {
+        calls++;
+        fail();
+    }
+
+    function flags_and_reverts() external {
+        uint256 id = vm.snapshotState();
+        fail();
+        vm.revertToState(id);
+    }
+
+    function innocent(uint256 to) external {
+        calls = to;
+    }
+
+    function invariant_innocent() external pure {}
+
+    uint256 internal level;
+
+    function sets(uint256 to) external {
+        level = to;
+        if (to == 0) fail();
+    }
+
+    function reads() external {
+        if (level > 1000) fail();
+    }
+}
+",
+    )
+    .unwrap();
+    std::fs::write(root.join("echidna.yaml"), "testMode: assertion\n").unwrap();
+    let output = binary()
+        .arg("fuzz")
+        .args(["--no-status", "--calls", "2000", "--seed", "1"])
+        .args(["--contract", "FlagTester"])
+        .arg("--root")
+        .arg(&root)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in [
+        "[FAIL] flags()",
+        "[FAIL] flags_and_reverts()",
+        "[NO_FAILURE] innocent(uint256)",
+        "[NO_FAILURE] invariant_innocent()",
+    ] {
+        assert!(stdout.contains(line), "{line}: {stdout}");
+    }
+    // `sets(0)` is simpler, but then the flag is its own.
+    let (_, reads) = stdout.split_once("[FAIL] reads()").unwrap();
+    let first = reads.lines().find(|line| line.contains("1) ")).unwrap();
+    assert!(first.contains("FlagTester.sets(1001)"), "{stdout}");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// The repro of an objective's largest value fails in forge while the objective returns that much,
+/// called by the sender the campaign called it from.
+#[test]
+fn forge_replays_a_repro_of_an_objectives_largest_value() {
+    let fixture = Path::new(FORGE).join("tests/fixtures/chimera");
+    let root = tmp_dir().join("fuzz_cli_chimera_objective_repro");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    for file in ["foundry.toml", "src/OptimizeTester.sol"] {
+        std::fs::copy(fixture.join(file), root.join(file)).unwrap();
+    }
+    std::fs::write(
+        root.join("echidna.yaml"),
+        "testMode: optimization\nprefix: echidna_\n",
+    )
+    .unwrap();
+    let args = "--contract OptimizeTester --no-status --calls 5000 --seed 1";
+    let output = binary()
+        .arg("fuzz")
+        .args(args.split(' '))
+        .arg("--root")
+        .arg(&root)
+        .arg("--repro")
+        .arg(root.join("test/repro"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("[MAX] echidna_gain()"), "{output:?}");
+    let output = Command::new("forge")
+        .args(["test", "--match-path", "test/repro/*"])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("[FAIL: echidna_gain returns 5000 or more] test_echidna_gain()"),
+        "{stdout}"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A source with Windows line ends, which forge compiles with Unix ones, is the text the
+/// build compiled, so its project runs.
+#[test]
+fn fuzz_runs_a_project_with_windows_line_ends() {
+    let fixture = Path::new(FORGE).join("tests/fixtures/chimera");
+    let root = tmp_dir().join("fuzz_cli_chimera_windows");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::copy(fixture.join("foundry.toml"), root.join("foundry.toml")).unwrap();
+    let source = std::fs::read_to_string(fixture.join("src/PropertyTester.sol")).unwrap();
+    assert!(!source.contains('\r'), "the fixture has Unix line ends");
+    std::fs::write(
+        root.join("src/PropertyTester.sol"),
+        source.replace('\n', "\r\n"),
+    )
+    .unwrap();
+    std::fs::write(root.join("echidna.yaml"), "testMode: property\n").unwrap();
+    let output = fuzz_briefly(&root, "PropertyTester");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(stdout.contains("[FAIL] echidna_not_1234()"), "{stdout}");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A `deployContracts` name two contracts have is an error that says so, not a tester
+/// deployed without the contract.
+#[test]
+fn fuzz_says_which_deploy_contracts_name_is_ambiguous() {
+    let fixture = Path::new(FORGE).join("tests/fixtures/chimera");
+    let root = tmp_dir().join("fuzz_cli_chimera_ambiguous");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::copy(fixture.join("foundry.toml"), root.join("foundry.toml")).unwrap();
+    let library = "pragma solidity ^0.8.13;
+
+library Twice {
+    function two() external pure returns (uint256) {
+        return 2;
+    }
+}
+";
+    for file in ["One.sol", "Two.sol"] {
+        std::fs::write(root.join("src").join(file), library).unwrap();
+    }
+    std::fs::write(
+        root.join("src/AmbiguousTester.sol"),
+        "pragma solidity ^0.8.13;
+
+import {Twice} from \"./One.sol\";
+import {Twice as Other} from \"./Two.sol\";
+
+contract AmbiguousTester {
+    function check(uint256 x) public pure {
+        assert(x != Twice.two() + Other.two());
+    }
+}
+",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("echidna.yaml"),
+        "testMode: assertion
+cryticArgs: [\"--compile-libraries=(Twice,0x1000)\"]
+deployContracts: [[\"0x1000\", \"Twice\"]]
+",
+    )
+    .unwrap();
+    let output = fuzz_briefly(&root, "AmbiguousTester");
+    let shown = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.status.success(), "{shown}");
+    assert!(
+        shown.contains("`deployContracts`: `Twice` names more than one contract"),
+        "{shown}"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// `ouroboros fuzz` on `contract` of the project at `root`, for a few thousand calls.
+fn fuzz_briefly(root: &Path, contract: &str) -> std::process::Output {
+    binary()
+        .arg("fuzz")
+        .args(["--no-status", "--calls", "5000", "--seed", "1"])
+        .args(["--contract", contract])
+        .arg("--root")
+        .arg(root)
+        .output()
+        .unwrap()
 }
 
 /// Echidna's `--compile-autolink`: crytic-compile places each library a contract needs from
@@ -5446,8 +5941,8 @@ fn diagnose_writes_no_query_files_once_a_test_reads_the_environment() {
     assert_eq!(code, Some(0), "{stdout}{stderr}");
     assert!(
         stderr.contains(
-            "--diagnose wrote no state or branch files once the tests read the environment \
-             variables OUROBOROS_TEST_FAKE_KEY"
+            "--diagnose wrote no state, branch or query files, and no events that name slots or \
+             values, once the tests read the environment variables OUROBOROS_TEST_FAKE_KEY"
         ),
         "{stderr}"
     );
@@ -5463,15 +5958,43 @@ fn diagnose_writes_no_query_files_once_a_test_reads_the_environment() {
             }
         }
     }
-    // The search still left events, but no file the value could be in.
+    // The search still left events, but no file or event the value could be in.
     assert_eq!(files, [record.join("events.tsv")]);
     let events = std::fs::read_to_string(record.join("events.tsv")).unwrap();
-    for kind in ["\tstate\t", "\tbranch\t"] {
+    for kind in ["\tstate\t", "\tprefetch\t"] {
         assert!(events.lines().any(|line| line.contains(kind)), "{events}");
     }
     for shown in [value.to_string(), format!("{value:x}")] {
         assert!(!events.contains(&shown));
         assert!(!stdout.contains(&shown) && !stderr.contains(&shown));
+    }
+}
+
+/// A value can also name the artifact a path is stuck on, or be the address of code that forks,
+/// which `call` and `branch` events would show.
+#[test]
+fn diagnose_names_no_artifact_or_account_the_environment_gave() {
+    let value: u128 = 0x5eed_c0de_7a1e_5eed_c0de_7a1e_5eed_c0de;
+    let record = tmp_dir().join("diagnose_env_names_record");
+    if record.exists() {
+        std::fs::remove_dir_all(&record).unwrap();
+    }
+    let (code, stdout, stderr) = ouroboros_with_env(
+        "diagnose_env_names_cli",
+        &[
+            "--contract",
+            "DiagnoseEnvNamesTest",
+            "--diagnose",
+            record.to_str().unwrap(),
+        ],
+        &[("OUROBOROS_TEST_FAKE_KEY", &value.to_string())],
+    );
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(stdout.contains("MissingArtifact"), "{stdout}{stderr}");
+    let events = std::fs::read_to_string(record.join("events.tsv")).unwrap();
+    assert!(events.contains("\tstate\t"), "{events}");
+    for shown in [value.to_string(), format!("{value:x}")] {
+        assert!(!events.to_lowercase().contains(&shown), "{events}");
     }
 }
 
@@ -6337,7 +6860,13 @@ fn an_invariant_counts_the_states_it_assumes_away() {
     );
     assert_eq!((required.assumed_away_on, required.reverted_on), (0, 1));
     let nothing = result("invariant_nothing()");
-    assert_eq!(nothing.verdict, Verdict::Vacuous, "{nothing:?}");
+    assert_eq!(
+        nothing.verdict,
+        Verdict::Vacuous {
+            limits: vec![Limit::Depth(1)]
+        },
+        "{nothing:?}"
+    );
     assert_eq!(nothing.assumed_away_on, 2);
 }
 
@@ -6501,6 +7030,207 @@ fn a_store_at_a_symbolic_address_splits_on_the_accounts() {
 }
 
 #[test]
+fn a_symbolic_call_never_reenters_the_tests() {
+    let results = run_fixture("basic", "HarnessReentryTest");
+    assert!(
+        matches!(
+            verdict(&results, "check_a_symbolic_call_skips_the_tests(bytes4)"),
+            Verdict::Bounded { limits, .. }
+                if matches!(limits.as_slice(), [Limit::HarnessReentry(_)])
+        ),
+        "{results:?}"
+    );
+    let Verdict::Fail { counterexample } =
+        verdict(&results, "check_a_symbolic_call_reaches_a_callback(bytes4)")
+    else {
+        panic!("{results:?}");
+    };
+    assert!(!counterexample.is_empty(), "{counterexample:?}");
+    assert!(
+        matches!(
+            verdict(
+                &results,
+                "check_a_symbolic_call_reaches_another_contracts_test_name(bytes4)"
+            ),
+            Verdict::Fail { .. }
+        ),
+        "{results:?}"
+    );
+    assert!(
+        matches!(
+            verdict(&results, "check_a_call_to_this_runs_the_test()"),
+            Verdict::Fail { .. }
+        ),
+        "{results:?}"
+    );
+    // The only path re-enters, and is cut: bounded, not vacuous.
+    assert!(
+        matches!(
+            verdict(&results, "check_a_call_that_must_reenter_is_cut()"),
+            Verdict::Bounded { paths: 0, limits }
+                if matches!(limits.as_slice(), [Limit::HarnessReentry(_)])
+        ),
+        "{results:?}"
+    );
+}
+
+#[test]
+fn an_invariant_target_cannot_reenter_the_tests() {
+    let results = run_fixture("basic", "HarnessReentryInvariantTest");
+    let Verdict::Bounded { limits, .. } = verdict(&results, "invariant_holds()") else {
+        panic!("{results:?}");
+    };
+    assert!(
+        limits
+            .iter()
+            .any(|limit| matches!(limit, Limit::HarnessReentry(_))),
+        "{limits:?}"
+    );
+}
+
+#[test]
+fn a_guess_left_for_last_takes_turns_with_a_search_that_goes_on() {
+    let mut options = Options::default();
+    options.config.path_limit = 4096;
+    options.config.loop_bound = None;
+    let results = run_fixture_with("basic", "LateGuessTest", "LateGuessTest", &options);
+    for test in [
+        "check_smuggled_bytes_are_reached()",
+        "check_another_value_of_a_large_operand(uint256,uint256)",
+    ] {
+        assert!(
+            matches!(verdict(&results, test), Verdict::Fail { .. }),
+            "{test}: {:?}",
+            verdict(&results, test)
+        );
+    }
+}
+
+#[test]
+fn a_function_whose_paths_go_on_leaves_the_others_their_turns() {
+    let mut options = Options::default();
+    options.config.path_limit = 8192;
+    options.config.loop_bound = None;
+    let contract = "FairFunctionsTest";
+    let results = run_fixture_with("basic", contract, contract, &options);
+    for test in [
+        "check_no_function_breaks_it()",
+        "check_no_raw_call_breaks_it()",
+    ] {
+        assert!(
+            matches!(verdict(&results, test), Verdict::Fail { .. }),
+            "{test}: {results:?}"
+        );
+    }
+}
+
+#[test]
+fn a_callee_has_no_more_gas_than_its_call_names() {
+    let results = run_fixture("basic", "NamedGasTest");
+    for (test, passes) in [
+        ("check_a_direct_transfer_leaves_little(uint64)", true),
+        ("check_a_transfer_leaves_little(uint64)", true),
+        ("check_a_symbolic_amount_bounds(uint32)", true),
+        ("check_the_least_gas_named_bounds()", true),
+        ("check_a_constructor_has_no_more()", true),
+        ("check_the_stipend_is_left(uint64)", false),
+        ("check_a_call_leaves_more(uint64)", false),
+        ("check_named_gas_is_not_all(uint64)", false),
+    ] {
+        let verdict = verdict(&results, test);
+        let expected = if passes {
+            matches!(verdict, Verdict::Pass { .. } | Verdict::Bounded { .. })
+        } else {
+            matches!(verdict, Verdict::Fail { .. })
+        };
+        assert!(expected, "{test}: {results:?}");
+    }
+}
+
+#[test]
+fn a_function_does_not_wait_for_what_other_contracts_calldata_took() {
+    let mut options = Options::default();
+    options.config.hunt = Some(300);
+    options.config.loop_bound = None;
+    let contract = "NarrowAfterWideTest";
+    let results = run_fixture_with("basic", contract, contract, &options);
+    let found = verdict(&results, "check_a_small_function_comes_early(uint256)");
+    assert!(matches!(found, Verdict::Fail { .. }), "{results:?}");
+}
+
+#[test]
+fn a_later_calls_functions_have_their_turns_too() {
+    let mut options = Options {
+        early_exit: true,
+        invariant_depth: 2,
+        ..Options::default()
+    };
+    options.config.path_limit = 8192;
+    options.config.loop_bound = None;
+    let contract = "FairSecondCallTest";
+    let results = run_fixture_with("basic", contract, contract, &options);
+    let found = verdict(&results, "invariant_not_broken()");
+    assert!(matches!(found, Verdict::Fail { .. }), "{results:?}");
+}
+
+#[test]
+fn a_cheats_selector_may_be_one_of_a_few() {
+    let results = run_fixture("basic", "SymbolicSelectorTest");
+    let test = "check_a_cheat_with_a_symbolic_selector_byte()";
+    assert!(
+        matches!(verdict(&results, test), Verdict::Pass { .. }),
+        "{results:?}"
+    );
+}
+
+#[test]
+fn early_exit_judges_a_call_before_all_its_paths_end() {
+    let mut options = Options {
+        early_exit: true,
+        ..Options::default()
+    };
+    options.config.loop_bound = None;
+    let contract = "EarlyBatchInvariantTest";
+    let results = run_fixture_with("basic", contract, contract, &options);
+    let [result] = results.as_slice() else {
+        panic!("{results:?}");
+    };
+    assert!(matches!(result.verdict, Verdict::Fail { .. }), "{result:?}");
+    // Its only target call stopped partway.
+    assert_eq!(result.partial_depth, Some(1), "{result:?}");
+}
+
+/// Before `MCOPY`, solc copies `bytes` with a loop, which the engine runs as one copy.
+#[test]
+fn solcs_copy_loop_copies_any_length_at_once() {
+    let index = build("shanghai", "copy_loop");
+    let artifact = index
+        .artifacts()
+        .iter()
+        .find(|artifact| artifact.name == "CopyLoopTest")
+        .unwrap();
+    let results =
+        run_contract(&mut ExprPool::new(), &index, artifact, &Options::default()).unwrap();
+    for test in [
+        "check_the_copy_has_every_byte(uint256,uint256)",
+        "check_nothing_past_the_copy_is_written(uint256)",
+    ] {
+        assert!(
+            matches!(verdict(&results, test), Verdict::Pass { .. }),
+            "{test}: {:?}",
+            verdict(&results, test)
+        );
+    }
+    assert!(
+        matches!(
+            verdict(&results, "check_a_byte_of_one_length(uint256)"),
+            Verdict::Fail { .. }
+        ),
+        "{results:?}"
+    );
+}
+
+#[test]
 fn a_hash_equals_a_constant_only_through_a_known_input() {
     let results = run_fixture("basic", "PreimageTest");
     assert!(
@@ -6594,6 +7324,82 @@ fn concrete_states_are_extended_first_to_every_depth() {
     assert!(wide[0].states.get(3) > Some(&3), "{wide:?}");
 }
 
+/// Two calls that leave the same storage, one of them with a prank still on, leave two states:
+/// whichever comes second, the prank must reach the next call. One contract has each order.
+#[test]
+fn a_state_with_a_prank_left_on_is_not_the_one_without() {
+    for (contract, pranks) in [
+        ("InvPrankLeftSecondTest", "PranksSecond.b()"),
+        ("InvPrankLeftFirstTest", "PranksFirst.a()"),
+    ] {
+        let results = run_fixture("basic", contract);
+        let calls = sequence(verdict(&results, "invariant_door_stays_shut()"));
+        assert!(
+            calls.iter().any(|call| call.contains(pranks)),
+            "{contract}: {calls:?}"
+        );
+    }
+}
+
+/// Two calls that differ only in the nonce they give an account leave two states where a cheat
+/// can tell: `setNonce` refuses to lower it, `signDelegation` signs it, and code `etch` puts
+/// there creates from it. Each contract has the nonce that breaks the invariant come second.
+#[test]
+fn a_nonce_a_cheat_reads_tells_states_apart() {
+    let after_b = |results: &[TestResult]| {
+        let calls = sequence(verdict(results, "invariant_ok()"));
+        assert!(calls.iter().any(|call| call.contains(".b()")), "{calls:?}");
+    };
+    after_b(&run_fixture("basic", "InvSetNonceReadsTest"));
+    after_b(&run_fixture("basic", "InvEncodedSetNonceReadsTest"));
+    after_b(&run_fixture("basic", "InvEtchedCodeCreatesTest"));
+    // The evm2 replay has no `signDelegation`.
+    let index = build("cheats", "delegation_nonce");
+    let artifact = index
+        .artifacts()
+        .iter()
+        .find(|artifact| artifact.name == "InvDelegationNonceTest")
+        .unwrap();
+    let (mut pool, options) = (ExprPool::new(), Options::default());
+    after_b(&runner::run_contract(&mut pool, &index, artifact, &options).unwrap());
+}
+
+/// Under `isolate` a pranked call bumps its sender's nonce, so a sender with no code or wei is
+/// no longer empty, and its code hash no longer zero.
+#[test]
+fn a_pranked_sender_has_a_code_hash() {
+    let results = run_fixture("basic", "SenderHashTest");
+    for (signature, passes) in [
+        ("check_a_pranked_sender_has_a_code_hash()", true),
+        (
+            "check_a_symbolic_pranked_sender_has_a_code_hash(address)",
+            true,
+        ),
+        ("check_no_codeless_account_has_a_code_hash(address)", false),
+        ("check_a_call_leaves_nonces_alone(address)", false),
+        ("check_a_pranked_senders_code_hash_is_zero()", false),
+        ("check_an_untouched_accounts_code_hash_is_zero()", true),
+    ] {
+        let verdict = verdict(&results, signature);
+        assert_eq!(
+            matches!(verdict, Verdict::Pass { .. }),
+            passes,
+            "{signature}: {verdict:?}"
+        );
+        assert_eq!(
+            matches!(verdict, Verdict::Fail { .. }),
+            !passes,
+            "{signature}: {verdict:?}"
+        );
+    }
+    // Two calls that leave the same storage, the second with a nonce where there was none.
+    for contract in ["InvSenderHashTest", "InvCollisionTest"] {
+        let results = run_fixture("basic", contract);
+        let calls = sequence(verdict(&results, "invariant_ok()"));
+        assert!(calls.iter().any(|call| call.contains(".b()")), "{calls:?}");
+    }
+}
+
 /// A state reached again at a shallower depth than where it was kept is still searched to
 /// the full depth: concrete first, the three-call route keeps the state at depth 3 before
 /// the two-call route reaches it at depth 2, and only the two-call route fails in time.
@@ -6684,11 +7490,11 @@ fn dataflow_follows_the_calls_that_open_branches() {
     assert_eq!(sequence(verdict(&wide, "invariant_notBroken()")), gates);
     assert_eq!(wide[0].states, [1, 3, 7, 15], "{wide:?}");
     // Every state at depth 1 took sides first, the dispatcher's, so they tie, and ties go
-    // by content hash; past the first gate's state, the gates' states come first: at the
-    // last depth, only the calls from the state the second gate opened.
+    // by content hash, here the first gate's before the others; then the gates' states come
+    // first: past depth 1, only the calls from the state the last gate opened.
     let novelty = dataflow("novelty");
     assert_eq!(sequence(verdict(&novelty, "invariant_notBroken()")), gates);
-    assert_eq!(novelty[0].states, [1, 3, 7, 3], "{novelty:?}");
+    assert_eq!(novelty[0].states, [1, 3, 3, 3], "{novelty:?}");
     // With sibling merging a call's states are held until all its paths are judged,
     // and each node still gets its paths' scores.
     let merged = run_fixture_with(
@@ -6701,7 +7507,7 @@ fn dataflow_follows_the_calls_that_open_branches() {
         },
     );
     assert_eq!(sequence(verdict(&merged, "invariant_notBroken()")), gates);
-    assert_eq!(merged[0].states, [1, 3, 7, 3], "{merged:?}");
+    assert_eq!(merged[0].states, [1, 3, 3, 3], "{merged:?}");
     // The gates' slot has three readers, and the mixes' two slots the same two, so the
     // first gate's state is extended first, at every depth.
     for parts in ["raw", "novelty,raw"] {
@@ -6710,8 +7516,8 @@ fn dataflow_follows_the_calls_that_open_branches() {
         assert_eq!(raw[0].states, [1, 3, 3, 3], "{parts}: {raw:?}");
     }
     // Past depth 1 no call takes a side first, so states tie, and which is extended next
-    // goes by their content hashes: here the failure is found at depth 4, after more of
-    // each depth than with `--concrete-first`.
+    // goes by their content hashes: here the failure is found at depth 5, one deeper
+    // than with `--concrete-first`.
     let deepest = run_fixture_with(
         "basic",
         "InvConcreteFirstTest",
@@ -6719,8 +7525,8 @@ fn dataflow_follows_the_calls_that_open_branches() {
         &dataflow_options("novelty"),
     );
     let calls = sequence(verdict(&deepest, "invariant_countBelowFour()"));
-    assert_eq!(calls.len(), 5, "{calls:?}");
-    assert_eq!(deepest[0].states, [1, 3, 5, 6, 8], "{deepest:?}");
+    assert_eq!(calls.len(), 6, "{calls:?}");
+    assert_eq!(deepest[0].states, [1, 3, 5, 3, 3, 4], "{deepest:?}");
 }
 
 #[test]
@@ -6754,7 +7560,7 @@ fn distance_follows_a_value_worn_down_call_by_call() {
     // Past depth 1 only the drips come closer to anything, so only their states are
     // extended, ties between them going by content hash: past depth 2, the calls from one
     // state per depth.
-    assert_eq!(search("distance"), [1, 7, 13, 7, 7]);
+    assert_eq!(search("distance"), [1, 7, 27, 7, 7]);
     // Every state at depth 1 is new, so each is extended first; then only the drips'.
     // Each tick comes closer to its cap too, but at 1 a call out of 2^200 it would never
     // get there, so it doesn't count.
@@ -6784,8 +7590,10 @@ fn value_follows_calls_that_drain_an_account_no_sender_holds() {
     assert_eq!(search("value"), [1, 9, 9, 9]);
     // Without it, the skims take nothing new past the first, so every state at depth 1 is
     // extended first, then those deeper alike, in the order of their content hashes. The
-    // test contract, one of the default senders, adds the states its own calls leave.
-    assert_eq!(search("novelty"), [1, 9, 48, 178]);
+    // test contract, one of the default senders, adds the states its own calls leave. A
+    // choice nested in an arm of a choice on the same condition folds, so states that
+    // differed only in that spelling are one.
+    assert_eq!(search("novelty"), [1, 9, 48, 199]);
 }
 
 /// Each state `--dataflow value` scores is one a skim left below the contract's start and
@@ -7245,15 +8053,18 @@ fn calls_from_the_test_run_as_transactions_of_their_own_as_in_forge() {
     ] {
         let got = match verdict(&results, test) {
             Verdict::Pass { .. } => "PASS",
-            Verdict::RevertAll => "REVERT_ALL",
+            Verdict::RevertAll { .. } => "REVERT_ALL",
             Verdict::Fail { .. } => "FAIL",
             other @ (Verdict::ReplayMismatch { .. }
             | Verdict::Unknown { .. }
             | Verdict::Stuck(_)
             | Verdict::Bounded { .. }
-            | Verdict::Vacuous
+            | Verdict::Vacuous { .. }
+            | Verdict::Max { .. }
+            | Verdict::Rounding { .. }
             | Verdict::Error(_)
-            | Verdict::NoFailure { .. }) => panic!("{test}: {other:?}"),
+            | Verdict::NoFailure { .. }
+            | Verdict::NotFound { .. }) => panic!("{test}: {other:?}"),
         };
         assert_eq!(got, expected, "{test}");
     }
@@ -7444,7 +8255,11 @@ fn etch_takes_symbolic_code_and_addresses() {
         ],
     );
     let test = "check_a_long_symbolic_delegation_is_refused(bytes1)";
-    assert_eq!(verdict(&results, test), &Verdict::RevertAll, "{test}");
+    assert_eq!(
+        verdict(&results, test),
+        &Verdict::RevertAll { limits: Vec::new() },
+        "{test}"
+    );
 }
 
 #[test]
@@ -7500,7 +8315,11 @@ fn set_block_hashes_follow_forge() {
             "check_a_later_block_is_rejected()",
             "check_a_number_past_64_bits_is_rejected()",
         ] {
-            assert_eq!(verdict(&results, test), &Verdict::RevertAll, "{test}");
+            assert_eq!(
+                verdict(&results, test),
+                &Verdict::RevertAll { limits: Vec::new() },
+                "{test}"
+            );
         }
     }
 }
@@ -7674,7 +8493,11 @@ fn assume_no_revert_follows_forge() {
         ],
     );
     let test = "check_every_input_assumed_away(uint256)";
-    assert_eq!(verdict(&results, test), &Verdict::Vacuous, "{test}");
+    assert_eq!(
+        verdict(&results, test),
+        &Verdict::Vacuous { limits: Vec::new() },
+        "{test}"
+    );
 }
 
 #[test]
@@ -7710,7 +8533,11 @@ fn named_call_gas_runs_precompiles_out_and_bounds_code() {
         ],
     );
     let test = "check_a_transfer_to_ecrecover_runs_out()";
-    assert_eq!(verdict(&results, test), &Verdict::RevertAll, "{test}");
+    assert_eq!(
+        verdict(&results, test),
+        &Verdict::RevertAll { limits: Vec::new() },
+        "{test}"
+    );
     let test = "check_a_transfer_to_a_costly_receiver()";
     assert!(
         matches!(
@@ -7751,12 +8578,31 @@ fn named_call_gas_runs_precompiles_out_and_bounds_code() {
 
 #[test]
 fn deploy_code_reads_artifact_files() {
+    // Creation code of a contract that answers 42, in the shapes solc, Truffle and solc's
+    // combined JSON give it.
+    let code = "600a600c600039600a6000f3602a60005260206000f3";
+    let files = tmp_dir().join("DeployJsonTest/artifacts-files");
+    std::fs::create_dir_all(&files).unwrap();
+    for (name, json) in [
+        (
+            "Solc.json",
+            format!(r#"{{"abi":[],"evm":{{"bytecode":{{"object":"{code}"}}}}}}"#),
+        ),
+        (
+            "Truffle.json",
+            format!(r#"{{"abi":[],"bytecode":"0x{code}"}}"#),
+        ),
+        ("Combined.json", format!(r#"{{"bin":"{code}"}}"#)),
+    ] {
+        std::fs::write(files.join(name), json).unwrap();
+    }
     let results = run_fixture("basic", "DeployJsonTest");
     expect_verdicts(
         &results,
         &[
             ("check_a_relative_path(uint256)", true),
             ("check_a_plain_path()", true),
+            ("check_other_compilers_files()", true),
             ("check_the_wrong_code(uint256)", false),
         ],
     );
@@ -7933,6 +8779,88 @@ fn checked_quotients_cancel_as_forge_symbolic() {
                 "check_a_rate_below_the_rounding_error_fails(uint256,uint256)",
                 false,
             ),
+            (
+                "check_a_rescaled_divisor_cancels(uint256,uint256,uint256)",
+                true,
+            ),
+            (
+                "check_a_rescaled_down_divisor_cancels(uint256,uint256,uint256)",
+                true,
+            ),
+            ("check_a_product_scaled_down_divides(uint256)", true),
+            (
+                "check_an_unchecked_rescaled_product_wraps_fails(uint256)",
+                false,
+            ),
+        ],
+    );
+}
+
+/// Solar's checked `int256` product and solmate's `wadMul` test overflow dividing by different
+/// factors; the signed product law reads both as one high word test, so the guarded pair
+/// is proved equal and the unguarded one fails at `-1 * MIN`.
+#[test]
+fn signed_product_checks_by_either_factor_agree() {
+    let results = run_fixture("basic", "SignedProductCheckTest");
+    expect_verdicts(
+        &results,
+        &[
+            ("check_solar_matches_the_guarded_check(int256,int256)", true),
+            (
+                "check_solar_matches_the_unguarded_check_fails(int256,int256)",
+                false,
+            ),
+        ],
+    );
+}
+
+/// Uniswap's `mulDiv` followed by a test of `mulmod(x, y, d)`. Replacing the remainder by 0 in
+/// the finished quotient on the exact side hid what it computes, and no solver sees through
+/// its Newton steps. solc's and Solar's code spell the test differently.
+#[test]
+fn a_full_precision_quotient_rounds_the_same_under_solc_and_solar() {
+    for (into, args) in [
+        ("mul_div_solc", [].as_slice()),
+        ("mul_div_solar", &["--use", "solar"]),
+    ] {
+        let index = build_with("mul_div", into, args);
+        let built = tmp_dir()
+            .join(into)
+            .join("out/MulDivRounding.t.sol/MulDivRoundingTest.json");
+        let built = std::fs::read_to_string(built).unwrap();
+        assert_eq!(built.contains("solar"), !args.is_empty(), "{into}");
+        let test = (index.artifacts().iter())
+            .find(|artifact| artifact.name == "MulDivRoundingTest")
+            .unwrap();
+        let results =
+            run_contract(&mut ExprPool::new(), &index, test, &Options::default()).unwrap();
+        expect_verdicts(
+            &results,
+            &[
+                (
+                    "check_rounding_up_adds_one_unless_exact(uint256,uint256,uint256)",
+                    true,
+                ),
+                (
+                    "check_rounding_up_always_adds_one_fails(uint256,uint256,uint256)",
+                    false,
+                ),
+            ],
+        );
+    }
+}
+
+/// Negative `int24` quotients times their divisor: the integer lifting multiplies their
+/// magnitudes, where no solver finished on the wrapped words of Uniswap V3's `compress`.
+#[test]
+fn rounded_ticks_multiply_back_within_a_spacing() {
+    let results = run_fixture("basic", "TickRoundingTest");
+    expect_verdicts(
+        &results,
+        &[
+            ("check_compress_rounds_down(int24,int24)", true),
+            ("check_compress_is_within_one_spacing(int24,int24)", true),
+            ("check_division_rounds_down_fails(int24,int24)", false),
         ],
     );
 }
@@ -8714,6 +9642,36 @@ fn checked_xor_tests_get_the_verdicts_their_comments_give() {
     );
 }
 
+/// The constant sweep finds the one failing balance in a window too wide to enumerate,
+/// with no query to a solver.
+#[test]
+fn a_constant_of_the_assumption_fails_the_square_with_no_solver() {
+    let record = tmp_dir().join("constant_sweep_record");
+    if record.exists() {
+        std::fs::remove_dir_all(&record).unwrap();
+    }
+    let (code, stdout, stderr) = ouroboros(
+        "constant_sweep_cli",
+        &[
+            "--contract",
+            "ConstantSweepTest",
+            "--diagnose",
+            record.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(stdout.contains("8000000000000000000"), "{stdout}");
+    let events = std::fs::read_to_string(record.join("events.tsv")).unwrap();
+    for kind in ["prefetch", "race", "in-house", "nia", "cuts"] {
+        assert!(
+            !events
+                .lines()
+                .any(|line| line.split('\t').nth(1) == Some(kind)),
+            "{kind}: {events}"
+        );
+    }
+}
+
 /// XOR elimination decides every query of the benchmark: the branch checker drops the
 /// failing sides and gives the passing ones models, so no query reaches Bitwuzla, the
 /// in-house solver or a race.
@@ -8893,6 +9851,338 @@ fn fuzz_writes_each_failure_as_a_forge_test_that_forge_fails() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// forge's `isolate` raises the test contract's nonce with each call `setUp()` makes, which moves
+/// what it creates next. A repro has forge call that `setUp()` itself, so its calls reach the
+/// contracts the fuzzer's did. What a call after `setUp()` creates can't be moved back: the
+/// repro says that it may pass.
+#[test]
+fn a_repro_reaches_what_an_isolated_set_up_creates_or_says_it_does_not() {
+    let fixture = Path::new(FORGE).join("tests/fixtures/basic");
+    let root = tmp_dir().join("fuzz_cli_repro_isolate");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("test")).unwrap();
+    std::fs::copy(fixture.join("foundry.toml"), root.join("foundry.toml")).unwrap();
+    std::fs::copy(
+        fixture.join("test/Repro.t.sol"),
+        root.join("test/Repro.t.sol"),
+    )
+    .unwrap();
+    let repros = root.join("test/repro");
+    let fuzz = |contract: &str, isolate: &str| {
+        let output = binary()
+            .arg("fuzz")
+            .args(["--no-status", "--calls", "2000", "--seed", "1"])
+            .args(["--contract", contract])
+            .arg("--root")
+            .arg(&root)
+            .arg("--repro")
+            .arg(&repros)
+            .env("FOUNDRY_ISOLATE", isolate)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let forge = |test: &str, isolate: &str| {
+        let output = Command::new("forge")
+            .args(["test", "--match-path", "test/repro/*"])
+            .args(["--match-test", test])
+            .env("FOUNDRY_ISOLATE", isolate)
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let read = |name: &str| std::fs::read_to_string(repros.join(name)).unwrap();
+    let set_up = "Repro_ReproSetUpTest_invariant_not_broken.t.sol";
+    for (isolate, inherits) in [("true", true), ("false", false)] {
+        let stdout = fuzz("ReproSetUpTest", isolate);
+        assert!(stdout.contains("[FAIL] invariant_not_broken()"), "{stdout}");
+        assert!(stdout.contains("(`forge test` fails it)"), "{stdout}");
+        assert_eq!(read(set_up).contains(" is ReproSetUpTest {"), inherits);
+        let ran = forge("^test_invariant_not_broken", isolate);
+        assert!(
+            ran.contains("[FAIL: panic: assertion failed (0x01)] test_invariant_not_broken()"),
+            "{ran}"
+        );
+    }
+    let stdout = fuzz("ReproHandlerTest", "true");
+    assert!(
+        stdout.contains("[FAIL] invariant_child_elsewhere()"),
+        "{stdout}"
+    );
+    assert!(stdout.contains(" (`forge test` passes it: "), "{stdout}");
+    let handler = read("Repro_ReproHandlerTest_invariant_child_elsewhere.t.sol");
+    assert!(handler.contains("test doesn't reproduce."), "{handler}");
+    let ran = forge("^test_invariant_child_elsewhere", "true");
+    assert!(
+        ran.contains("[PASS] test_invariant_child_elsewhere()"),
+        "{ran}"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Fuzzes `contract` of fixture `name`, copied with its test `file` into a project at `root`,
+/// writing repros to `repros`: what the run printed.
+fn fuzz_repro(
+    (name, file): (&str, &str),
+    root: &Path,
+    contract: &str,
+    repros: &Path,
+    isolate: &str,
+) -> String {
+    let fixture = Path::new(FORGE).join("tests/fixtures").join(name);
+    std::fs::create_dir_all(root.join("test")).unwrap();
+    for file in ["foundry.toml", file] {
+        std::fs::copy(fixture.join(file), root.join(file)).unwrap();
+    }
+    let output = binary()
+        .arg("fuzz")
+        .args(["--no-status", "--calls", "2000", "--seed", "1"])
+        .args(["--contract", contract])
+        .arg("--root")
+        .arg(root)
+        .arg("--repro")
+        .arg(repros)
+        .env("FOUNDRY_ISOLATE", isolate)
+        .output()
+        .unwrap();
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+/// A repro runs as the counterexample did: under the `isolate` its test contract sets inline,
+/// and with each call's sender as its `tx.origin`. One that forge passes says so, though it
+/// fails when replayed: transient storage lasts through a test that isn't isolated.
+#[test]
+fn a_repro_says_how_forge_ended_it() {
+    let root = tmp_dir().join("fuzz_cli_repro_in_forge");
+    let _ = std::fs::remove_dir_all(&root);
+    let repros = root.join("test/repro");
+    let basic = ("basic", "test/Repro.t.sol");
+    let ran = fuzz_repro(basic, &root, "ReproInlineIsolateTest", &repros, "false");
+    assert!(ran.contains("(`forge test` fails it)"), "{ran}");
+    let inline = repros.join("Repro_ReproInlineIsolateTest_invariant_not_broken.t.sol");
+    let inline = std::fs::read_to_string(inline).unwrap();
+    assert!(
+        inline.contains(
+            "/// forge-config: default.isolate = true\n/// @dev ouroboros-repro\ncontract Repro_"
+        ),
+        "{inline}"
+    );
+    let ran = fuzz_repro(basic, &root, "ReproOriginTest", &repros, "false");
+    assert!(ran.contains("(`forge test` fails it)"), "{ran}");
+    // Outside the project forge can't run it.
+    let outside = tmp_dir().join("fuzz_cli_repro_outside");
+    let ran = fuzz_repro(basic, &root, "ReproOriginTest", &outside, "false");
+    assert!(
+        ran.contains("(not run in forge: it is outside the project)"),
+        "{ran}"
+    );
+    let repro = outside.join("Repro_ReproOriginTest_invariant_not_passed.t.sol");
+    let repro = std::fs::read_to_string(repro).unwrap();
+    assert!(
+        repro.contains("couldn't run when this was written"),
+        "{repro}"
+    );
+    std::fs::remove_dir_all(&outside).unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+
+    let root = tmp_dir().join("fuzz_cli_repro_transient");
+    let _ = std::fs::remove_dir_all(&root);
+    let repros = root.join("test/repro");
+    let cancun = ("cancun", "test/ReproTransient.t.sol");
+    for (isolate, note, claim) in [
+        (
+            "true",
+            "(`forge test` fails it)",
+            "which `forge test` fails.",
+        ),
+        (
+            "false",
+            "(`forge test` passes it: see its first lines)",
+            "test doesn't reproduce.",
+        ),
+    ] {
+        let ran = fuzz_repro(cancun, &root, "ReproTransientTest", &repros, isolate);
+        assert!(ran.contains(note), "{ran}");
+        let repro = repros.join("Repro_ReproTransientTest_invariant_once.t.sol");
+        let repro = std::fs::read_to_string(repro).unwrap();
+        assert!(repro.contains(claim), "{repro}");
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Tests of one name in two files have a repro each, which a later run writes again in
+/// place. One forge can't compile is no `.sol`, which would break the project's build.
+#[test]
+fn a_repro_takes_no_file_of_another_and_breaks_no_build() {
+    let root = tmp_dir().join("fuzz_cli_repro_names");
+    let _ = std::fs::remove_dir_all(&root);
+    let repros = root.join("test/repro");
+    let files = || {
+        let mut names: Vec<_> = (std::fs::read_dir(&repros).unwrap())
+            .map(|file| file.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    let basic = ("basic", "test/Repro.t.sol");
+    let twin = root.join("test/twin");
+    std::fs::create_dir_all(&twin).unwrap();
+    let fixture = Path::new(FORGE).join("tests/fixtures/basic/test/Repro.t.sol");
+    std::fs::copy(fixture, twin.join("Repro.t.sol")).unwrap();
+    for _ in 0..2 {
+        let ran = fuzz_repro(basic, &root, "ReproOriginTest", &repros, "false");
+        assert_eq!(ran.matches("(`forge test` fails it)").count(), 2, "{ran}");
+        assert_eq!(
+            files(),
+            [
+                "Repro_ReproOriginTest_invariant_not_passed.t.sol",
+                "Repro_ReproOriginTest_invariant_not_passed_2.t.sol",
+            ]
+        );
+    }
+    std::fs::remove_dir_all(&twin).unwrap();
+    std::fs::remove_dir_all(&repros).unwrap();
+    for _ in 0..2 {
+        let ran = fuzz_repro(basic, &root, "ReproClashTest", &repros, "true");
+        assert!(ran.contains("(forge doesn't compile it"), "{ran}");
+        assert_eq!(
+            files(),
+            ["Repro_ReproClashTest_invariant_not_broken.t.sol.txt"]
+        );
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A repro is known by the tag ouroboros writes, not its name, which a user's test can have.
+#[test]
+fn a_users_test_named_as_a_repro_runs() {
+    let results = run_fixture("basic", "Repro_Vault_drain");
+    let drain = verdict(&results, "check_drain(uint256)");
+    assert!(matches!(drain, Verdict::Fail { .. }), "{results:?}");
+}
+
+/// A repro that inherits its test contract has the contract's invariants, which later runs
+/// leave to the contract itself: no repro of a repro is written, which wouldn't build.
+#[test]
+fn a_repro_is_not_a_test_contract_to_later_runs() {
+    let root = tmp_dir().join("fuzz_cli_repro_again");
+    let _ = std::fs::remove_dir_all(&root);
+    let repros = root.join("test/repro");
+    let basic = ("basic", "test/Repro.t.sol");
+    let ran = fuzz_repro(basic, &root, "ReproSetUpTest", &repros, "true");
+    assert!(ran.contains("(`forge test` fails it)"), "{ran}");
+    let repro = "Repro_ReproSetUpTest_invariant_not_broken";
+    let text = std::fs::read_to_string(repros.join(format!("{repro}.t.sol"))).unwrap();
+    assert!(text.contains(" is ReproSetUpTest {"), "{text}");
+    for command in ["fuzz", "check"] {
+        let mut run = binary();
+        if command == "fuzz" {
+            run.args(["fuzz", "--calls", "200"])
+                .args(["--repro", "test/repro"]);
+        }
+        let output = run
+            .args(["--no-status", "--match-test", "invariant_not_broken"])
+            .env("FOUNDRY_ISOLATE", "true")
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("Running test/Repro.t.sol:ReproSetUpTest"),
+            "{output:?}"
+        );
+        assert!(!stdout.contains(&format!(":{repro}")), "{stdout}");
+    }
+    assert!(
+        !repros
+            .join(format!("Repro_{repro}_invariant_not_broken.t.sol"))
+            .exists()
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A repro runs as one forge test, where an account that selfdestructs keeps its code, waiting
+/// fills the block history, and a caught panic fails nothing: each repro says it passes, and
+/// does. One that waits with nothing reading the history still fails.
+#[test]
+fn a_repro_that_needs_calls_to_be_transactions_says_it_passes() {
+    let fixture = Path::new(FORGE).join("tests/fixtures/basic");
+    let root = tmp_dir().join("fuzz_cli_repro_one_test");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("test")).unwrap();
+    for file in [
+        "foundry.toml",
+        "test/Cheats.sol",
+        "test/SelfDestruct.t.sol",
+        "test/InvariantDelays.t.sol",
+        "test/Invariant.t.sol",
+    ] {
+        std::fs::copy(fixture.join(file), root.join(file)).unwrap();
+    }
+    let output = binary()
+        .arg("fuzz")
+        .args(["--no-status", "--calls", "2000", "--seed", "1"])
+        .args([
+            "--match-test",
+            "the_last_has_code|the_history_fills|blocks_stay|invariant_true$",
+        ])
+        .arg("--root")
+        .arg(&root)
+        .arg("--repro")
+        .arg("test/repro")
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let output = Command::new("forge")
+        .args(["test", "--match-path", "test/repro/*"])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    let ran = String::from_utf8_lossy(&output.stdout).into_owned();
+    for (repro, passes, why) in [
+        (
+            "SelfDestructInvariantTest_invariant_the_last_has_code",
+            true,
+            "test doesn't reproduce.",
+        ),
+        (
+            "InvariantDelaysTest_invariant_the_history_fills_with_the_blocks",
+            true,
+            "test doesn't reproduce.",
+        ),
+        (
+            "InvHandlerCaughtAssertTest_invariant_true",
+            true,
+            "a panic that a caller catches",
+        ),
+        (
+            "InvariantDelaysTest_invariant_blocks_stay",
+            false,
+            "which `forge test` fails.",
+        ),
+    ] {
+        let line = stdout
+            .lines()
+            .find(|line| line.contains(repro))
+            .unwrap_or_else(|| panic!("no {repro} in {stdout}"));
+        assert_eq!(line.ends_with("see its first lines)"), passes, "{line}");
+        let text =
+            std::fs::read_to_string(root.join(format!("test/repro/Repro_{repro}.t.sol"))).unwrap();
+        assert!(text.contains(why), "{text}");
+        let (_, suite) = ran
+            .split_once(&format!(":Repro_{repro}\n"))
+            .unwrap_or_else(|| panic!("no {repro} in {ran}"));
+        assert_eq!(suite.starts_with("[PASS]"), passes, "{repro}: {suite}");
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// Morpho's market gate, a hash of the whole struct a call takes, symbolically: `borrow`
 /// takes the struct setUp created a market with, a preimage setUp's concrete hash recorded,
 /// and after a `create` the struct it took, the two hashes equal by their inputs.
@@ -8945,7 +10235,7 @@ fn a_contract_deployed_on_every_call_adds_coverage_once() {
     let (code, stdout, stderr) = fuzz_cli("basic", "new_each_call", &args);
     assert_eq!(code, Some(0), "{stdout}{stderr}");
     // setUp's state and the first make()'s: the boxes the later calls deploy are the same
-    // program, so their slot and its value bucket are covered.
+    // program, so their slot is covered.
     assert!(
         stdout.contains(
             "[NO_FAILURE] invariant_holds() (no failure in 200 calls, 2 states kept, seed 1)"
@@ -9206,10 +10496,13 @@ fn profit_holds_where_only_privileged_actors_gain_or_no_one_does() {
             | Verdict::ReplayMismatch { .. }
             | Verdict::Unknown { .. }
             | Verdict::Stuck(_)
-            | Verdict::RevertAll
-            | Verdict::Vacuous
+            | Verdict::RevertAll { .. }
+            | Verdict::Vacuous { .. }
+            | Verdict::Max { .. }
+            | Verdict::Rounding { .. }
             | Verdict::Error(_)
-            | Verdict::NoFailure { .. } => false,
+            | Verdict::NoFailure { .. }
+            | Verdict::NotFound { .. } => false,
         };
         assert!(holds, "{contract}: {results:?}");
     }
@@ -9236,10 +10529,13 @@ fn profit_is_made_without_the_chain_moving_on() {
         | Verdict::ReplayMismatch { .. }
         | Verdict::Unknown { .. }
         | Verdict::Stuck(_)
-        | Verdict::RevertAll
-        | Verdict::Vacuous
+        | Verdict::RevertAll { .. }
+        | Verdict::Vacuous { .. }
+        | Verdict::Max { .. }
+        | Verdict::Rounding { .. }
         | Verdict::Error(_)
-        | Verdict::NoFailure { .. } => false,
+        | Verdict::NoFailure { .. }
+        | Verdict::NotFound { .. } => false,
     };
     assert!(holds, "{timelock:?}");
     let double = run_fixture_with(
@@ -9528,17 +10824,6 @@ fn the_dumps_hold_each_paths_condition_and_each_solved_query() {
     assert_eq!(rows.next(), Some("n\tpurpose\tanswer\tby\tms\tfile"));
     let rows: Vec<Vec<&str>> = rows.map(|row| row.split('\t').collect()).collect();
     // Each row names its query's file, or `-` for an answer no script was printed for.
-    let solved: Vec<String> = rows
-        .iter()
-        .filter(|row| row[3] == "bitwuzla")
-        .map(|row| std::fs::read_to_string(test.join(row[5])).unwrap())
-        .collect();
-    assert!(
-        solved.iter().any(|text| text.starts_with(
-            "; reach: whether some input takes the path\n; answer: sat by bitwuzla in "
-        ) && text.contains("(check-sat)")),
-        "{decisions}"
-    );
     assert!(
         rows.iter()
             .any(|row| row[1..] == ["reach", "sat", "witness", "0", "-"]),
@@ -9546,13 +10831,46 @@ fn the_dumps_hold_each_paths_condition_and_each_solved_query() {
     );
     let numbers: Vec<usize> = rows.iter().map(|row| row[0].parse().unwrap()).collect();
     assert!(numbers.is_sorted(), "{decisions}");
+    // Odos's failure is confirmed by its path's witness, with no query asked; this path's
+    // query only Bitwuzla decides.
+    let args = [
+        "--contract",
+        "HashesTest",
+        "--match-test",
+        "check_distinct_inputs_xor",
+        "--dump-smt-queries",
+        queries.to_str().unwrap(),
+    ];
+    let (code, stdout, stderr) = ouroboros("dumps", &args);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    let test = queries.join("HashesTest/check_distinct_inputs_xor(bytes32,bytes32)");
+    let decisions = std::fs::read_to_string(test.join("decisions.tsv")).unwrap();
+    let solved: Vec<String> = (decisions.lines().skip(1))
+        .map(|row| row.split('\t').collect::<Vec<_>>())
+        .filter(|row| row[3] == "bitwuzla")
+        .map(|row| std::fs::read_to_string(test.join(row[5])).unwrap())
+        .collect();
+    assert!(
+        solved.iter().any(|text| text.starts_with(
+            "; reach: whether some input takes the path\n; answer: unsat by bitwuzla in "
+        ) && text.contains("(check-sat)")),
+        "{decisions}"
+    );
 }
 
 /// `ouroboros` on `contract` in `Clamp.t.sol`, at depth 2 with no delays.
 fn clamp_run(contract: &str) -> (Option<i32>, String, String) {
     ouroboros_with_env(
         &format!("clamp_{contract}"),
-        &["--contract", contract, "--invariant-depth", "2"],
+        // A clamp reads as an assumption where its wrapping arm forks; merged, the arm
+        // joins into the word and its states stay.
+        &[
+            "--contract",
+            contract,
+            "--invariant-depth",
+            "2",
+            "--no-merge-diamonds",
+        ],
         &[
             ("FOUNDRY_INVARIANT_MAX_TIME_DELAY", "0"),
             ("FOUNDRY_INVARIANT_MAX_BLOCK_DELAY", "0"),
@@ -9598,4 +10916,774 @@ fn clamps_elsewhere_keep_their_remainders() {
         stdout.contains("[FAIL] check_remainder_is_the_argument(uint256)"),
         "{stdout}"
     );
+}
+
+/// argotorg/hevm#1288: a mapping key chosen by a branch, merged into an `ite`, hashes to a
+/// slot that can't be slot 257, the one literal slot written: no false counterexample, with
+/// or without merging.
+#[test]
+fn a_merged_mapping_key_does_not_alias_a_literal_slot() {
+    let test = "check_merged_key_does_not_alias_a_literal_slot(uint256,uint256)";
+    for (merge, dir, expected) in [(false, "merged_key_forked", 4), (true, "merged_key", 1)] {
+        let mut options = Options::default();
+        options.config.merge_diamonds = merge;
+        let results = run_fixture_with("hevm", "MergedMappingKeyTest", dir, &options);
+        assert!(
+            matches!(verdict(&results, test), Verdict::Pass { paths, .. } if *paths == expected),
+            "merging {merge}: {results:?}"
+        );
+    }
+}
+
+/// argotorg/hevm#1292 and #1293: calls to symbolic addresses after assumptions that
+/// contradict each other are never explored, so each test passes on its one path; a reachable
+/// call to the deployed target fails.
+#[test]
+fn calls_to_symbolic_addresses_after_contradictory_assumptions_are_unreachable() {
+    let results = run_fixture("hevm", "SymbolicCallTargetTest");
+    for test in [
+        "check_one(bool,uint256,uint256,uint256,uint160)",
+        "check_three(bool,uint256,uint256,uint256,uint160,uint160,uint160)",
+        "check_control_literal(bool,uint256,uint256,uint256)",
+    ] {
+        assert!(
+            matches!(verdict(&results, test), Verdict::Pass { paths: 1, .. }),
+            "{test}: {results:?}"
+        );
+    }
+    assert!(
+        matches!(
+            verdict(&results, "check_control_reachable(bool,uint160)"),
+            Verdict::Fail { .. }
+        ),
+        "{results:?}"
+    );
+}
+
+/// argotorg/hevm#1295: ABDK's `pow(0, x)` loop. Merging joins the `if` in its body on every
+/// trip, so the only forks are the loop's: one path per trip count, 1 to 4. The loop bound
+/// still cuts it.
+#[test]
+fn a_bit_test_in_a_loop_body_merges_on_every_trip() {
+    let test = "check_a_nonzero_chunk_clears_the_result(uint256)";
+    let run = |bound, dir| {
+        let mut options = Options::default();
+        options.config.merge_diamonds = true;
+        options.config.loop_bound = Some(bound);
+        run_fixture_with("hevm", "BitTestsInLoopTest", dir, &options)
+    };
+    let merged = run(5, "bit_tests_in_loop");
+    assert!(
+        matches!(verdict(&merged, test), Verdict::Pass { paths: 4, .. }),
+        "{merged:?}"
+    );
+    let cut = run(2, "bit_tests_in_loop_cut");
+    assert!(
+        matches!(verdict(&cut, test), Verdict::Bounded { .. }),
+        "{cut:?}"
+    );
+}
+
+/// TickMath with checked products, optimized as halmos-sandbox builds it: each bit test's
+/// side calls solc's overflow-checked multiply, so `price` is computed on one side only and
+/// reaches the next bit test's product. A fork that tests one bit still merges there, as an
+/// exponent step, so the check runs on one path; refusing those joins forks at every bit.
+#[test]
+fn bit_tests_whose_sides_compute_the_product_merge() {
+    let index = build("tickmath-checked", "tick_checked");
+    let artifact = index
+        .artifacts()
+        .iter()
+        .find(|artifact| artifact.name == "TickCheckedTest")
+        .unwrap();
+    let mut options = Options::default();
+    options.config.merge_diamonds = true;
+    // Forking at every bit would run for minutes: cap the paths so a refusal fails fast.
+    options.config.path_limit = 16;
+    let results = runner::run_contract(&mut ExprPool::new(), &index, artifact, &options).unwrap();
+    assert!(
+        matches!(
+            verdict(&results, "check_the_price_is_positive(int24)"),
+            Verdict::Pass { paths: 1 }
+        ),
+        "{results:?}"
+    );
+}
+
+/// TickMath v4 over every tick fails only at tick -887272, and the solvers don't find it in
+/// 5 s: merging its exponent diamonds leaves one path, the branch checker's bisection narrows
+/// |tick| to 887272, and with |tick| pinned the query is easy. With the in-house stages off,
+/// the same limit leaves it unknown.
+#[test]
+fn bisection_narrows_tickmath_to_the_tick_that_fails() {
+    let index = build("tickmath", "tick_strict");
+    let artifact = index
+        .artifacts()
+        .iter()
+        .find(|artifact| artifact.name == "TickStrictTest")
+        .unwrap();
+    let signature = "check_the_price_is_above_the_minimum(int24)";
+    let run = |in_house: bool| {
+        let mut options = Options {
+            solver: ouroboros_smt::Solver::default().with_time_limit_ms(5_000),
+            ..Options::default()
+        };
+        options.config.merge_diamonds = true;
+        options.config.branch_budget.exact = in_house;
+        runner::run_contract(&mut ExprPool::new(), &index, artifact, &options).unwrap()
+    };
+    let found = run(true);
+    let Verdict::Fail { counterexample } = verdict(&found, signature) else {
+        panic!("{:?}", verdict(&found, signature));
+    };
+    assert_eq!(
+        counterexample.as_slice(),
+        [("tick".to_owned(), "-887272".to_owned())]
+    );
+    let alone = run(false);
+    assert!(
+        matches!(verdict(&alone, signature), Verdict::Unknown { .. }),
+        "{:?}",
+        verdict(&alone, signature)
+    );
+}
+
+#[test]
+fn a_high_word_written_from_halves_is_the_products() {
+    let results = run_fixture("basic", "SplitHighWordTest");
+    expect_verdicts(
+        &results,
+        &[
+            ("check_karatsuba(uint256,uint256)", true),
+            ("check_mulhu(uint256,uint256)", true),
+            ("check_a_lost_carry_fails(uint256,uint256)", false),
+        ],
+    );
+}
+
+#[test]
+fn a_cheat_argument_with_few_values_splits_the_path() {
+    let results = run_fixture("basic", "CheatArgumentValuesTest");
+    expect_verdicts(
+        &results,
+        &[
+            ("check_a_size_chosen_by_a_condition(bool)", true),
+            ("check_a_bounded_array_length(uint8)", true),
+            ("check_a_bounded_array_length_fails(uint8)", false),
+            ("check_a_nonce_chosen_with_its_account(bool,bool)", true),
+        ],
+    );
+    let Verdict::Stuck(stuck) = verdict(&results, "check_an_open_size(uint16)") else {
+        panic!("{:?}", verdict(&results, "check_an_open_size(uint16)"));
+    };
+    assert!(
+        stuck
+            .iter()
+            .all(|at| at.reason == StuckReason::SymbolicCheatArgument),
+        "{stuck:?}"
+    );
+}
+
+#[test]
+fn signed_fixed_point_products_round_down() {
+    let results = run_fixture("basic", "SignedFixedPointTest");
+    expect_verdicts(
+        &results,
+        &[
+            (
+                "check_magnitudes_multiply_within_a_unit(int128,int128)",
+                true,
+            ),
+            (
+                "check_magnitudes_multiply_exactly_fails(int128,int128)",
+                false,
+            ),
+        ],
+    );
+}
+
+/// `--sample`: a draw that fails the test is its verdict; without one, the symbolic run's
+/// stands. A test's own `@custom:halmos --sample` samples it without the flag.
+#[test]
+fn a_sampled_draw_that_fails_is_the_verdict() {
+    let count = "check_count(uint8)";
+    let fails = |n: &str| Verdict::Fail {
+        counterexample: vec![(String::from("n"), String::from(n))],
+    };
+    let plain = run_fixture("basic", "SampleTest");
+    for test in [count, "check_scaled(uint256[8])"] {
+        assert!(
+            matches!(verdict(&plain, test), Verdict::Bounded { .. }),
+            "{plain:?}"
+        );
+    }
+    assert_eq!(verdict(&plain, "check_tagged(uint8)"), &fails("9"));
+    assert!(
+        matches!(
+            verdict(&plain, "check_holds(uint256)"),
+            Verdict::Pass { .. }
+        ),
+        "{plain:?}"
+    );
+    let options = Options {
+        command_line: Overrides::parse("--sample 1000").unwrap(),
+        ..Options::default()
+    };
+    let sampled = run_fixture_with("basic", "SampleTest", "SampleTestSampled", &options);
+    assert_eq!(verdict(&sampled, count), &fails("7"));
+    assert!(
+        matches!(
+            verdict(&sampled, "check_scaled(uint256[8])"),
+            Verdict::Fail { .. }
+        ),
+        "{sampled:?}"
+    );
+    assert!(
+        matches!(
+            verdict(&sampled, "check_holds(uint256)"),
+            Verdict::Pass { .. }
+        ),
+        "{sampled:?}"
+    );
+}
+
+/// A setUp() the concrete interpreter can't run alone leaves the test to the symbolic run,
+/// and `-v` says why.
+#[test]
+fn sampling_skips_a_set_up_the_interpreter_cannot_run() {
+    let args = [
+        "--contract",
+        "SampleSymbolicSetUpTest",
+        "--sample",
+        "1000",
+        "-v",
+    ];
+    let (code, stdout, stderr) = ouroboros("sample_symbolic_set_up", &args);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert!(stdout.contains("[BOUNDED] check_count(uint8)"), "{stdout}");
+    assert!(
+        stderr.contains("sample: the concrete interpreter can't set the test up"),
+        "{stderr}"
+    );
+    let args = ["--contract", "SampleTest", "--sample", "1000", "-v"];
+    let (code, stdout, stderr) = ouroboros("sample_flag", &args);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(stdout.contains("[FAIL] check_count(uint8)"), "{stdout}");
+    assert!(stderr.contains("sample: draw "), "{stderr}");
+}
+
+/// An `optimize…` test's verdict is the largest value it returns: proven when every path is
+/// bounded by it, the draws' best where the loop bound cuts the paths, the solver's where
+/// no draw takes the one input that returns it.
+#[test]
+fn an_optimize_test_reports_its_largest_value() {
+    let results = run_fixture("basic", "OptimizeTest");
+    let max = |test: &str| {
+        let Verdict::Max { value, open, .. } = verdict(&results, test) else {
+            panic!("{test}: {results:?}");
+        };
+        (value.to_string(), open.clone())
+    };
+    assert_eq!(
+        max("optimize_floor_error(uint64)"),
+        (String::from("6"), None)
+    );
+    assert_eq!(max("optimize_negative(uint8)"), (String::from("-5"), None));
+    assert_eq!(max("optimize_needle(uint256)"), (String::from("100"), None));
+    let Verdict::Max { inputs, .. } = verdict(&results, "optimize_needle(uint256)") else {
+        unreachable!("checked above");
+    };
+    assert_eq!(
+        inputs,
+        &[(
+            String::from("x"),
+            String::from(
+                "754455208733257273912639209562977594466258998279217530248697465039733064107"
+            )
+        )]
+    );
+    assert_eq!(
+        max("optimize_one_path(uint32)"),
+        (String::from("1000002"), None)
+    );
+    assert_eq!(
+        max("optimize_last_path(uint256,uint16)"),
+        (String::from("43453"), None)
+    );
+    let (value, open) = max("optimize_loop(uint8)");
+    assert_eq!(value, "255");
+    assert!(
+        open.is_some_and(|reason| reason.starts_with("the exploration was cut")),
+        "{results:?}"
+    );
+    assert!(
+        matches!(verdict(&results, "optimize_unsigned(uint8)"), Verdict::Error(reason) if reason.contains("one int256")),
+        "{results:?}"
+    );
+    assert_eq!(
+        verdict(&results, "optimize_reverts(uint8)"),
+        &Verdict::RevertAll { limits: Vec::new() }
+    );
+}
+
+/// Past `--optimize-time` the symbolic search stops, and the draws' value is the verdict,
+/// not proven the largest.
+#[test]
+fn an_optimize_test_reports_what_it_found_when_its_time_runs_out() {
+    let options = Options {
+        command_line: Overrides::parse("--optimize-time 0").unwrap(),
+        ..Options::default()
+    };
+    let results = run_fixture_with("basic", "OptimizeTest", "OptimizeTestTimed", &options);
+    let Verdict::Max { value, open, .. } = verdict(&results, "optimize_floor_error(uint64)") else {
+        panic!("{results:?}");
+    };
+    assert_eq!(value.to_string(), "6");
+    assert_eq!(
+        open.as_deref(),
+        Some("the search stopped at --optimize-time, 0 s")
+    );
+}
+
+/// An objective without arguments is worth what calls make it, so its value after `setUp()`
+/// alone is no largest: the verdict says what searches further.
+#[test]
+fn an_objective_of_calls_is_not_proven_without_them() {
+    let results = run_fixture("basic", "DripperTest");
+    let Verdict::Max { value, open, .. } = verdict(&results, "optimize_taken()") else {
+        panic!("{results:?}");
+    };
+    assert_eq!(value.to_string(), "0");
+    assert_eq!(
+        open.as_deref(),
+        Some("no calls were made after setUp(): `ouroboros fuzz` searches for them")
+    );
+}
+
+/// Without the solver, an amount is climbed to the exact peak no draw or mutation hits.
+#[test]
+fn an_optimize_tests_amounts_are_climbed_before_the_solver() {
+    let options = Options {
+        command_line: Overrides::parse("--optimize-time 0").unwrap(),
+        ..Options::default()
+    };
+    let results = run_fixture_with("basic", "PeakTest", "PeakTestTimed", &options);
+    let Verdict::Max { value, .. } = verdict(&results, "optimize_peak(uint256)") else {
+        panic!("{results:?}");
+    };
+    assert_eq!(value.to_string(), "0");
+}
+
+/// A `rounding…` test reports the largest error it finds each way, the value returned minus
+/// the exact value of the same arithmetic: a floor is only below, the round-up idioms only
+/// above, dividing before multiplying scales the loss, and a 512-bit `mulDiv` floors.
+#[test]
+fn a_rounding_test_reports_its_largest_errors_each_way() {
+    let results = run_fixture("basic", "RoundingTest");
+    let ways = |test: &str| {
+        let Verdict::Rounding { above, below } = verdict(&results, test) else {
+            panic!("{test}: {results:?}");
+        };
+        (
+            above.as_ref().map(|rounded| rounded.error.clone()),
+            below.as_ref().map(|rounded| rounded.error.clone()),
+        )
+    };
+    let under_one = |error: &Option<String>, sign: &str| {
+        error
+            .as_deref()
+            .is_some_and(|error| error.starts_with(&format!("{sign}0.")))
+    };
+    for test in [
+        "rounding_mul_down(uint128,uint128)",
+        "rounding_full_mul_div(uint256,uint256,uint256)",
+    ] {
+        let (above, below) = ways(test);
+        assert!(
+            above.is_none() && under_one(&below, "-"),
+            "{test}: {results:?}"
+        );
+    }
+    for test in [
+        "rounding_mul_up(uint128,uint128)",
+        "rounding_div_up(uint96,uint96)",
+        "rounding_mul_div_up(uint96,uint96,uint96)",
+        "rounding_full_mul_div_up(uint256,uint256,uint256)",
+        "rounding_flag_last(uint96,uint96,uint96)",
+        "rounding_added_twice(uint128)",
+    ] {
+        let (above, below) = ways(test);
+        assert!(
+            under_one(&above, "") && below.is_none(),
+            "{test}: {results:?}"
+        );
+    }
+    assert_eq!(ways("rounding_exact(uint128,uint128)"), (None, None));
+    assert_eq!(ways("rounding_late_equal(uint8)"), (None, None));
+    assert_eq!(
+        ways("rounding_pinned(uint8)"),
+        (None, Some(String::from("-0.1")))
+    );
+    // Up to nearly 1e18 below: 18 digits before the point.
+    let (above, below) = ways("rounding_divide_first(uint128,uint128)");
+    assert!(above.is_none(), "{results:?}");
+    let below = below.unwrap();
+    assert_eq!(below.split('.').next().map(str::len), Some(19), "{below}");
+    // About 2^99 below: 30 digits.
+    let (above, below) = ways("rounding_full_mul_div_of_floor(uint128)");
+    assert!(above.is_none(), "{results:?}");
+    let below = below.unwrap();
+    assert_eq!(below.split('.').next().map(str::len), Some(31), "{below}");
+    let Verdict::Rounding {
+        below: Some(rounded),
+        ..
+    } = verdict(&results, "rounding_mul_down(uint128,uint128)")
+    else {
+        unreachable!("checked above");
+    };
+    assert_eq!(
+        rounded
+            .inputs
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    assert!(
+        matches!(verdict(&results, "rounding_two_values(uint8)"), Verdict::Error(reason) if reason.contains("one number")),
+        "{results:?}"
+    );
+    assert!(
+        matches!(verdict(&results, "rounding_reverts(uint8)"), Verdict::Unknown { reason, .. }
+            if reason == "no value was found; none of 10000 draws of the arguments returned"),
+        "{results:?}"
+    );
+}
+
+#[test]
+fn a_helper_named_like_an_optimize_or_rounding_test_is_not_one() {
+    let results = run_fixture("basic", "PrefixedHelpersTest");
+    let mut tests: Vec<&str> = results
+        .iter()
+        .map(|result| result.signature.as_str())
+        .collect();
+    tests.sort_unstable();
+    assert_eq!(
+        tests,
+        ["check_nothing()", "optimizeThree()", "roundingThird(uint8)"]
+    );
+}
+
+/// A search that found no value says REVERT_ALL only if it looked everywhere its limits allow.
+#[test]
+fn an_optimize_test_without_a_value_says_what_cut_the_search() {
+    let results = run_fixture("basic", "NothingFoundTest");
+    let shown = |test: &str| {
+        let (label, detail) = runner::show(verdict(&results, test));
+        format!("{label} {detail}")
+    };
+    assert_eq!(
+        shown("optimize_lengths(bytes)"),
+        "REVERT_ALL every path reverted; only lengths data in {0,65,1024}"
+    );
+    assert_eq!(
+        shown("optimize_assumed_away(bytes)"),
+        "VACUOUS no input reaches the end of any path; only lengths data in {0,65,1024}"
+    );
+    assert!(
+        shown("optimize_past_the_loop_bound(uint256)")
+            .starts_with("UNKNOWN no value was found; the exploration was cut: cut at the loop"),
+        "{results:?}"
+    );
+    assert!(
+        shown("optimize_unsupported(uint256)").contains("UnsupportedCheatcode"),
+        "{results:?}"
+    );
+    assert!(
+        matches!(
+            verdict(&results, "optimize_unsupported(uint256)"),
+            Verdict::Stuck(_)
+        ),
+        "{results:?}"
+    );
+    assert!(
+        shown("optimize_after_calls()")
+            .starts_with("UNKNOWN no value was found; no calls were made after setUp()"),
+        "{results:?}"
+    );
+}
+
+/// What an invariant, `afterInvariant`, `setUp` or the constructor assumed bounds an invariant
+/// as it does a check test, also where the search closes: forge fails two of these.
+#[test]
+fn an_invariant_names_what_its_own_call_and_the_set_up_assumed() {
+    for (contract, test) in [
+        ("AssumedGasInvariantTest", "invariant_stores()"),
+        ("AssumedGasAfterInvariantTest", "invariant_true()"),
+        ("AssumedGasSetUpTest", "check_stored()"),
+        ("AssumedGasSetUpTest", "invariant_stored()"),
+        ("AssumedGasConstructorTest", "invariant_stored()"),
+        ("AssumedGasGetterTest", "invariant_right_is_off()"),
+    ] {
+        let results = run_fixture("basic", contract);
+        assert!(
+            matches!(
+                verdict(&results, test),
+                Verdict::Bounded { limits, .. } if matches!(limits[..], [Limit::CallGas(_)])
+            ),
+            "{contract}: {results:?}"
+        );
+    }
+    let options = Options {
+        profit: true,
+        ..Options::default()
+    };
+    let contract = "AssumedGasProfitTest";
+    let results = run_fixture_with("basic", contract, contract, &options);
+    assert!(
+        matches!(
+            verdict(&results, "invariant_true()"),
+            Verdict::Bounded { .. }
+        ),
+        "{results:?}"
+    );
+    assert!(
+        matches!(verdict(&results, "profit()"), Verdict::Pass { .. }),
+        "{results:?}"
+    );
+    let results = run_fixture("basic", "AssumedPreimageInvariantTest");
+    assert!(
+        matches!(
+            verdict(&results, "invariant_no_preimage()"),
+            Verdict::Bounded { limits, .. }
+                if limits.iter().any(|limit| matches!(limit, Limit::Preimage(_)))
+        ),
+        "{results:?}"
+    );
+    let results = run_fixture("basic", "AssumedReentryInvariantTest");
+    assert!(
+        matches!(
+            verdict(&results, "invariant_shallow()"),
+            Verdict::Bounded { limits, .. } if limits.contains(&Limit::Reentry(1))
+        ),
+        "{results:?}"
+    );
+}
+
+/// REVERT_ALL and VACUOUS name the limits they hold within, as BOUNDED does: a length or a
+/// depth past them may pass.
+#[test]
+fn a_verdict_that_checked_nothing_names_its_limits() {
+    let checks = run_fixture("basic", "NothingFoundTest");
+    let invariants = run_fixture("basic", "NothingFoundInvariantTest");
+    let shown = |results: &[TestResult], test: &str| {
+        let (label, detail) = runner::show(verdict(results, test));
+        format!("{label} {detail}")
+    };
+    assert_eq!(
+        shown(&checks, "check_lengths_revert(bytes)"),
+        "REVERT_ALL every path reverted; only lengths data in {0,65,1024}"
+    );
+    assert_eq!(
+        shown(&checks, "check_lengths_assumed_away(bytes)"),
+        "VACUOUS no input reaches the end of any path; only lengths data in {0,65,1024}"
+    );
+    assert_eq!(
+        shown(&invariants, "invariant_reverts()"),
+        "REVERT_ALL every path reverted; only lengths Gate.put.data in {0,65,1024}; \
+         only sequences of up to 2 calls"
+    );
+    assert_eq!(
+        shown(&invariants, "invariant_assumed_away()"),
+        "VACUOUS no input reaches the end of any path; only lengths Gate.put.data in \
+         {0,65,1024}; only sequences of up to 2 calls"
+    );
+    // A call cut where it enters the test is behaviour no path explored, as a cut loop is.
+    let cut = run_fixture("basic", "NothingFoundReentryInvariantTest");
+    let Verdict::Bounded { paths: 0, limits } = verdict(&cut, "invariant_reverts()") else {
+        panic!("{cut:?}");
+    };
+    assert!(
+        limits
+            .iter()
+            .any(|limit| matches!(limit, Limit::HarnessReentry(_))),
+        "{limits:?}"
+    );
+}
+
+fn hunt(contract: &str, seconds: u64) -> Vec<TestResult> {
+    let mut options = Options {
+        // Starts too shallow: the bug takes two calls.
+        hunt: Some(Duration::from_secs(seconds)),
+        // As a tag or `--invariant-depth` sets it, on top of the options.
+        command_line: Overrides {
+            invariant_depth: Some(1),
+            ..Overrides::default()
+        },
+        ..Options::default()
+    };
+    options.config.loop_bound = None;
+    run_fixture_with("basic", contract, contract, &options)
+}
+
+#[test]
+fn a_hunt_gets_past_a_call_whose_paths_do_not_run_out() {
+    let results = hunt("HuntInvariantTest", 15);
+    let found = verdict(&results, "invariant_not_broken()");
+    assert!(matches!(found, Verdict::Fail { .. }), "{results:?}");
+    let held = verdict(&results, "invariant_armed_once()");
+    assert!(matches!(held, Verdict::NotFound { .. }), "{results:?}");
+}
+
+#[test]
+fn a_hunt_finds_failures_and_proves_nothing() {
+    let results = hunt("HuntCheckTest", 15);
+    for (test, fails) in [
+        ("check_holds(uint8)", false),
+        ("check_reverts(uint8)", false),
+        ("check_fails(uint256)", true),
+    ] {
+        let verdict = verdict(&results, test);
+        assert_eq!(
+            matches!(verdict, Verdict::Fail { .. }),
+            fails,
+            "{results:?}"
+        );
+        assert_eq!(
+            matches!(verdict, Verdict::NotFound { .. }),
+            !fails,
+            "{results:?}"
+        );
+    }
+}
+
+#[test]
+fn one_failure_ends_a_hunts_round_for_every_invariant() {
+    let mut options = Options {
+        hunt: Some(Duration::from_secs(15)),
+        hunt_workers: 1,
+        invariant_depth: 3,
+        ..Options::default()
+    };
+    options.config.loop_bound = None;
+    let contract = "HuntOneFailureTest";
+    let results = run_fixture_with("basic", contract, contract, &options);
+    for result in &results {
+        let fails = result.signature == "invariant_not_broken()";
+        assert_eq!(
+            matches!(result.verdict, Verdict::Fail { .. }),
+            fails,
+            "{results:?}"
+        );
+        // No state is two calls deep.
+        assert!(
+            result.states.iter().skip(2).all(|&states| states == 0),
+            "{results:?}"
+        );
+        assert_eq!(result.first_to_finish, fails, "{results:?}");
+    }
+}
+
+#[test]
+fn an_invariant_another_ones_failure_cut_short_says_so() {
+    let mut options = Options {
+        hunt: Some(Duration::from_secs(15)),
+        hunt_workers: 1,
+        invariant_depth: 3,
+        ..Options::default()
+    };
+    options.config.loop_bound = None;
+    let contract = "HuntSmallFailureTest";
+    let results = run_fixture_with("basic", contract, contract, &options);
+    let found = verdict(&results, "invariant_off()");
+    assert!(matches!(found, Verdict::Fail { .. }), "{results:?}");
+    let Verdict::NotFound { rounds: 1, left } = verdict(&results, "invariant_there()") else {
+        panic!("{results:?}");
+    };
+    assert_eq!(left, "left paths or states out");
+}
+
+#[test]
+fn a_hunt_out_of_time_found_nothing() {
+    for contract in ["HuntInvariantTest", "HuntCheckTest"] {
+        for result in hunt(contract, 0) {
+            assert!(
+                matches!(result.verdict, Verdict::NotFound { .. }),
+                "{result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_hunt_puts_calls_inside_bytes_arguments() {
+    let test = "check_nobody_takes_it()";
+    let results = hunt("HuntNestedTest", 30);
+    let found = verdict(&results, test);
+    assert!(matches!(found, Verdict::Fail { .. }), "{results:?}");
+    let results = run_fixture("basic", "HuntNestedTest");
+    let bounded = verdict(&results, test);
+    assert!(matches!(bounded, Verdict::Bounded { .. }), "{results:?}");
+}
+
+#[test]
+fn a_hunt_follows_a_long_sequence_past_calls_that_lead_nowhere() {
+    let results = hunt("HuntSequenceTest", 60);
+    let found = verdict(&results, "invariant_nobody_leaps()");
+    assert!(matches!(found, Verdict::Fail { .. }), "{results:?}");
+}
+
+#[test]
+fn a_hunts_workers_find_what_one_does_and_no_more() {
+    let mut options = Options {
+        hunt: Some(Duration::from_secs(15)),
+        hunt_workers: 3,
+        command_line: Overrides {
+            invariant_depth: Some(1),
+            ..Overrides::default()
+        },
+        ..Options::default()
+    };
+    options.config.loop_bound = None;
+    let contract = "HuntInvariantTest";
+    let results = run_fixture_with("basic", contract, contract, &options);
+    let [_, _] = results.as_slice() else {
+        panic!("one result for each invariant: {results:?}");
+    };
+    let found = verdict(&results, "invariant_not_broken()");
+    assert!(matches!(found, Verdict::Fail { .. }), "{results:?}");
+    let held = verdict(&results, "invariant_armed_once()");
+    assert!(matches!(held, Verdict::NotFound { .. }), "{results:?}");
+}
+
+#[test]
+fn a_round_cut_short_judges_what_it_found() {
+    let mut options = Options {
+        hunt: Some(Duration::from_secs(10)),
+        hunt_memory: 1 << 20,
+        ..Options::default()
+    };
+    options.config.loop_bound = None;
+    let contract = "HuntCutShortTest";
+    let results = run_fixture_with("basic", contract, contract, &options);
+    let found = verdict(&results, "invariant_not_broken()");
+    assert!(matches!(found, Verdict::Fail { .. }), "{results:?}");
+}
+
+#[test]
+fn a_hunt_ends_with_its_time_when_no_round_may_hold_anything() {
+    let mut options = Options {
+        hunt: Some(Duration::from_secs(1)),
+        hunt_memory: 0,
+        ..Options::default()
+    };
+    options.config.loop_bound = None;
+    let contract = "HuntInvariantTest";
+    let results = run_fixture_with("basic", contract, contract, &options);
+    for result in &results {
+        assert!(
+            matches!(result.verdict, Verdict::NotFound { .. }),
+            "{results:?}"
+        );
+    }
 }

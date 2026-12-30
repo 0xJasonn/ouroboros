@@ -5,7 +5,7 @@ import {Cheats} from "./Cheats.sol";
 
 // Invariant tests. Each test contract's comment gives the runner's verdicts, and forge
 // 1.8.5's where they differ. forge runs every invariant 500 calls deep; the runner runs
-// `--invariant-depth` (2 by default).
+// `--invariant-depth` (2 by default), and prints a PASS only up to that depth as BOUNDED.
 
 struct FuzzSelector {
     address addr;
@@ -1010,5 +1010,36 @@ contract InvImmutableDeploysTest {
 
     function invariant_has_a_target() public view {
         assert(address(target) != address(0));
+    }
+}
+
+contract InvCallCounter {
+    uint256 public calls;
+
+    function count() external {
+        calls++;
+    }
+}
+
+/// `afterInvariant` holds after any call, but not on the state `setUp` leaves: NO_FAILURE when
+/// fuzzed.
+contract InvAfterInvariantCalledTest {
+    InvCallCounter internal target = new InvCallCounter();
+
+    function invariant_true() public pure {}
+
+    function afterInvariant() public view {
+        assert(target.calls() > 0);
+    }
+}
+
+/// `afterInvariant` fails everywhere: FAIL after one call when fuzzed, not after none.
+contract InvAfterInvariantNeverTest {
+    InvCallCounter internal target = new InvCallCounter();
+
+    function invariant_true() public pure {}
+
+    function afterInvariant() public pure {
+        assert(false);
     }
 }

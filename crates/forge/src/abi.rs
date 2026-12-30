@@ -439,11 +439,137 @@ pub fn calldata_named(
     })
 }
 
+/// More calls of `function` for a hunt: one of its `bytes` arguments is itself a call of one of
+/// `inner`, as a wallet's setup or a batch takes one, the rest free. Free bytes hold these
+/// calls too, but the offsets of the inner one's own arguments are then the decoder's to find.
+/// Each goes with the signature of the call inside. Every list has its longest length, one item
+/// in the inner call, and no call goes inside that: the calls would multiply.
+pub fn nested(
+    pool: &mut ExprPool,
+    function: &Function,
+    inner: &[Function],
+    lengths: &Lengths,
+    prefix: &str,
+) -> Result<Vec<(String, Vec<Byte>)>, Error> {
+    let longest = |lengths: &[usize]| lengths.iter().copied().max().into_iter().collect();
+    let outer = Lengths {
+        arrays: longest(&lengths.arrays),
+        bytes: longest(&lengths.bytes),
+        ..lengths.clone()
+    };
+    let single = Lengths {
+        arrays: vec![1],
+        bytes: longest(&lengths.bytes),
+        max_combinations: lengths.max_combinations,
+        ..Lengths::default()
+    };
+    let mut nested = Vec::new();
+    for (shape, call) in calldata_named(pool, function, &outer, prefix)?
+        .calls
+        .iter()
+        .enumerate()
+    {
+        let values: Vec<ArgValue> = call.args.iter().map(|arg| arg.value.clone()).collect();
+        let places = with_bytes(&values, usize::MAX, &[]).1;
+        for place in 0..places {
+            for function_inside in inner {
+                let prefix = format!("{prefix}{shape}_{place}_{}_", function_inside.name);
+                for within in calldata_named(pool, function_inside, &single, &prefix)?.calls {
+                    if nested.len() >= lengths.max_combinations {
+                        return Ok(nested);
+                    }
+                    let chunks = chunked(pool, &within.calldata);
+                    let (values, _) = with_bytes(&values, place, &chunks);
+                    nested.push((
+                        function_inside.signature(),
+                        symbolic_calldata(pool, function, &values),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(nested)
+}
+
+/// Whether `function` takes a list or bytes, so a call of it holds offsets.
+pub fn is_dynamic(function: &Function) -> bool {
+    !paths(function, &Lengths::default()).is_empty()
+}
+
+/// `values` with the `bytes` argument that is the `place`th in order replaced by `chunks`, and
+/// how many there are.
+fn with_bytes(
+    values: &[ArgValue],
+    place: usize,
+    chunks: &[(ExprId, usize)],
+) -> (Vec<ArgValue>, usize) {
+    fn replace(
+        value: &ArgValue,
+        place: usize,
+        chunks: &[(ExprId, usize)],
+        seen: &mut usize,
+    ) -> ArgValue {
+        let mut all = |items: &[ArgValue]| -> Vec<ArgValue> {
+            (items.iter())
+                .map(|item| replace(item, place, chunks, seen))
+                .collect()
+        };
+        match value {
+            ArgValue::Bytes { text: false, .. } => {
+                *seen += 1;
+                if *seen == place.saturating_add(1) {
+                    ArgValue::Bytes {
+                        text: false,
+                        chunks: chunks.to_vec(),
+                    }
+                } else {
+                    value.clone()
+                }
+            }
+            ArgValue::Array { dynamic, items } => ArgValue::Array {
+                dynamic: *dynamic,
+                items: all(items),
+            },
+            ArgValue::Tuple(items) => ArgValue::Tuple(all(items)),
+            ArgValue::Scalar(..) | ArgValue::Bytes { text: true, .. } => value.clone(),
+        }
+    }
+    let mut seen = 0;
+    let values = values
+        .iter()
+        .map(|value| replace(value, place, chunks, &mut seen))
+        .collect();
+    (values, seen)
+}
+
+/// `bytes` as words, the last one shorter if they don't fill it.
+fn chunked(pool: &mut ExprPool, bytes: &[Byte]) -> Vec<(ExprId, usize)> {
+    bytes
+        .chunks(32)
+        .map(|chunk| {
+            let mut word = None;
+            for byte in chunk {
+                let byte = match *byte {
+                    Byte::Concrete(value) => sorted(pool.bv_const(U256::from(value), Width::BYTE)),
+                    Byte::Symbolic(id) => id,
+                };
+                word = Some(match word {
+                    Some(word) => sorted(pool.concat(word, byte)),
+                    None => byte,
+                });
+            }
+            let Some(word) = word else {
+                unreachable!("a chunk has a byte")
+            };
+            (word, chunk.len())
+        })
+        .collect()
+}
+
 /// The real 4-byte selector of `function`: the one the bytecode's dispatcher checks. For a
-/// function whose ABI was recovered from bytecode (`--target` against an unverified contract,
-/// see [`crate::bytecode`]) the name is `fn@<selector>` and its canonical signature does not
-/// hash to that selector, so the selector is read back from the name. For every other
-/// function this is just [`Function::selector`].
+/// function whose ABI was recovered from bytecode (see [`crate::bytecode`]) the name is
+/// `fn@<selector>` and its canonical signature does not hash to that selector, so the selector is
+/// read back from the name. For every other function this is just [`Function::selector`].
 pub fn real_selector(function: &Function) -> [u8; 4] {
     if let Some(hex) = function.name.strip_prefix(crate::bytecode::RECOVERED)
         && let Ok(bytes) = <[u8; 4] as alloy_primitives::hex::FromHex>::from_hex(hex)
@@ -504,6 +630,7 @@ pub fn show(pool: &ExprPool, model: &Model, arg: &Arg) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_dyn_abi::{DynSolValue, JsonAbiExt as _};
 
     #[test]
     fn a_verified_functions_real_selector_is_its_abi_selector() {
@@ -527,5 +654,80 @@ mod tests {
         // `@` can't open a real identifier, so a verified name is never read as a selector.
         let function = Function::parse("balanceOf(address)").unwrap();
         assert_eq!(real_selector(&function), function.selector().0);
+    }
+
+    #[test]
+    fn a_nested_call_is_the_bytes_argument() {
+        let function = Function::parse("run(address,bytes[],string)").unwrap();
+        let inner = [
+            Function::parse("setup(address[],uint256,bytes)").unwrap(),
+            Function::parse("batch(bytes[])").unwrap(),
+        ];
+        let mut pool = ExprPool::new();
+        let calls = nested(&mut pool, &function, &inner, &Lengths::default(), "c_").unwrap();
+        // Either item of the list takes either call.
+        assert_eq!(calls.len(), 4);
+        for (inside, calldata) in calls {
+            let model = Model::new();
+            let bytes: Vec<u8> = calldata
+                .iter()
+                .map(|byte| match *byte {
+                    Byte::Concrete(value) => value,
+                    Byte::Symbolic(id) => evaluated(&pool, &model, id).to::<u8>(),
+                })
+                .collect();
+            let (selector, arguments) = bytes.split_at(4);
+            assert_eq!(selector, function.selector().as_slice());
+            let values = function.abi_decode_input(arguments).unwrap();
+            let [_, DynSolValue::Array(items), _] = values.as_slice() else {
+                panic!("{values:?}");
+            };
+            let within = inner
+                .iter()
+                .find(|inner| inner.signature() == inside)
+                .unwrap();
+            let decoded: Vec<Vec<DynSolValue>> = items
+                .iter()
+                .filter_map(DynSolValue::as_bytes)
+                .filter_map(|bytes| bytes.strip_prefix(within.selector().as_slice()))
+                .map(|arguments| within.abi_decode_input(arguments).unwrap())
+                .collect();
+            let [arguments] = decoded.as_slice() else {
+                panic!("{inside}: {decoded:?}");
+            };
+            assert_eq!(arguments.len(), within.inputs.len());
+        }
+    }
+
+    #[test]
+    fn a_function_without_bytes_has_no_call_inside() {
+        let inner = [Function::parse("batch(bytes[])").unwrap()];
+        let mut pool = ExprPool::new();
+        for signature in ["pay(address,uint256)", "name(string)", "list(uint256[])"] {
+            let function = Function::parse(signature).unwrap();
+            let calls = nested(&mut pool, &function, &inner, &Lengths::default(), "c_").unwrap();
+            assert_eq!(calls, [], "{signature}");
+        }
+    }
+
+    #[test]
+    fn nested_calls_stop_at_the_most_combinations() {
+        let function = Function::parse("run(bytes[])").unwrap();
+        let inner = [Function::parse("batch(bytes[])").unwrap()];
+        let lengths = Lengths {
+            max_combinations: 2,
+            bytes: vec![32],
+            arrays: vec![2],
+            ..Lengths::default()
+        };
+        let mut pool = ExprPool::new();
+        let calls = nested(&mut pool, &function, &inner, &lengths, "c_").unwrap();
+        assert_eq!(calls.len(), 2);
+        let one = Lengths {
+            max_combinations: 1,
+            ..lengths
+        };
+        let calls = nested(&mut pool, &function, &inner, &one, "d_").unwrap();
+        assert_eq!(calls.len(), 1);
     }
 }

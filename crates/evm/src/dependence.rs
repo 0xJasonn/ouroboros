@@ -58,7 +58,7 @@ pub struct Dependence {
     /// Vertex `v`'s successors are `succ[succ_start[v]..succ_start[v + 1]]`.
     succ_start: Vec<u32>,
     succ: Vec<u32>,
-    /// Made on the first [`Dependence::controls`]: most callers only ask for post-dominators.
+    /// Made on the first [`Dependence::controls`].
     controls: OnceCell<Controls>,
 }
 

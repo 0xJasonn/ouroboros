@@ -1,6 +1,7 @@
 //! Foundry's cheatcodes and halmos's svm, run by the engine: a call to either address does
-//! what the cheat says instead of running code. A selector the engine doesn't know leaves
-//! the path stuck, so a run that needs it is never reported as complete.
+//! what the cheat says instead of running code. A selector that is no cheat in forge's `Vm`
+//! reverts, as in forge; a cheat neither the engine nor the [`Host`] runs, or a selector svm
+//! doesn't have, leaves the path stuck, so a run that needs it is never reported as complete.
 
 pub mod table;
 
@@ -15,17 +16,19 @@ use super::account::{
     hashed_address,
 };
 use super::expect;
+use super::identity::decided_bytes;
 use super::mock;
 use super::{
-    CALL_DEPTH_LIMIT, CHEATCODES, Call, CalldataTarget, Config, Created, EnvOr, EnvType, Exit,
-    Frame, Halt, Host, Machine, Next, Prank, Resume, StuckReason, address_word, word_address,
+    CALL_DEPTH_LIMIT, CHEATCODES, Call, CalldataChoice, CalldataTarget, Config, Created, EnvOr,
+    EnvType, Exit, Frame, Halt, Host, Machine, Next, Offer, Prank, Resume, StuckReason,
+    address_word, word_address,
 };
 use crate::alias::{self, Bounds as _};
 use crate::calldata::{CALLDATA, CallInput, padded};
 use crate::forge_env::CREATE2_DEPLOYER;
 use crate::hardfork::Hardfork;
 use crate::layout::{self, OVERRUN, Stop};
-use crate::memory::{Byte, ReturnData};
+use crate::memory::{Byte, ENUMERATED_OFFSETS, ReturnData};
 use crate::program::{Pc, Program};
 use crate::storage::Storage;
 use crate::word::{self, Word, well_sorted};
@@ -47,9 +50,15 @@ pub(super) fn arg(pool: &mut ExprPool, args: &[Byte], index: usize) -> Word {
 }
 
 pub(super) fn concrete_arg(pool: &mut ExprPool, args: &[Byte], index: usize) -> Result<U256, Exit> {
-    arg(pool, args, index)
-        .concrete()
-        .ok_or(Exit::Stuck(StuckReason::SymbolicCheatArgument))
+    known(arg(pool, args, index))
+}
+
+/// The value of an argument a cheat can't run without.
+fn known(word: Word) -> Result<U256, Exit> {
+    match word {
+        Word::Concrete(value) => Ok(value),
+        Word::Symbolic(id) => Err(Exit::Open(id)),
+    }
 }
 
 pub(super) fn address_arg(
@@ -76,9 +85,7 @@ fn sequence_arg(
 ) -> Result<Vec<Byte>, Exit> {
     let offset = concrete_arg(pool, args, index)?;
     let length = padded(args, offset, 32, Byte::Concrete(0));
-    let length = word::from_bytes(pool, &length)
-        .concrete()
-        .ok_or(Exit::Stuck(StuckReason::SymbolicCheatArgument))?
+    let length = known(word::from_bytes(pool, &length))?
         .checked_mul(U256::from(element))
         .ok_or(Exit::Stuck(StuckReason::InvalidCheatArgument))?;
     let start = offset.saturating_add(U256::from(32u8));
@@ -161,8 +168,7 @@ fn string_arg(pool: &mut ExprPool, args: &[Byte], index: usize) -> Result<String
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// `CheatcodeError(message)`, as forge reverts a failed cheat.
-/// [`cheat_args_overrun`] for arguments that may be symbolic: false where an offset or
+/// [`table::cheat_args_overrun`] for arguments that may be symbolic: false where an offset or
 /// length it reads is.
 fn args_overrun(selector: [u8; 4], args: &[Byte]) -> bool {
     let Some(params) = params_of(selector) else {
@@ -179,6 +185,7 @@ fn args_overrun(selector: [u8; 4], args: &[Byte]) -> bool {
     layout::decode(params, args.len(), &word) == Err(Stop::Overrun)
 }
 
+/// `CheatcodeError(message)`, as forge reverts a failed cheat.
 pub(super) fn cheatcode_error(message: &str) -> Vec<Byte> {
     table::cheatcode_error(message)
         .into_iter()
@@ -264,7 +271,119 @@ fn holds(pool: &mut ExprPool, assertion: Assertion, a: Word, b: Word) -> ExprId 
     }
 }
 
+/// The bitvector variables in `bytes`, as words.
+fn word_variables(pool: &mut ExprPool, bytes: &[Byte]) -> Vec<ExprId> {
+    let roots: Vec<ExprId> = bytes
+        .iter()
+        .filter_map(|byte| match *byte {
+            Byte::Symbolic(id) => Some(id),
+            Byte::Concrete(_) => None,
+        })
+        .collect();
+    let mut words = Vec::new();
+    for var in pool.vars_in_order(&roots) {
+        let Sort::BitVec(width) = pool.var_sort(var) else {
+            continue;
+        };
+        let var = pool.var_expr(var);
+        let by = Width::WORD.bits() - width.bits();
+        words.push(if by == 0 {
+            var
+        } else {
+            well_sorted(pool.zero_extend(by, var))
+        });
+    }
+    words
+}
+
 impl Machine {
+    /// [`Self::cheat`] with every argument it needs the value of known: read off the path's
+    /// constraints, or, where the path leaves a few values, a split on the next of them, after
+    /// which each side runs the cheat again. An argument is read before the cheat changes
+    /// anything, so running it again starts from the same state.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the call's inputs, each needed here"
+    )]
+    pub(super) fn cheat_with_values(
+        &mut self,
+        pool: &mut ExprPool,
+        config: &Config,
+        host: &dyn Host,
+        callee: (Address, bool),
+        input: &[Byte],
+        ret: Ret,
+        pc: Pc,
+    ) -> Result<Next, Exit> {
+        let open = match self.cheat(pool, config, host, callee, input, ret, pc) {
+            Err(Exit::Open(word)) => word,
+            done => return done,
+        };
+        let stuck = || Exit::Stuck(StuckReason::SymbolicCheatArgument);
+        // A loop's exit pins its count by two bounds, which the constraints alone don't show.
+        let mut known = self.constraints.clone();
+        for var in word_variables(pool, input) {
+            if let Some(&[value]) = self.few_values(pool, var).as_deref() {
+                let value = pool.word(value);
+                known.push(well_sorted(pool.eq(var, value)));
+            }
+        }
+        let decided = decided_bytes(pool, &known, input).map_err(|_| stuck())?;
+        let open = if decided == input {
+            open
+        } else {
+            match self.cheat(pool, config, host, callee, &decided, ret, pc) {
+                Err(Exit::Open(word)) => word,
+                done => return done,
+            }
+        };
+        // The argument's own values, or else those of a variable it is made of, as the memory
+        // written after an array of symbolic length is.
+        if let Some(cond) = self.next_value(pool, open) {
+            return Ok(Next::Split { cond });
+        }
+        for var in word_variables(pool, &[Byte::Symbolic(open)]) {
+            if let Some(cond) = self.next_value(pool, var) {
+                return Ok(Next::Split { cond });
+            }
+        }
+        Err(stuck())
+    }
+
+    /// The next of the few values `word` can take for the path to split on, `None` if it can
+    /// take more or a split would change nothing. `word` may be a single byte, as a
+    /// selector's are.
+    fn next_value(&self, pool: &mut ExprPool, word: ExprId) -> Option<ExprId> {
+        let Sort::BitVec(width) = pool.sort(word) else {
+            return None;
+        };
+        for value in self.few_values(pool, word)? {
+            let value = well_sorted(pool.bv_const(value, width));
+            let cond = well_sorted(pool.eq(word, value));
+            let excluded = well_sorted(pool.not(cond));
+            if pool.bool_value(cond) == Some(false) || self.constraints.contains(&excluded) {
+                continue;
+            }
+            // Equal to it already, yet still not read as it.
+            let settled = pool.bool_value(cond).is_some() || self.constraints.contains(&cond);
+            return (!settled).then_some(cond);
+        }
+        None
+    }
+
+    /// The values `word` can take, by its form or its bounds on the path, if there are a few.
+    fn few_values(&self, pool: &ExprPool, word: ExprId) -> Option<Vec<U256>> {
+        pool.values(word, ENUMERATED_OFFSETS).or_else(|| {
+            let (lower, upper) = self.bounds.ask(pool, &self.constraints, |bounds| {
+                (bounds.lower(pool, word), bounds.upper(pool, word))
+            });
+            let lower = lower.unwrap_or_default();
+            let count = usize::try_from(upper?.checked_sub(lower)?).ok()?;
+            (count < ENUMERATED_OFFSETS)
+                .then(|| (0..=count).map(|step| lower + U256::from(step)).collect())
+        })
+    }
+
     /// A call to the cheatcode address or to svm, with `input` as its calldata.
     #[expect(
         clippy::too_many_arguments,
@@ -282,9 +401,10 @@ impl Machine {
     ) -> Result<Next, Exit> {
         let mut selector = [0u8; 4];
         for (slot, byte) in selector.iter_mut().zip(input) {
-            *slot = byte
-                .concrete()
-                .ok_or(Exit::Stuck(StuckReason::SymbolicCheatArgument))?;
+            *slot = match *byte {
+                Byte::Concrete(value) => value,
+                Byte::Symbolic(id) => return Err(Exit::Open(id)),
+            };
         }
         let args = input.get(4..).unwrap_or_default();
         let cheat = match table::route(to, selector, input.len()) {
@@ -835,7 +955,7 @@ impl Machine {
             Cheat::GetNonce => {
                 // As `load`: an address that is no account's has nonce zero.
                 let address = arg(pool, args, 0);
-                let nonce = match self.resolve(pool, address, Lookup::Code)? {
+                let nonce = match self.resolve(pool, address, Lookup::Nonce)? {
                     Ok(Resolved::Account(account)) => self.world.nonce(account),
                     Ok(Resolved::Fresh(_)) => 0,
                     Err(cond) => return Ok(Next::Split { cond }),
@@ -854,7 +974,7 @@ impl Machine {
                         selector,
                     })
                 })?;
-                let account = match self.resolve(pool, address, Lookup::Code)? {
+                let account = match self.resolve(pool, address, Lookup::Nonce)? {
                     Ok(Resolved::Account(account)) => account,
                     Ok(Resolved::Fresh(address)) => {
                         let id = self.world.next_id();
@@ -873,7 +993,7 @@ impl Machine {
             Cheat::ResetNonce => {
                 // As `getNonce`: an address that is no account's keeps nonce zero.
                 let address = arg(pool, args, 0);
-                let account = match self.resolve(pool, address, Lookup::Code)? {
+                let account = match self.resolve(pool, address, Lookup::Nonce)? {
                     Ok(Resolved::Account(account)) => Some(account),
                     Ok(Resolved::Fresh(_)) => None,
                     Err(cond) => return Ok(Next::Split { cond }),
@@ -888,8 +1008,7 @@ impl Machine {
                 }
             }
             Cheat::Etch => {
-                // As `store`, but a symbolic address may also be a precompile, which forge
-                // refuses.
+                // As `store`: a symbolic address may also be a precompile, which forge refuses.
                 let address = arg(pool, args, 0);
                 let account = match self.resolve(pool, address, Lookup::Call)? {
                     Ok(Resolved::Account(account)) => account,
@@ -973,7 +1092,7 @@ impl Machine {
                     .ok()
                     .and_then(Width::new)
                     .ok_or(Exit::Stuck(StuckReason::InvalidCheatArgument))?;
-                let var = pool.fresh_var(&name, Sort::BitVec(width));
+                let var = self.fresh_input(pool, &name, Sort::BitVec(width));
                 self.created.push_back(Created::Var(var));
                 let wide = well_sorted(pool.zero_extend(256 - width.bits(), var));
                 let mut value = Word::from_expr(pool, wide);
@@ -989,7 +1108,7 @@ impl Machine {
                 let name = symbol_name(&string_arg(pool, args, 0)?);
                 let value = match fresh {
                     Fresh::Word => {
-                        let var = pool.fresh_var(&name, Sort::BitVec(Width::WORD));
+                        let var = self.fresh_input(pool, &name, Sort::BitVec(Width::WORD));
                         self.created.push_back(Created::Var(var));
                         var
                     }
@@ -997,7 +1116,7 @@ impl Machine {
                     Fresh::Bool => self.fresh_extended(pool, &name, width(1)),
                     Fresh::Bytes4 => {
                         // Left-aligned, as `bytes4` is in a word.
-                        let var = pool.fresh_var(&name, Sort::BitVec(width(32)));
+                        let var = self.fresh_input(pool, &name, Sort::BitVec(width(32)));
                         self.created.push_back(Created::Var(var));
                         let zeros = well_sorted(pool.bv_const(U256::ZERO, width(224)));
                         well_sorted(pool.concat(var, zeros))
@@ -1055,9 +1174,7 @@ impl Machine {
                     .filter(|created| matches!(created, Created::Calldata { .. }))
                     .count();
                 let prefix = format!("calldata{earlier}_");
-                let choices = host
-                    .calldata(pool, &target, include_view, &prefix)
-                    .map_err(|reason| Exit::Stuck(StuckReason::Calldata(reason)))?;
+                let choices = self.offered(pool, host, target, include_view, prefix)?;
                 if choices.is_empty() {
                     return Err(Exit::Stuck(StuckReason::Calldata(String::from(
                         "the contract has no functions to call",
@@ -1071,15 +1188,12 @@ impl Machine {
             }
             Cheat::SetArbitraryStorage { overwrite_arg } => {
                 let account = address_arg(pool, args, 0)?;
-                let overwrite = if overwrite_arg {
-                    match concrete_arg(pool, args, 1)? {
+                let overwrite = overwrite_arg
+                    && match concrete_arg(pool, args, 1)? {
                         U256::ZERO => false,
                         U256::ONE => true,
                         _ => return Err(Exit::Stuck(StuckReason::InvalidCheatArgument)),
-                    }
-                } else {
-                    false
-                };
+                    };
                 self.mark_arbitrary(account, overwrite);
             }
             Cheat::SymbolicStorage => {
@@ -1111,18 +1225,19 @@ impl Machine {
         self.cheat_return(pool, ret, returned, true)
     }
 
-    /// Returns `bytes`, the calldata of `signature` that `createCalldata` picked for this
-    /// path, from the cheat's call.
+    /// Returns the calldata of `choice`, which `createCalldata` picked for this path, from
+    /// the cheat's call.
     pub(super) fn chosen(
         &mut self,
         pool: &mut ExprPool,
         ret: Ret,
-        signature: String,
-        bytes: Vec<Byte>,
+        choice: CalldataChoice,
     ) -> Result<(), Exit> {
-        let returned = encode_bytes(&bytes);
-        self.created
-            .push_back(Created::Calldata { signature, bytes });
+        let returned = encode_bytes(&choice.bytes);
+        self.created.push_back(Created::Calldata {
+            signature: choice.signature,
+            bytes: choice.bytes,
+        });
         self.cheat_return(pool, ret, returned, true)?;
         self.frame.index += 1;
         Ok(())
@@ -1173,14 +1288,40 @@ impl Machine {
                 .collect(),
             labels: self.labels.iter().copied().collect(),
         };
-        let choices = host
-            .calldata(pool, &target, false, &prefix)
-            .map_err(|reason| Exit::Stuck(StuckReason::Calldata(reason)))?;
+        let choices = self.offered(pool, host, target, false, prefix)?;
         Ok(Next::Choose {
             choices,
             ret,
             execute: true,
         })
+    }
+
+    /// The calls `host` offers for `target`, or offered the first path that asked.
+    fn offered(
+        &self,
+        pool: &mut ExprPool,
+        host: &dyn Host,
+        target: CalldataTarget,
+        include_view: bool,
+        prefix: String,
+    ) -> Result<Vec<CalldataChoice>, Exit> {
+        let earlier = self.tx.offers.borrow().iter().find_map(|offer| {
+            (offer.prefix == prefix && offer.include_view == include_view && offer.target == target)
+                .then(|| offer.choices.clone())
+        });
+        if let Some(choices) = earlier {
+            return Ok(choices);
+        }
+        let choices = host
+            .calldata(pool, &target, include_view, &prefix)
+            .map_err(|reason| Exit::Stuck(StuckReason::Calldata(reason)))?;
+        self.tx.offers.borrow_mut().push(Offer {
+            target,
+            include_view,
+            prefix,
+            choices: choices.clone(),
+        });
+        Ok(choices)
     }
 
     /// Makes `executeFromHere`'s `call` for this path, a function's signature and its
@@ -1190,14 +1331,14 @@ impl Machine {
         &mut self,
         pool: &mut ExprPool,
         ret: Ret,
-        call: Option<(String, Vec<Byte>)>,
+        call: Option<CalldataChoice>,
     ) -> Result<(), Exit> {
         // A call too deep to start is recorded as none, so the counterexample doesn't show
         // a call that never ran.
         let call = call.filter(|_| self.callers.len() < CALL_DEPTH_LIMIT);
-        let bytes = call.as_ref().map(|(_, bytes)| bytes.clone());
+        let bytes = call.as_ref().map(|call| call.bytes.to_vec());
         self.created.push_back(Created::Reentry {
-            call,
+            call: call.map(|call| (call.signature, call.bytes)),
             bounded: false,
         });
         let program = self.world.code.get(&self.frame.call.account).map(Rc::clone);
@@ -1216,6 +1357,7 @@ impl Machine {
             callvalue: Word::Concrete(U256::ZERO),
             calldata: CallInput::from_bytes(bytes),
             is_static: current.is_static,
+            most_gas: current.most_gas,
         };
         let world = self.world.clone();
         self.reentries += 1;
@@ -1223,7 +1365,8 @@ impl Machine {
         Ok(())
     }
 
-    /// A Foundry cheat only the host runs, which takes concrete arguments.
+    /// A Foundry cheat only the host runs, which takes concrete arguments, but for `envOr`'s
+    /// default ([`Self::env_or_symbolic`]).
     fn host_cheat(
         &mut self,
         pool: &mut ExprPool,
@@ -1288,7 +1431,6 @@ impl Machine {
         }
     }
 
-    /// A fresh variable `width` bits wide, as a word with the bits above it zero.
     /// Kontrol's `kevm.fresh*` cheat `fresh`, whose value is named by its last argument if
     /// `named`, as Kontrol names it otherwise.
     fn kevm_fresh(
@@ -1320,7 +1462,7 @@ impl Machine {
                     // A word whose bits from 8n up are clear: a shift by 256 clears every
                     // bit, so `n = 32` leaves it unbounded. Kontrol doesn't run the cheat
                     // for `n` outside 1..=32, so those paths are assumed away.
-                    let var = pool.fresh_var(&name, Sort::BitVec(Width::WORD));
+                    let var = self.fresh_input(pool, &name, Sort::BitVec(Width::WORD));
                     self.created.push_back(Created::Var(var));
                     let n = bytes.expr(pool);
                     let shift = word::bin(pool, BinOp::Shl, Word::Concrete(U256::from(3)), bytes);
@@ -1383,7 +1525,7 @@ impl Machine {
             .ok()
             .filter(|&size| size <= config.memory_limit.get())
             .ok_or(Exit::Halt(Halt::MemoryLimit))?;
-        let array = pool.fresh_var(name, CALLDATA);
+        let array = self.fresh_input(pool, name, CALLDATA);
         self.created.push_back(Created::Bytes { array, size });
         let mut bytes = Vec::with_capacity(size);
         for index in 0..size {
@@ -1394,8 +1536,17 @@ impl Machine {
         Ok(encode_bytes(&bytes))
     }
 
+    /// The variable a cheat that makes one gives, to be added to [`Machine::created`]: the
+    /// transaction's paths that made as many values before share it, as they do the calls a host
+    /// offers ([`super::Tx::offers`]), so ones that split before the cheat may merge after.
+    fn fresh_input(&self, pool: &mut ExprPool, name: &str, sort: Sort) -> ExprId {
+        let key = (self.created.len(), name.to_owned(), sort);
+        *(self.tx.inputs.borrow_mut().entry(key)).or_insert_with(|| pool.fresh_var(name, sort))
+    }
+
+    /// A fresh variable `width` bits wide, as a word with the bits above it zero.
     fn fresh_extended(&mut self, pool: &mut ExprPool, name: &str, width: Width) -> ExprId {
-        let var = pool.fresh_var(name, Sort::BitVec(width));
+        let var = self.fresh_input(pool, name, Sort::BitVec(width));
         self.created.push_back(Created::Var(var));
         well_sorted(pool.zero_extend(256 - width.bits(), var))
     }
@@ -1520,11 +1671,11 @@ impl Machine {
         args: &[Byte],
     ) -> Result<Result<(Address, Address), ExprId>, Exit> {
         let (first, second) = (arg(pool, args, 0), arg(pool, args, 1));
-        let first = match self.resolve(pool, first, Lookup::Code)? {
+        let first = match self.resolve(pool, first, Lookup::Nonce)? {
             Ok(first) => first,
             Err(cond) => return Ok(Err(cond)),
         };
-        let second = match self.resolve(pool, second, Lookup::Code)? {
+        let second = match self.resolve(pool, second, Lookup::Nonce)? {
             Ok(second) => second,
             Err(cond) => return Ok(Err(cond)),
         };

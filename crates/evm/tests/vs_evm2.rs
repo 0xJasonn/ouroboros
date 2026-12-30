@@ -422,6 +422,13 @@ impl StateChangeSink for Written {
 
 fn spec_of(hardfork: Hardfork) -> SpecId {
     match hardfork {
+        Hardfork::Frontier => SpecId::FRONTIER,
+        Hardfork::Homestead => SpecId::HOMESTEAD,
+        Hardfork::TangerineWhistle => SpecId::TANGERINE,
+        Hardfork::SpuriousDragon => SpecId::SPURIOUS_DRAGON,
+        Hardfork::Byzantium => SpecId::BYZANTIUM,
+        Hardfork::Petersburg => SpecId::PETERSBURG,
+        Hardfork::Istanbul => SpecId::ISTANBUL,
         Hardfork::Berlin => SpecId::BERLIN,
         Hardfork::London => SpecId::LONDON,
         Hardfork::Paris => SpecId::MERGE,
@@ -965,10 +972,8 @@ fn assemble_mem(items: &[MemItem]) -> Vec<u8> {
     code
 }
 
-/// A model in which the calldata variables hold `calldata`, over every variable the
-/// paths mention.
-/// Assigns the calldata variables from `calldata` and the initial storage variable from
-/// `storage`.
+/// A model of every variable in `roots`: the calldata variables hold `calldata`, and the
+/// initial storage variable holds `storage`.
 fn inputs_model(
     pool: &ExprPool,
     roots: &[ExprId],
@@ -1024,18 +1029,20 @@ fn byte_value(evaluator: &mut Evaluator<'_>, byte: Byte) -> u8 {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 
-    /// Explored with symbolic calldata, exactly one path holds for the transaction's
-    /// calldata, and under it that path returns what evm2 returns.
+    /// Explored with symbolic calldata, at least one path holds for the transaction's
+    /// calldata, and under it each that does returns what evm2 returns. More than one can: a
+    /// load's split on where writes landed has a side for a copy that starts at a place, which
+    /// a copy too short to reach the load from there is on beside the side where it missed.
     #[test]
     fn symbolic_memory_matches_evm2_under_each_input(
         items in prop::collection::vec(mem_item(), 1..12),
         tx in tx(),
     ) {
-        symbolic_matches_evm2(&assemble_mem(&items), &tx)?;
+        symbolic_paths_match_evm2(&assemble_mem(&items), &tx)?;
     }
 
     /// A constructor whose arguments are symbolic calldata: it returns its code size, a
-    /// copy of its code from `offset`, possibly past the end, and a mark if `threshold`
+    /// copy of its code from `offset`, possibly past the end, and a mark unless `threshold`
     /// exceeds its first argument word, all of which evm2 agrees with under each input.
     #[test]
     fn symbolic_constructor_arguments_match_evm2(
@@ -1092,6 +1099,14 @@ const CREATE2_PROBER: [u8; 98] = [
 /// Explored with symbolic calldata, exactly one path of `code` holds for `tx`'s calldata,
 /// and under it that path ends as `code` does in evm2.
 fn symbolic_matches_evm2(code: &[u8], tx: &Tx) -> Result<(), TestCaseError> {
+    let holding = symbolic_paths_match_evm2(code, tx)?;
+    prop_assert_eq!(holding, 1, "paths holding for the calldata");
+    Ok(())
+}
+
+/// Explored with symbolic calldata, how many paths of `code` hold for `tx`'s calldata, at least
+/// one, each of which ends under it as `code` does in evm2.
+fn symbolic_paths_match_evm2(code: &[u8], tx: &Tx) -> Result<usize, TestCaseError> {
     let mut pool = ExprPool::new();
     let env = Env {
         calldata: Calldata::Symbolic {
@@ -1135,37 +1150,40 @@ fn symbolic_matches_evm2(code: &[u8], tx: &Tx) -> Result<(), TestCaseError> {
             holding.push(path);
         }
     }
-    prop_assert_eq!(holding.len(), 1, "paths holding for the calldata");
-    let ours = match &holding[0].outcome {
-        Outcome::AssertionFailed { pc } => {
-            return Err(TestCaseError::fail(format!(
-                "an assertion failed at {pc:?} with no cheats"
-            )));
-        }
-        Outcome::AssumedAway => {
-            return Err(TestCaseError::fail(
-                "an assume excluded a side with no cheats",
-            ));
-        }
-        Outcome::Halted(Halt::Return(ReturnData::Bytes(data))) => Halt::Return(
-            data.iter()
-                .map(|&byte| Byte::Concrete(byte_value(&mut evaluator, byte)))
-                .collect::<Vec<_>>()
-                .into(),
-        ),
-        Outcome::Halted(halt) => halt.clone(),
-        Outcome::Stuck(stuck) => {
-            prop_assert_eq!(stuck.reason.clone(), StuckReason::StepLimit);
-            return Err(TestCaseError::reject("step limit"));
-        }
-    };
-    prop_assert_eq!(
-        Some(ours),
-        evm2_halt(code, tx).ok(),
-        "code {}",
-        alloy_primitives::hex::encode(code)
-    );
-    Ok(())
+    prop_assert!(!holding.is_empty(), "no path holds for the calldata");
+    let theirs = evm2_halt(code, tx).ok();
+    for path in &holding {
+        let ours = match &path.outcome {
+            Outcome::AssertionFailed { pc } => {
+                return Err(TestCaseError::fail(format!(
+                    "an assertion failed at {pc:?} with no cheats"
+                )));
+            }
+            Outcome::AssumedAway => {
+                return Err(TestCaseError::fail(
+                    "an assume excluded a side with no cheats",
+                ));
+            }
+            Outcome::Halted(Halt::Return(ReturnData::Bytes(data))) => Halt::Return(
+                data.iter()
+                    .map(|&byte| Byte::Concrete(byte_value(&mut evaluator, byte)))
+                    .collect::<Vec<_>>()
+                    .into(),
+            ),
+            Outcome::Halted(halt) => halt.clone(),
+            Outcome::Stuck(stuck) => {
+                prop_assert_eq!(stuck.reason.clone(), StuckReason::StepLimit);
+                return Err(TestCaseError::reject("step limit"));
+            }
+        };
+        prop_assert_eq!(
+            Some(ours),
+            theirs.clone(),
+            "code {}",
+            alloy_primitives::hex::encode(code)
+        );
+    }
+    Ok(holding.len())
 }
 
 /// Creates a contract from a constructor followed by the first `args` bytes of calldata,
@@ -1320,8 +1338,8 @@ fn emit_key(code: &mut Vec<u8>, key: &Key) {
     }
 }
 
-/// The inputs of the hashes in the slot `key` names with every operand a constant, so a
-/// test can hand them to the pool as setUp's concrete execution would.
+/// The slot `key` names with every operand a constant, and the inputs of the hashes in it,
+/// so a test can hand them to the pool as setUp's concrete execution would.
 fn concrete_slot(key: &Key, value: impl Fn(&Operand) -> u16) -> (U256, Vec<Vec<u8>>) {
     let word = |value: U256| value.to_be_bytes::<32>().to_vec();
     let hash = |input: &[u8]| U256::from_be_bytes(alloy_primitives::keccak256(input).0);
@@ -1777,7 +1795,8 @@ fn initcode() -> impl Strategy<Value = Vec<u8>> {
 /// plenty. Memory past [`CREATE_MEMORY_LIMIT`] is more than this can pay for.
 const CREATE_TX_GAS: u64 = 1 << 28;
 
-/// About 12 MB is all [`CREATE_TX_GAS`] pays for, so evm2 never fails on memory first.
+/// About 12 MB is all [`CREATE_TX_GAS`] pays for, so where the engine fails on memory, evm2
+/// has run out of gas too.
 const CREATE_MEMORY_LIMIT: usize = 1 << 24;
 
 /// Where [`creator_code`] copies the initcode to.
@@ -1921,7 +1940,7 @@ proptest! {
 
     /// `BLOCKHASH` of a pushed number and of a calldata word: under a model giving
     /// `blockhash(n)` evm2's hash for the number asked, the engine returns what evm2
-    /// returns, and zero outside the window without building an expression.
+    /// returns, and for a pushed number outside the window, a concrete zero.
     #[test]
     fn block_hashes_match_evm2(
         (number, asked) in block_number().prop_flat_map(|number| (Just(number), requested(number))),
@@ -2042,7 +2061,7 @@ fn both_under(code: &[u8], code_size_limit: Option<usize>, hardfork: Hardfork) -
     (comparable(ours), theirs)
 }
 
-/// Each fork the engine runs.
+/// Each fork the engine runs from Berlin on.
 const FORKS: [Hardfork; 7] = [
     Hardfork::Berlin,
     Hardfork::London,
@@ -2055,7 +2074,7 @@ const FORKS: [Hardfork; 7] = [
 
 /// Each byte is an instruction in the same forks as in evm2: after seven `PUSH1 0`s, so no
 /// instruction lacks operands, it halts as `INVALID` does in both or in neither.
-/// `SELFDESTRUCT`, in every fork, is left out: the engine doesn't run it.
+/// `SELFDESTRUCT`, in every fork, is left out.
 #[test]
 fn each_forks_instructions_are_evm2s() {
     let tx = plain_tx();

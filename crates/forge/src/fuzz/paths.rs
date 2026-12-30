@@ -6,7 +6,7 @@
 //! ids left once branches that change no state are merged), non-reverting (relevant ids that
 //! end other than at a guard), then reached (ids some call ran) and reached non-reverting.
 //! Reverting ids leave the denominator. Reached ids come from the calls of states the
-//! campaign still held when the directed calls last refreshed their targets: the reach of an
+//! campaign still held when the closest calls were last refreshed: the reach of an
 //! evicted state's calls is dropped with it. For a function with at most 4096 relevant ids,
 //! each non-reverting id no call ran is listed with how it ends and, when a call came near,
 //! the `JUMPI` where that call left it and the side it needs.

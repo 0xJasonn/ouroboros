@@ -25,6 +25,7 @@ use crate::code::{
 };
 use crate::emit::Emits;
 use crate::expect::{End, Expects, Filter, Status};
+use crate::gas::{SStoreGas, Schedule};
 use crate::hook::{Hook, Hooks};
 use crate::mock::Mocks;
 use crate::origin::Cmp;
@@ -40,11 +41,15 @@ use crate::{
 /// The deepest frame a call may start: the transaction's own frame is depth 0, so 1025
 /// frames can run (evm2's `CALL_DEPTH_LIMIT`, checked as `depth > limit`).
 const DEPTH_LIMIT: usize = 1024;
+/// The most bytes `vm.randomBytes` draws in a campaign.
+const MAX_RANDOM_BYTES: usize = 1 << 16;
 
-// Gas from Berlin on, as evm2's `GasParams` has it.
+// Gas every fork charges alike, as evm2's `GasParams` has it; what forks change is in
+// `gas::Schedule`.
 /// A transaction's base cost.
 const TX_BASE: u64 = 21_000;
-/// Gas per calldata token: a zero byte is one token, any other byte four.
+/// Gas per calldata token: a zero byte is one token, any other byte four (from Istanbul,
+/// seventeen before).
 const TX_TOKEN: u64 = 4;
 /// EIP-7623 (Prague): what a transaction pays at least, per calldata token.
 const TX_FLOOR_TOKEN: u64 = 10;
@@ -59,41 +64,19 @@ const BLOB_GAS: u64 = 1 << 17;
 /// that exists.
 const AUTHORIZATION: u64 = 25_000;
 const AUTHORIZATION_REFUND: u64 = 12_500;
-/// EIP-2929: what touching an account or slot the transaction hasn't adds to the warm cost
-/// in the instruction's static gas.
-const COLD_ACCOUNT: u64 = 2_500;
 /// What reading a warm account costs: a call pays it for the code its target delegates to
 /// (EIP-7702), on top of the target's own access.
 const WARM_READ: u64 = 100;
-const COLD_SLOAD: u64 = 2_000;
-/// `SSTORE`'s cost when the slot is warm, and the cold slot's addition to it.
-const SSTORE_WARM: u64 = 100;
-const SSTORE_COLD: u64 = 2_100;
-/// EIP-2200 with EIP-2929: what a write to a slot unchanged in the transaction adds, setting a
-/// zero slot or changing a nonzero one, and refunds when a later write puts the original back.
-const SSTORE_SET: u64 = 19_900;
-const SSTORE_RESET: u64 = 2_800;
-/// The refund for clearing a slot: EIP-3529 (London) cut it from 15,000.
-const SSTORE_CLEARS: i64 = 4_800;
-const SSTORE_CLEARS_BERLIN: i64 = 15_000;
 /// EIP-2200: `SSTORE` fails with this much gas left or less (the call stipend).
 const SSTORE_SENTRY: i64 = 2_300;
 const CALL_VALUE: u64 = 9_000;
 const NEW_ACCOUNT: u64 = 25_000;
-/// `SELFDESTRUCT`'s cost for a cold beneficiary: the whole access, as its static gas has no
-/// warm part (EIP-2929).
-const SELFDESTRUCT_COLD: u64 = 2_600;
-/// Before London (EIP-3529), the refund for an account's first `SELFDESTRUCT`.
-const SELFDESTRUCT_REFUND: i64 = 24_000;
 const CALL_STIPEND: u64 = 2_300;
 const COPY_WORD: u64 = 3;
 const KECCAK_WORD: u64 = 6;
-const EXP_BYTE: u64 = 50;
 const LOG_TOPIC: u64 = 375;
-/// `SLOAD`'s static gas: a warm read (EIP-2929), what evm2 charges before the cold part.
-const SLOAD_STATIC: i64 = 100;
 const LOG_BYTE: u64 = 8;
-/// `CREATE`'s cost, and what a create transaction adds to its intrinsic gas.
+/// `CREATE`'s cost.
 const CREATE: u64 = 32_000;
 /// EIP-3860 (Shanghai): gas per word of initcode, for `CREATE`, `CREATE2` and create
 /// transactions.
@@ -119,9 +102,9 @@ pub struct Interp<'a, R> {
     /// the replay's sign that gas, which the symbolic engine doesn't charge,
     /// changed what ran. A precompile that runs out of gas isn't one: the engine models it.
     pub out_of_gas: Option<Address>,
-    /// Whether a revert to a state snapshot found ds-test's `failed` flag set, which fails
-    /// the test though the revert clears the flag. No later revert or transaction unsets it.
-    pub snapshot_failure: bool,
+    /// Whether the first prank made since this was last cleared lasts until `stopPrank`, as
+    /// `startPrank`'s does; `None` if none was.
+    pub first_prank_persistent: Option<bool>,
     /// The refund the last transaction got.
     pub gas_refunded: u64,
     empty: Rc<Code>,
@@ -235,7 +218,7 @@ pub type ArtifactCode<'a> = dyn Fn(&str) -> Option<Vec<u8>> + 'a;
 /// What the cheats leave from one transaction to the next besides the world and the block:
 /// pranks, mocks, snapshots, recordings, hooks, labels and the like. A fuzzer that keeps a
 /// state keeps this with it ([`Interp::carried`], [`Interp::resume`]).
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Carried {
     /// The pranks in force, each at the depth that made it, as forge 1.9 keeps them: kept from
     /// one transaction to the next, so a prank `setUp` made applies in the test.
@@ -244,6 +227,8 @@ pub struct Carried {
     /// next, and the next ID, which never goes back.
     snapshots: BTreeMap<u64, Snapshot>,
     next_snapshot: u64,
+    /// How many words `vm.random*` drew in a campaign.
+    drawn: u64,
     /// What `record` and `recordLogs` recorded.
     records: Records,
     /// The mocks the cheats made, which forge keeps from one transaction to the next.
@@ -270,6 +255,9 @@ pub struct Carried {
     /// What `blobhashes` set `BLOBHASH` to read, which no revert undoes and `revertTo` puts
     /// back as it was.
     blob_hashes: Option<Vec<U256>>,
+    /// Whether a revert to a state snapshot found ds-test's `failed` flag set, which fails
+    /// the test though the revert clears the flag. No later revert or transaction unsets it.
+    snapshot_failure: bool,
 }
 
 /// A `snapshotState`, as forge 1.9's backend keeps it: the world and the block, with the
@@ -290,8 +278,16 @@ struct Snapshot {
     symbolic: Symbolic,
 }
 
+/// Two with the same ID, as [`Carried`] compares them: what one took never changes, only how
+/// many hold it.
+impl PartialEq for Snapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.holds == other.holds
+    }
+}
+
 /// A `prank` or `startPrank`, as forge 1.9's `Prank`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Prank {
     /// The contract that made it, whose calls and creates it changes.
     setter: Address,
@@ -478,19 +474,27 @@ fn memory_gas(words: u64) -> u64 {
         .saturating_add(words.saturating_mul(words) / 512)
 }
 
-/// `EXP`'s cost for the bytes of `exponent`.
-fn exp_gas(exponent: U256) -> u64 {
-    EXP_BYTE * exponent.byte_len() as u64
+/// `EXP`'s cost for the bytes of `exponent`, at `per_byte` a byte.
+fn exp_gas(exponent: U256, per_byte: u64) -> u64 {
+    per_byte * exponent.byte_len() as u64
 }
 
-/// What an `SSTORE` of `new` adds to the warm cost (evm2's `GasParams::sstore_dynamic_gas`).
-fn sstore_gas(s: SStore, new: U256) -> u64 {
-    let cold = if s.cold { SSTORE_COLD } else { 0 };
+/// What an `SSTORE` of `new` adds to its static gas (evm2's `GasParams::sstore_dynamic_gas`):
+/// before EIP-2200 by the present value alone.
+fn sstore_gas(s: SStore, new: U256, gas: &SStoreGas) -> u64 {
+    if !gas.net {
+        return if is_zero(s.present) && !is_zero(new) {
+            gas.set
+        } else {
+            gas.reset
+        };
+    }
+    let cold = if s.cold { gas.cold } else { 0 };
     let write = if !eq(new, s.present) && eq(s.original, s.present) {
         if is_zero(s.original) {
-            SSTORE_SET
+            gas.set
         } else {
-            SSTORE_RESET
+            gas.reset
         }
     } else {
         0
@@ -498,11 +502,20 @@ fn sstore_gas(s: SStore, new: U256) -> u64 {
     cold + write
 }
 
-/// What an `SSTORE` of `new` adds to the refund counter (evm2's `GasParams::sstore_refund`).
-fn sstore_refund(s: SStore, new: U256, clears: i64) -> i64 {
+/// What an `SSTORE` of `new` adds to the refund counter (evm2's `GasParams::sstore_refund`):
+/// before EIP-2200 only clearing a slot earns one.
+fn sstore_refund(s: SStore, new: U256, gas: &SStoreGas) -> i64 {
     let SStore {
         original, present, ..
     } = s;
+    let clears = gas.clears;
+    if !gas.net {
+        return if !is_zero(present) && is_zero(new) {
+            clears
+        } else {
+            0
+        };
+    }
     if eq(new, present) {
         return 0;
     }
@@ -519,24 +532,26 @@ fn sstore_refund(s: SStore, new: U256, clears: i64) -> i64 {
     }
     if eq(original, new) {
         refund += if is_zero(original) {
-            SSTORE_SET.cast_signed()
+            gas.set.cast_signed()
         } else {
-            SSTORE_RESET.cast_signed()
+            gas.reset.cast_signed()
         };
     }
     refund
 }
 
 /// A transaction's intrinsic gas, and what EIP-7623 makes it pay at least (0 before Prague).
-/// A create also pays for making the account and, from Shanghai, for its initcode.
+/// A create also pays for making the account (from Homestead) and, from Shanghai, for its
+/// initcode.
 fn intrinsic_gas(input: &[u8], fork: Hardfork, create: bool) -> (u64, u64) {
+    let schedule = Schedule::of(fork);
     // Counted in byte-wide lanes, at most 255 bytes at a time so that none overflows: counted
     // into `usize` lanes, the loop took 2 bytes per step.
     let zeros: u64 = input
         .chunks(255)
         .map(|chunk| u64::from(chunk.iter().fold(0u8, |n, &b| n + u8::from(b == 0))))
         .sum();
-    let tokens = zeros + (input.len() as u64 - zeros) * 4;
+    let tokens = zeros + (input.len() as u64 - zeros) * schedule.nonzero_tokens;
     let floor = if fork >= Hardfork::Prague {
         TX_BASE + TX_FLOOR_TOKEN * tokens
     } else {
@@ -544,7 +559,7 @@ fn intrinsic_gas(input: &[u8], fork: Hardfork, create: bool) -> (u64, u64) {
     };
     let mut gas = TX_BASE + TX_TOKEN * tokens;
     if create {
-        gas += CREATE;
+        gas += schedule.create_tx;
         if fork >= Hardfork::Shanghai {
             gas += INITCODE_WORD * words(input.len());
         }
@@ -641,8 +656,6 @@ fn stack_halt(op: Op, height: usize, need: usize, is_static: bool) -> Halt {
 /// The address a create that reverts as expected returns, as forge gives it.
 const EXPECTED_REVERT_ADDRESS: U256 = U256::from_limbs([1, 0, 0, 0]);
 
-/// Gives `caller` the end of a call that ran no frame of its own, with `left` gas back: its
-/// output, copied to `out` in memory, and its flag.
 /// `data` ABI-encoded as `bytes`.
 fn abi_bytes(data: &[u8]) -> Vec<u8> {
     let mut encoded = U256::from(32u8).to_be_bytes::<32>().to_vec();
@@ -652,6 +665,8 @@ fn abi_bytes(data: &[u8]) -> Vec<u8> {
     encoded
 }
 
+/// Gives `caller` the end of a call that ran no frame of its own, with `left` gas back: its
+/// output, copied to `out` in memory, and its flag.
 fn write_back(caller: &mut Frame, out: (usize, usize), end: End, left: u64) {
     let n = end.output.len().min(out.1);
     slice_mut(&mut caller.memory, (out.0, n))
@@ -683,7 +698,7 @@ impl<'a, R> Interp<'a, R> {
             gas_used,
             nested_panics,
             out_of_gas,
-            snapshot_failure,
+            first_prank_persistent,
             gas_refunded,
             empty,
             origin,
@@ -716,7 +731,7 @@ impl<'a, R> Interp<'a, R> {
             gas_used,
             nested_panics,
             out_of_gas,
-            snapshot_failure,
+            first_prank_persistent,
             gas_refunded,
             empty,
             origin,
@@ -753,6 +768,7 @@ impl<R: Recorder> Interp<'_, R> {
                 pranks: BTreeMap::new(),
                 snapshots: BTreeMap::new(),
                 next_snapshot: 0,
+                drawn: 0,
                 records: Records::default(),
                 mocks: Mocks::default(),
                 emits: Emits::default(),
@@ -764,6 +780,7 @@ impl<R: Recorder> Interp<'_, R> {
                 basefee_override: None,
                 delegations: BTreeMap::new(),
                 blob_hashes: None,
+                snapshot_failure: false,
             },
             rec,
             logs: Vec::new(),
@@ -787,7 +804,7 @@ impl<R: Recorder> Interp<'_, R> {
             arbitrary_values: Generated::new(),
             nested_panics: Vec::new(),
             out_of_gas: None,
-            snapshot_failure: false,
+            first_prank_persistent: None,
             suspended: None,
             hook_reverted: None,
             artifacts: None,
@@ -841,6 +858,7 @@ impl<R: Recorder> Interp<'_, R> {
         let returns = |value: U256| Ok((true, value.to_be_bytes::<32>().to_vec()));
         let refuse = |message: &str| Ok((false, cheats::cheatcode_error(message)));
         let engine = self.config.semantics == Semantics::Engine;
+        let campaign = self.in_campaign();
         let fail = |holds: bool| match (holds, engine) {
             (true, _) => Ok((true, Vec::new())),
             (false, true) => Err(Stop::AssertionFailed),
@@ -969,6 +987,7 @@ impl<R: Recorder> Interp<'_, R> {
                     delegate,
                     used: false,
                 };
+                self.first_prank_persistent.get_or_insert(persistent);
                 self.carried.pranks.insert(depth, prank);
                 done
             }
@@ -983,7 +1002,7 @@ impl<R: Recorder> Interp<'_, R> {
                     StateSnapshot::Take => {
                         // The engine's IDs follow halmos's, from states compared as the
                         // replay can't, so they come from the path.
-                        let id = if engine {
+                        let id = if engine && !campaign {
                             u64::try_from(self.next_word(unsupported)?)
                                 .map_err(|_| unsupported())?
                         } else {
@@ -1013,6 +1032,10 @@ impl<R: Recorder> Interp<'_, R> {
                         let Some((id, snapshot)) =
                             id.and_then(|id| Some((id, self.carried.snapshots.get(&id)?)))
                         else {
+                            // Taken in an earlier transaction of a campaign, or deleted.
+                            if campaign && id.is_some_and(|id| id < self.carried.next_snapshot) {
+                                return Err(unsupported());
+                            }
                             return returns(U256::ZERO);
                         };
                         // forge swaps its whole journal in then, which the checkpoints of the
@@ -1029,7 +1052,7 @@ impl<R: Recorder> Interp<'_, R> {
                             let (_, account) = self.world.accounts.get_index(id)?;
                             account.storage.get(&ds_test_failed()).copied()
                         });
-                        self.snapshot_failure |= failed.is_some_and(|flag| !flag.is_zero());
+                        self.carried.snapshot_failure |= failed.is_some_and(|flag| !flag.is_zero());
                         let running = self.world.transaction();
                         self.world = snapshot.world.clone();
                         if self.world.transaction() != running {
@@ -1047,6 +1070,13 @@ impl<R: Recorder> Interp<'_, R> {
                     }
                     StateSnapshot::Delete => {
                         let deleted = id.is_some_and(|id| self.release(id));
+                        // Taken in an earlier transaction of a campaign, or deleted already.
+                        if !deleted
+                            && campaign
+                            && id.is_some_and(|id| id < self.carried.next_snapshot)
+                        {
+                            return Err(unsupported());
+                        }
                         returns(U256::from(u8::from(deleted)))
                     }
                     StateSnapshot::DeleteAll => {
@@ -1307,11 +1337,8 @@ impl<R: Recorder> Interp<'_, R> {
             Cheat::AttachDelegation { cross_chain_arg } => {
                 let parity = u8::try_from(word(0)).map_err(|_| unsupported())?;
                 let nonce = u64::try_from(word(3)).map_err(|_| unsupported())?;
-                let cross_chain = if cross_chain_arg {
-                    cheats::bool_arg(word(5)).ok_or_else(unsupported)?
-                } else {
-                    false
-                };
+                let cross_chain =
+                    cross_chain_arg && cheats::bool_arg(word(5)).ok_or_else(unsupported)?;
                 let chain_id = self.delegation_chain(cross_chain);
                 match self.write_delegation(
                     "attachDelegation",
@@ -1346,8 +1373,6 @@ impl<R: Recorder> Interp<'_, R> {
                 self.world.set_code_at(id, code);
                 done
             }
-            // forge 1.9 reverts a failing one with its message, `assertions_revert` being on
-            // by default.
             Cheat::GetCode => {
                 let code = self.artifact(args).ok_or_else(unsupported)?;
                 Ok((true, abi_bytes(&code)))
@@ -1382,6 +1407,8 @@ impl<R: Recorder> Interp<'_, R> {
                 });
                 done
             }
+            // forge 1.9 reverts a failing one with its message, `assertions_revert` being on
+            // by default.
             Cheat::Assert(assertion) => {
                 let (a, b) = (word(0), word(1));
                 // forge-std's `assert*` compare in the cheat, not with an opcode of the
@@ -1506,6 +1533,7 @@ impl<R: Recorder> Interp<'_, R> {
             Cheat::Random(random) => match random.draw(word) {
                 Draw::Refused(message) => refuse(&format!("vm.{}: {message}", random.name())),
                 Draw::Zero => returns(U256::ZERO),
+                Draw::Word(fits) if campaign => returns(fits.pick(self.random_word())),
                 Draw::Word(fits) => {
                     let value = self.next_word(unsupported)?;
                     if fits.holds(value) {
@@ -1516,6 +1544,15 @@ impl<R: Recorder> Interp<'_, R> {
                             value,
                         }))
                     }
+                }
+                Draw::Bytes(len) if campaign => {
+                    let len = usize::try_from(len).map_err(|_| unsupported())?;
+                    if len > MAX_RANDOM_BYTES {
+                        return Err(unsupported());
+                    }
+                    let words = std::iter::repeat_with(|| self.random_word().to_be_bytes::<32>());
+                    let bytes: Vec<u8> = words.take(len.div_ceil(32)).flatten().take(len).collect();
+                    Ok((true, abi_bytes(&bytes)))
                 }
                 Draw::Bytes(len) => Ok((true, abi_bytes(&self.next_bytes(len, unsupported)?))),
             },
@@ -1574,6 +1611,22 @@ impl<R: Recorder> Interp<'_, R> {
                 }
             }
         }
+    }
+
+    /// Whether the transactions are a fuzzer's: the engine's semantics, with no path to follow.
+    fn in_campaign(&self) -> bool {
+        self.config.semantics == Semantics::Engine && self.path_values.is_none()
+    }
+
+    /// A word for a `vm.random*` in a campaign: by how many it drew before, the block and the
+    /// sender, so that the same calls draw the same again in a replay.
+    fn random_word(&mut self) -> U256 {
+        let mut seed = self.carried.drawn.to_be_bytes().to_vec();
+        self.carried.drawn += 1;
+        seed.extend(self.block.timestamp.to_be_bytes::<32>());
+        seed.extend(self.block.number.to_be_bytes::<32>());
+        seed.extend(self.origin);
+        keccak256(&seed).into()
     }
 
     /// The path's next value, for a cheat that takes one; without a path, `unsupported`.
@@ -1715,8 +1768,6 @@ impl<R: Recorder> Interp<'_, R> {
         true
     }
 
-    /// Loads `address` as forge's journal does, which warms it, without making an account
-    /// where there is none: its index, if it has one.
     /// The prank in force at `depth`: as forge's `get_prank`, the one made at the deepest
     /// depth not below it.
     fn prank_at(&self, depth: usize) -> Option<Prank> {
@@ -1786,6 +1837,8 @@ impl<R: Recorder> Interp<'_, R> {
         }
     }
 
+    /// Loads `address` as forge's journal does, which warms it, without making an account
+    /// where there is none: its index, if it has one.
     fn load_account(&mut self, address: Address) -> Option<usize> {
         let id = self.world.find(address);
         if let Some(id) = id {
@@ -1796,10 +1849,6 @@ impl<R: Recorder> Interp<'_, R> {
         id
     }
 
-    /// `cloneAccount(source, target)`, as forge 1.9 runs it: both accounts are loaded, and
-    /// `target` gets `source`'s code, balance and nonce, and its value at each slot this
-    /// transaction has loaded of it, with the slot's value in `target` until now as its
-    /// original (zero if `target` hadn't loaded it). `target`'s other slots stay.
     /// The chain ID a delegation signs: 0 for every chain.
     fn delegation_chain(&self, cross_chain: bool) -> U256 {
         if cross_chain {
@@ -1849,6 +1898,10 @@ impl<R: Recorder> Interp<'_, R> {
         Ok(())
     }
 
+    /// `cloneAccount(source, target)`, as forge 1.9 runs it: both accounts are loaded, and
+    /// `target` gets `source`'s code, balance and nonce, and its value at each slot this
+    /// transaction has loaded of it, with the slot's value in `target` until now as its
+    /// original (zero if `target` hadn't loaded it). `target`'s other slots stay.
     fn clone_account(&mut self, source: Address, target: Address) {
         let from = self.load_account(source);
         let (code, balance, nonce) = from
@@ -1946,21 +1999,39 @@ impl<R: Recorder> Interp<'_, R> {
         self.world.balance(address)
     }
 
+    /// Adds `value` to `address`'s balance, wrapping as evm2's `add_balance` does, which
+    /// before EIP-161 makes the account even with no value.
     fn credit(&mut self, address: Address, value: U256) {
         if !is_zero(value) {
             self.world
                 .set_balance(address, &self.empty, |b| b.wrapping_add(value));
+        } else if !self.gas().empty_is_absent {
+            self.world.id(address, &self.empty);
         }
     }
 
-    /// Gives `value`, moved by a call or `SELFDESTRUCT`, to `address`, as evm2's
-    /// `State::transfer` does: the balance stops at `2^256 - 1`, and what is past it is
-    /// burned.
+    /// Gives `value`, moved by a transaction, a call or `SELFDESTRUCT`, to `address`,
+    /// as evm2's `State::transfer` does: the balance stops at `2^256 - 1`, and what is past it
+    /// is burned. Before EIP-161 that makes the account even with no value: an account
+    /// reached exists.
     fn receive(&mut self, address: Address, value: U256) {
         if !is_zero(value) {
             self.world
                 .set_balance(address, &self.empty, |b| b.saturating_add(value));
+        } else if !self.gas().empty_is_absent {
+            self.world.id(address, &self.empty);
         }
+    }
+
+    /// This fork's gas.
+    fn gas(&self) -> &'static Schedule {
+        Schedule::of(self.config.hardfork)
+    }
+
+    /// Whether `address` holds an account, for a fork before EIP-161, where reaching one
+    /// costs more for that.
+    fn exists(&self, address: Address) -> bool {
+        self.world.exists(address)
     }
 
     /// Gives `value` to the account at index `id`.
@@ -2031,6 +2102,16 @@ impl<R: Recorder> Interp<'_, R> {
         self.world.set_nonce_at(id, nonce);
     }
 
+    /// [`Interp::transact`], as forge starts each transaction of a test, which offers nothing
+    /// for its gas: with a base fee of zero, whatever `vm.fee` set, which `BASEFEE` still reads
+    /// and the block has again between transactions.
+    pub fn transact_free(&mut self, tx: &Tx) -> Outcome {
+        self.block.basefee = U256::ZERO;
+        let outcome = self.transact(tx);
+        self.block.basefee = self.carried.basefee_override.unwrap_or(U256::ZERO);
+        outcome
+    }
+
     /// A transaction, as evm2 runs one: the sender pays for its gas up front and gets back what
     /// it didn't use, and the block's coinbase gets the tip. A halted transaction keeps that
     /// payment and the sender's nonce even when the halt undoes everything else; any other
@@ -2045,6 +2126,11 @@ impl<R: Recorder> Interp<'_, R> {
         // A transaction stopped inside a callback.
         self.resume_from_hook(self.refund);
         self.hook_reverted = None;
+        // A campaign's tree can't follow a revert to an earlier transaction's snapshot, which
+        // is `unsupported`, so it needn't keep them: each holds a whole world.
+        if self.in_campaign() {
+            self.carried.snapshots.clear();
+        }
         // As the engine's `State::reverted_to`, and unlike forge.
         if let Some(pranks) = pranks
             && !matches!(outcome, Outcome::Halted(Halt::Stop | Halt::Return(_)))
@@ -2066,7 +2152,11 @@ impl<R: Recorder> Interp<'_, R> {
             }
             None => outcome,
         };
-        self.world.commit(&self.empty);
+        if self.config.one_test {
+            self.world.spare_destroyed();
+        }
+        let delete = !self.gas().empty_is_absent;
+        self.world.commit(&self.empty, delete);
         outcome
     }
 
@@ -2262,7 +2352,7 @@ impl<R: Recorder> Interp<'_, R> {
             };
             let exit = if let Some(data) = self.hook_reverted.take() {
                 Exit::Halt(Halt::Revert(data))
-            } else if R::STEP || self.carried.hooks.any() {
+            } else if R::STEP && self.rec.steps() || self.carried.hooks.any() {
                 // A frame stops only at the start of a section, so either loop can go on.
                 self.run::<true>(frame)
             } else {
@@ -2690,13 +2780,15 @@ impl<R: Recorder> Interp<'_, R> {
     }
 
     /// Makes the account a create from the account at index `from` puts at `address`, which
-    /// doesn't collide, after the create's snapshot: nonce 1 (EIP-161) and `value` from
+    /// doesn't collide, after the create's snapshot: nonce 1 from EIP-161, and `value` from
     /// `from`, which has it. An account already there keeps the wei it holds, which wraps
     /// modulo `2^256` with `value`, as in evm2's `create_account`.
     fn begin_create(&mut self, from: usize, address: Address, value: U256) -> usize {
         let account = self.world.id(address, &self.empty);
         self.world.mark_created(account);
-        self.world.bump_nonce_at(account);
+        if self.config.hardfork.created_nonce() == 1 {
+            self.world.bump_nonce_at(account);
+        }
         self.debit_at(from, value);
         self.credit_at(account, value);
         account
@@ -2712,13 +2804,14 @@ impl<R: Recorder> Interp<'_, R> {
         }
     }
 
-    /// Ends a transaction that halted with `left` gas: the refund (only after a success, and
-    /// capped by EIP-3529), the calldata floor (EIP-7623), then the sender gets back what it
+    /// Ends a transaction that halted with `left` gas: the refund (the code's only after a
+    /// success, the authorizations' always, capped at a half of the gas spent before EIP-3529
+    /// and a fifth since), the calldata floor (EIP-7623), then the sender gets back what it
     /// didn't use and the coinbase the tip, as evm2's `default_settle_gas` does.
     fn pay(&mut self, tx: &Tx, sender: usize, left: u64, success: bool, floor: u64) {
         let fork = self.config.hardfork;
         let spent = tx.gas_limit - left;
-        let quotient = if fork >= Hardfork::London { 5 } else { 2 };
+        let quotient = self.gas().refund_quotient;
         let own = if success {
             u64::try_from(self.refund).unwrap_or(0)
         } else {
@@ -2887,11 +2980,7 @@ impl<R: Recorder> Interp<'_, R> {
         let spent = isolated.limit - left;
         let used = spent.max(isolated.floor);
         let refund = if success {
-            let quotient = if self.config.hardfork >= Hardfork::London {
-                5
-            } else {
-                2
-            };
+            let quotient = self.gas().refund_quotient;
             let refund = u64::try_from(self.refund)
                 .unwrap_or(0)
                 .min(spent / quotient);
@@ -2962,16 +3051,20 @@ impl<R: Recorder> Interp<'_, R> {
             | Halt::CreateCollision
             | Halt::InvalidDeployedCode => Vec::new(),
         };
-        if code.len() > self.config.code_size_limit {
+        let schedule = self.gas();
+        if schedule.code_size_limit && code.len() > self.config.code_size_limit {
             return (Halt::InvalidDeployedCode, false, 0);
         }
         if fork >= Hardfork::London && code.first() == Some(&0xef) {
             return (Halt::InvalidDeployedCode, false, 0);
         }
         let Some(left) = left.checked_sub(CODE_DEPOSIT * code.len() as u64) else {
-            return (Halt::OutOfGas, false, 0);
+            if schedule.deposit_fails {
+                return (Halt::OutOfGas, false, 0);
+            }
+            // Frontier: the account stays, with no code.
+            return (Halt::Return(Vec::new()), true, left);
         };
-        // Analysed here, each time: measure before caching it (step 3 of the plan).
         self.world
             .set_code_at(frame.account, Rc::new(Code::new(&code, fork)));
         (Halt::Return(code), true, left)
@@ -3147,9 +3240,6 @@ impl<R: Recorder> Interp<'_, R> {
         (halt, success, created)
     }
 
-    /// Gives `caller` the end of a create that failed before its initcode ran, `status` by
-    /// evm2's account, with `left` gas back, as forge's `create_end` judges it: 0, or address
-    /// 1 if it met an expected revert.
     /// The creation code of the artifact the string at the head of `args` names.
     fn artifact(&self, args: &[u8]) -> Option<Vec<u8>> {
         let name = std::str::from_utf8(dynamic(args, 0)).ok()?;
@@ -3230,6 +3320,9 @@ impl<R: Recorder> Interp<'_, R> {
         write_back(caller, out, end, left);
     }
 
+    /// Gives `caller` the end of a create that failed before its initcode ran, `status` by
+    /// evm2's account, with `left` gas back, as forge's `create_end` judges it: 0, or address
+    /// 1 if it met an expected revert.
     fn create_failed(
         &mut self,
         caller: &mut Frame,
@@ -3520,11 +3613,10 @@ impl<R: Recorder> Interp<'_, R> {
             call.gas
         };
         let snapshot = self.world.snapshot();
-        if transfer
-            && !is_zero(value)
-            && let Some(payer) = payer
-        {
-            self.debit_at(payer, value);
+        if transfer && let Some(payer) = payer {
+            if !is_zero(value) {
+                self.debit_at(payer, value);
+            }
             self.receive(address, value);
         }
         if self.config.hardfork.has_precompile(code_address) {
@@ -3583,10 +3675,11 @@ impl<R: Recorder> Interp<'_, R> {
 
     // Kept apart from `transact`, whose state would otherwise crowd the loop's out of
     // registers: inlined, the instruction index and the code went to memory.
-    /// Runs `frame` until it halts or calls, on the code's `fast` stream. Stack heights are
-    /// checked where a section is entered; when one would under- or overflow somewhere, the
-    /// frame goes on in the `CAREFUL` copy, which runs `insts` and checks every instruction,
-    /// and so halts where evm2 does. `frame.index` is always an index into `insts`.
+    /// Runs `frame` until it halts or calls, on the code's `fast` stream, or in the
+    /// `CAREFUL` copy while the code has none. In `fast`, stack heights are checked where a
+    /// section is entered; when one would under- or overflow somewhere, the frame goes on in
+    /// the `CAREFUL` copy, which runs `insts` and checks every instruction, and so halts
+    /// where evm2 does. `frame.index` is always an index into `insts`.
     #[expect(clippy::too_many_lines, reason = "the dispatch loop")]
     #[inline(never)]
     fn run<const CAREFUL: bool>(&mut self, frame: &mut Frame) -> Exit {
@@ -3608,6 +3701,8 @@ impl<R: Recorder> Interp<'_, R> {
         // The stream's own instructions, before its padding: every jump target is below this.
         let end = insts.len().saturating_sub(PAD);
         let limit = self.config.memory_limit;
+        // The fork can't change while a frame runs.
+        let schedule = self.gas();
         // The index into the stream run of a jump target, an index into `insts`.
         macro_rules! fast {
             ($orig:expr) => {{
@@ -3906,11 +4001,11 @@ impl<R: Recorder> Interp<'_, R> {
         macro_rules! sload {
             ($key:expr) => {{
                 let key: U256 = $key;
-                record!(key, false, SLOAD_STATIC);
+                record!(key, false, schedule.sload);
                 storage_cheats!(key, Access::Sload);
                 let (value, cold) = self.world.sload(frame.account, key);
                 if cold {
-                    charge!(COLD_SLOAD);
+                    charge!(schedule.cold_sload);
                 }
                 // Once paid for: a read that runs out of gas recorded nothing.
                 paid!();
@@ -3925,7 +4020,7 @@ impl<R: Recorder> Interp<'_, R> {
             ($word:expr) => {{
                 let address = address_of($word);
                 if self.touch(address) {
-                    charge!(COLD_ACCOUNT);
+                    charge!(schedule.cold_account);
                 }
                 address
             }};
@@ -4009,7 +4104,6 @@ impl<R: Recorder> Interp<'_, R> {
                 }
             };
         }
-        // A jump to `$to` that stands for `$jumps` jumps.
         // A jump to `$target`, past the part of initcode analysed first (`Code::past`): the
         // frame goes on at the target in the code analysed whole, after the accounting `jump!`
         // does. Only where `jump!` finds no target, so the loop pays nothing for it otherwise.
@@ -4028,6 +4122,7 @@ impl<R: Recorder> Interp<'_, R> {
                 }
             }};
         }
+        // A jump to `$to` that stands for `$jumps` jumps.
         macro_rules! jump {
             ($to:expr, $jumps:expr) => {
                 jump!($to, $jumps, ())
@@ -4052,7 +4147,7 @@ impl<R: Recorder> Interp<'_, R> {
                 // Code the careful loop has now run enough of to pay for its translation: on
                 // at the target in the fast loop, unless every instruction must be stepped.
                 if CAREFUL
-                    && !R::STEP
+                    && !(R::STEP && self.rec.steps())
                     && !self.carried.hooks.any()
                     && code.careful_jump(self.config.translate_after)
                 {
@@ -4104,8 +4199,19 @@ impl<R: Recorder> Interp<'_, R> {
                 if transfers {
                     charge!(CALL_VALUE);
                 }
-                let mut cost = if self.touch(to) { COLD_ACCOUNT } else { 0 };
-                if matches!(kind, Kind::Call) && transfers && self.world.is_empty(to) {
+                // Before EIP-161 the account's existence decides, before the touch makes it.
+                let new_account = matches!(kind, Kind::Call)
+                    && if schedule.empty_is_absent {
+                        transfers && self.world.is_empty(to)
+                    } else {
+                        !self.exists(to)
+                    };
+                let mut cost = if self.touch(to) {
+                    schedule.cold_account
+                } else {
+                    0
+                };
+                if new_account {
                     cost += NEW_ACCOUNT;
                 }
                 // The delegate is read as well (evm2's `load_acc_and_calc_gas`). Warming it
@@ -4113,12 +4219,18 @@ impl<R: Recorder> Interp<'_, R> {
                 if let Some(delegate) = self.delegation(to) {
                     cost += WARM_READ;
                     if self.touch(delegate) {
-                        cost += COLD_ACCOUNT;
+                        cost += schedule.cold_account;
                     }
                 }
                 charge!(cost);
                 let left = u64::try_from(gas).unwrap_or(0);
-                let given = (left - left / 64).min(u64::try_from(asked).unwrap_or(u64::MAX));
+                let asked = u64::try_from(asked).unwrap_or(u64::MAX);
+                // Before EIP-150 what is asked for, which runs out if there isn't as much.
+                let given = if schedule.all_but_64th {
+                    (left - left / 64).min(asked)
+                } else {
+                    asked
+                };
                 charge!(given);
                 let input = slice(&frame.memory, input).to_vec();
                 frame.index = orig!(i) + 1;
@@ -4180,15 +4292,10 @@ impl<R: Recorder> Interp<'_, R> {
                         halt!(Halt::OutOfGas);
                     }
                     // `LOG` takes its topics only after paying for its data (evm2's
-                    // `log_common`). `CREATE2` takes its salt only after paying for its
-                    // initcode, as revm's `create` did: evm2's `create_with` pops it with the
-                    // other operands, so a three-word stack halts there, not followed yet.
-                    let need = if frame.is_static {
-                        need
-                    } else if inst.op == Op::Log {
+                    // `log_common`). `CREATE2` needs its salt at once: evm2's `prepare_create`
+                    // pops it with the other operands, before the size or any gas.
+                    let need = if !frame.is_static && inst.op == Op::Log {
                         need.min(2)
-                    } else if inst.op == Op::Create2 {
-                        need.min(3)
                     } else {
                         need
                     };
@@ -4197,7 +4304,7 @@ impl<R: Recorder> Interp<'_, R> {
                     }
                 }
                 gas -= cost;
-                if R::STEP {
+                if R::STEP && self.rec.steps() {
                     let pc = code.pcs.get(i).copied().unwrap_or(NONE);
                     let mut at = Executing {
                         address: frame.address,
@@ -4222,9 +4329,19 @@ impl<R: Recorder> Interp<'_, R> {
                 Op::Add => bin!(word::add),
                 Op::Mul => bin!(|a: U256, b| a.wrapping_mul(b)),
                 Op::Sub => compare!(Cmp::Sub, |a, b| word::sub(a, b)),
-                Op::Div => bin!(arith::div),
+                Op::Div => bin!(|a, b| {
+                    if R::COMPARE {
+                        self.rec.quotient(a, b);
+                    }
+                    arith::div(a, b)
+                }),
                 Op::SDiv => bin!(arith::sdiv),
-                Op::Mod => bin!(arith::rem),
+                Op::Mod => bin!(|a, b| {
+                    if R::COMPARE {
+                        self.rec.remainder(a, b);
+                    }
+                    arith::rem(a, b)
+                }),
                 Op::SMod => bin!(arith::smod),
                 Op::AddMod => {
                     let (a, b, n) = (pop!(), pop!(), pop!());
@@ -4244,7 +4361,7 @@ impl<R: Recorder> Interp<'_, R> {
                 }
                 Op::Exp => {
                     let (a, b) = (in0!(), in1!());
-                    charge!(exp_gas(b));
+                    charge!(exp_gas(b, schedule.exp_byte));
                     out!(a.wrapping_pow(b));
                 }
                 Op::SignExtend => bin!(word::signextend),
@@ -4432,24 +4549,20 @@ impl<R: Recorder> Interp<'_, R> {
                     let (key, value) = (in0!(), in1!());
                     record!(key, true, 0);
                     no_writes!();
-                    if gas + rest!() <= SSTORE_SENTRY {
+                    let priced = &schedule.sstore;
+                    if priced.net && gas + rest!() <= SSTORE_SENTRY {
                         exit!(Exit::Halt(Halt::OutOfGas));
                     }
-                    charge!(SSTORE_WARM);
+                    charge!(priced.static_gas);
                     storage_cheats!(key, Access::Sstore);
                     let s = self.world.sstore(frame.account, key, value);
-                    charge!(sstore_gas(s, value));
+                    charge!(sstore_gas(s, value, priced));
                     if R::ON {
                         self.rec.storage(frame.address, key, true);
                         let pc = code.pcs.get(orig!(i)).copied().unwrap_or(NONE);
                         self.rec.sstore(frame.address, pc, key, s.present, value);
                     }
-                    let clears = if self.config.hardfork >= Hardfork::London {
-                        SSTORE_CLEARS
-                    } else {
-                        SSTORE_CLEARS_BERLIN
-                    };
-                    self.refund += sstore_refund(s, value, clears);
+                    self.refund += sstore_refund(s, value, priced);
                     done!();
                     if CAREFUL
                         && self.suspended.is_none()
@@ -4634,10 +4747,10 @@ impl<R: Recorder> Interp<'_, R> {
                     });
                 }
                 Op::Invalid => halt!(Halt::InvalidOpcode(u8::try_from(inst.arg).unwrap_or(0xfe))),
-                // evm2's order (`create_with`): the static check, the operands, the initcode's
-                // limit and cost (EIP-3860), memory, the hash, then 63/64 of what is left
-                // (EIP-150) goes to the initcode. The salt is popped after memory, as revm did;
-                // evm2 pops it with the operands (see the stack check above).
+                // evm2's order (`prepare_create`): the static check, the operands, the
+                // initcode's limit and cost (EIP-3860), memory, the hash, then 63/64 of what is
+                // left (EIP-150) goes to the initcode. The stack check above already asked for
+                // the salt, so popping it here instead changes nothing.
                 Op::Create | Op::Create2 => {
                     no_writes!();
                     let (value, offset, size) = (pop!(), pop!(), pop!());
@@ -4652,10 +4765,6 @@ impl<R: Recorder> Interp<'_, R> {
                     }
                     let init = mem!(offset, size);
                     let salt = if inst.op == Op::Create2 {
-                        // The careful loop let `CREATE2` start with three items.
-                        if CAREFUL && sp == 0 {
-                            halt!(Halt::StackUnderflow);
-                        }
                         let salt = pop!();
                         charge!(CREATE + KECCAK_WORD * words(n));
                         Some(salt)
@@ -4664,7 +4773,12 @@ impl<R: Recorder> Interp<'_, R> {
                         None
                     };
                     let left = u64::try_from(gas).unwrap_or(0);
-                    let given = left - left / 64;
+                    // Before EIP-150 all of it.
+                    let given = if schedule.all_but_64th {
+                        left - left / 64
+                    } else {
+                        left
+                    };
                     charge!(given);
                     let init = slice(&frame.memory, init).to_vec();
                     frame.index = orig!(i) + 1;
@@ -4682,12 +4796,17 @@ impl<R: Recorder> Interp<'_, R> {
                     let balance = self.world.balance_at(frame.account);
                     // evm2's `GasParams::selfdestruct_cost`, with a new account for value sent
                     // to an empty one.
+                    let new_account = if schedule.empty_is_absent {
+                        !is_zero(balance) && self.world.is_empty(target)
+                    } else {
+                        !self.exists(target)
+                    };
                     let mut cost = 0;
                     if self.touch(target) {
-                        cost += SELFDESTRUCT_COLD;
+                        cost += schedule.selfdestruct_cold;
                     }
-                    if !is_zero(balance) && self.world.is_empty(target) {
-                        cost += NEW_ACCOUNT;
+                    if new_account {
+                        cost += schedule.selfdestruct_new_account;
                     }
                     charge!(cost);
                     if target != frame.address {
@@ -4697,8 +4816,8 @@ impl<R: Recorder> Interp<'_, R> {
                     if self.world.was_created(frame.account) || fork < Hardfork::Cancun {
                         self.world.set_balance_at(frame.account, |_| U256::ZERO);
                         let again = self.world.destroy(frame.account);
-                        if !again && fork < Hardfork::London {
-                            self.refund += SELFDESTRUCT_REFUND;
+                        if !again {
+                            self.refund += schedule.selfdestruct_refund;
                         }
                     } else if target != frame.address {
                         self.world.set_balance_at(frame.account, |_| U256::ZERO);
@@ -4771,6 +4890,18 @@ impl<R: Recorder> Interp<'_, R> {
     /// The addresses `vm.label` named, in address order.
     pub fn labels(&self) -> impl Iterator<Item = Address> + '_ {
         self.carried.labels.iter().copied()
+    }
+
+    /// Whether a revert to a state snapshot found ds-test's `failed` flag set, which fails
+    /// the test though the revert clears the flag.
+    pub fn snapshot_failure(&self) -> bool {
+        self.carried.snapshot_failure
+    }
+
+    /// Between transactions: as if no revert had found the flag set, for a replay that counts
+    /// only its own calls.
+    pub fn forget_snapshot_failure(&mut self) {
+        self.carried.snapshot_failure = false;
     }
 
     /// The cheats' state this transaction leaves for the next, to keep with the world.

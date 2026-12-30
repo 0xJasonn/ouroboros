@@ -41,7 +41,7 @@ pub fn history_filled(current: U256, number: U256) -> impl Iterator<Item = U256>
     })
 }
 
-/// A block cheat besides `warp` and `roll`.
+/// A block cheat besides `warp`, `roll`, `setBlockhash` and the blob hashes'.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockCheat {
     Coinbase,

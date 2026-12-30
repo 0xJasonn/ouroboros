@@ -133,6 +133,7 @@ fn concrete_config(fork: Hardfork) -> Config {
         cheatcodes: false,
         tx_gas_cap: true,
         isolate: false,
+        one_test: false,
         semantics: Semantics::Forge,
         // The fast loop from the first run, so these compare its translation.
         translate_after: 0,
@@ -500,6 +501,9 @@ fn evm2_run(
         gas_limit: U256::from(tx.gas_limit),
         basefee: U256::from(tx.basefee),
         prevrandao: tx.prevrandao.into(),
+        // Before Paris the same instruction is `DIFFICULTY`, which the engine and the
+        // interpreter read from prevrandao: forge's defaults leave both at zero.
+        difficulty: tx.prevrandao.into(),
         blob_basefee: U256::from(1u8),
         ..BlockEnvExt::default()
     };
@@ -684,6 +688,24 @@ proptest! {
     ) {
         let items: Vec<Item> = groups.into_iter().flatten().collect();
         check(&assemble(&[], &items), &[], &tx)?;
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(1024))]
+
+    /// Generated programs on each fork: its instructions and their gas. The call and create
+    /// generators use PUSH0 and RETURNDATASIZE, so
+    /// [`what_each_fork_changed_matches_evm2_and_the_engine`] runs calls and creates there.
+    #[test]
+    fn each_fork_matches_evm2_and_the_engine(
+        fork in prop::sample::select(Hardfork::ALL.to_vec()),
+        prelude in prop::collection::vec(word(), 0..24),
+        items in prop::collection::vec(item(), 1..60),
+        tx in tx(),
+    ) {
+        let setup = Setup { fork, ..Setup::osaka() };
+        check_in(&assemble(&prelude, &items), &[], &tx, &setup)?;
     }
 }
 
@@ -927,6 +949,52 @@ fn a_create_sending_more_than_the_balance_fails() {
     assert_eq!(slot(&run, 0), U256::ZERO);
     // Failing before the address is known, it leaves the nonce as it was.
     assert_eq!(paid.nonces[0], 0);
+}
+
+/// argotorg/hevm#1297: a create the creator can't fund fails before the nonce goes up, even
+/// onto an occupied address, so the funded create after it goes to the same address and
+/// collides there.
+#[test]
+fn an_underfunded_create_onto_an_occupied_address_keeps_the_nonce() {
+    let init = returning(0x60, 1);
+    for (op, address) in [
+        (0xf0, TARGET.create(0)),
+        (0xf5, TARGET.create2_from_code([0; 32], &init)),
+    ] {
+        let setup = Setup {
+            accounts: vec![(address, U256::ZERO, 0, vec![0x5f])],
+            ..Setup::osaka()
+        };
+        let underfunded = CreateSite {
+            value: 2,
+            ..create(op, init.clone())
+        };
+        let code = create_code(&[underfunded, create(op, init.clone())], false);
+        let tx = Tx {
+            value: U256::from(1u8),
+            ..plain_tx(1_000_000)
+        };
+        let (run, paid) = checked(&code, &[], &tx, &setup);
+        assert_eq!([slot(&run, 0), slot(&run, 1)], [U256::ZERO; 2], "{op:#x}");
+        assert_eq!(paid.nonces[0], 1, "{op:#x}");
+    }
+}
+
+/// argotorg/hevm#1297: a CREATE2 whose initcode reverts leaves its destination warm, so
+/// EXTCODESIZE of it after costs 100, not 2600: the gas both interpreters charge is compared.
+#[test]
+fn a_create2_whose_initcode_reverts_leaves_its_destination_warm() {
+    // PUSH0 PUSH0 REVERT
+    let init = [0x5f, 0x5f, 0xfd];
+    let destination = TARGET.create2_from_code([0; 32], init);
+    // PUSH3 init PUSH0 MSTORE; CREATE2 of memory 29..32, salt 0, no value; PUSH0 SSTORE
+    let mut code = vec![0x62, 0x5f, 0x5f, 0xfd, 0x5f, 0x52];
+    code.extend([0x5f, 0x60, 0x03, 0x60, 0x1d, 0x5f, 0xf5, 0x5f, 0x55]);
+    // PUSH20 destination EXTCODESIZE PUSH1 1 SSTORE STOP
+    push_address(&mut code, destination);
+    code.extend([0x3b, 0x60, 0x01, 0x55, 0x00]);
+    let (run, _) = checked(&code, &[], &plain_tx(1_000_000), &Setup::osaka());
+    assert_eq!([slot(&run, 0), slot(&run, 1)], [U256::ZERO; 2]);
 }
 
 /// Each create runs code that creates a copy of itself, and stores what its own create
@@ -1775,5 +1843,139 @@ fn a_push_cut_off_by_the_end_of_the_code_stops() {
     for code in ["60", "7f01", "61ff", "5f7f0102"] {
         let (run, _) = checked(&hex_code(code), &[], &plain_tx(1_000_000), &Setup::osaka());
         assert_eq!(run.halt, Halt::Stop, "{code}");
+    }
+}
+
+/// What changed between forks, on each of them: each program runs as evm2 and the engine
+/// run it, where the generated programs reach most of it too rarely to test it.
+#[test]
+fn what_each_fork_changed_matches_evm2_and_the_engine() {
+    let fresh = Address::repeat_byte(0x33);
+    let push20 = |address: Address| [&[0x73][..], address.as_slice()].concat();
+    // PUSH1 0 four times, PUSH1 value, PUSH20 to, PUSH gas, CALL, then the result to slot 0.
+    let call = |to: Address, value: u8, gas: &[u8]| {
+        let mut code = [0x60, 0x00].repeat(4);
+        code.extend([0x60, value]);
+        code.extend(push20(to));
+        code.extend(gas);
+        code.extend([0xf1, 0x60, 0x00, 0x55, 0x00]);
+        code
+    };
+    // `op` (CREATE or CREATE2, salt 0) from `init`, of at most 32 bytes, then the address to
+    // slot 0, with Frontier's instructions only.
+    let create = |op: u8, init: &[u8]| {
+        let len = u8::try_from(init.len()).unwrap();
+        let mut code = vec![0x5f + len];
+        code.extend(init);
+        code.extend([0x60, 0x00, 0x52]);
+        if op == 0xf5 {
+            code.extend([0x60, 0x00]);
+        }
+        code.extend([
+            0x60,
+            len,
+            0x60,
+            32 - len,
+            0x60,
+            0x00,
+            op,
+            0x60,
+            0x00,
+            0x55,
+            0x00,
+        ]);
+        code
+    };
+    /// Code, the wei sent and the target's storage before.
+    type Program = (Vec<u8>, u8, Vec<(U256, U256)>);
+    let mut programs: Vec<Program> = vec![
+        // EXP of a two-byte exponent.
+        (
+            vec![0x61, 0x01, 0x00, 0x60, 0x02, 0x0a, 0x60, 0x00, 0x55, 0x00],
+            0,
+            vec![],
+        ),
+        // SLOAD, BALANCE and EXTCODESIZE.
+        (
+            [
+                &[0x60, 0x00, 0x54, 0x50][..],
+                &push20(CALLEE),
+                &[0x31, 0x50],
+                &push20(CALLEE),
+                &[0x3b, 0x00],
+            ]
+            .concat(),
+            0,
+            vec![],
+        ),
+        // Calls to an account that doesn't exist, with wei and without.
+        (call(fresh, 1, &[0x61, 0xff, 0xff]), 5, vec![]),
+        (call(fresh, 0, &[0x61, 0xff, 0xff]), 0, vec![]),
+        // A call asking for more gas than is left: all of it or out of gas before EIP-150.
+        (
+            call(CALLEE, 0, &[[0x7f].as_slice(), &[0xff; 32]].concat()),
+            0,
+            vec![],
+        ),
+        // SSTORE: set, reset, clear, and clear a slot that held a value.
+        (
+            vec![
+                0x60, 0x01, 0x60, 0x00, 0x55, 0x60, 0x02, 0x60, 0x00, 0x55, 0x60, 0x00, 0x60, 0x00,
+                0x55, 0x60, 0x00, 0x60, 0x01, 0x55, 0x00,
+            ],
+            0,
+            vec![(U256::from(1u8), U256::from(5u8))],
+        ),
+        // SELFDESTRUCT to an account that doesn't exist, with wei and without.
+        (self_destruct(fresh), 5, vec![]),
+        (self_destruct(fresh), 0, vec![]),
+        // CREATE and CREATE2 of a one-byte contract.
+        (create(0xf0, &[0x60, 0x01, 0x60, 0x00, 0xf3]), 0, vec![]),
+        (create(0xf5, &[0x60, 0x01, 0x60, 0x00, 0xf3]), 0, vec![]),
+    ];
+    // Each instruction Homestead to Istanbul added, with operands (CREATE2 is above).
+    for op in [
+        0x1b, 0x1c, 0x1d, 0x3d, 0x3e, 0x3f, 0x46, 0x47, 0xf4, 0xfa, 0xfd,
+    ] {
+        let mut code = [0x60, 0x00].repeat(7);
+        code.extend([op, 0x00]);
+        programs.push((code, 0, vec![]));
+    }
+    // A create whose 256-byte deposit costs more than the gas left: before Homestead the
+    // contract stays, with no code.
+    let deposit = create(0xf0, &[0x61, 0x01, 0x00, 0x60, 0x00, 0xf3]);
+    for fork in Hardfork::ALL {
+        let setup = Setup {
+            fork,
+            ..Setup::osaka()
+        };
+        if let Err(why) = check_in(&deposit, &[], &plain_tx(100_000), &setup) {
+            panic!("{fork:?}, a deposit out of gas: {why}");
+        }
+        // A create transaction, whose intrinsic gas is 32000 more from Homestead.
+        let tx = Tx {
+            calldata: vec![0x60, 0x01, 0x60, 0x00, 0xf3],
+            ..plain_tx(100_000)
+        };
+        if let Err(why) = check_tx(&tx, To::Create, &setup) {
+            panic!("{fork:?}, a create transaction: {why}");
+        }
+        for (code, value, target_storage) in &programs {
+            let setup = Setup {
+                fork,
+                target_storage: target_storage.clone(),
+                ..Setup::osaka()
+            };
+            let tx = Tx {
+                value: U256::from(*value),
+                ..plain_tx(1_000_000)
+            };
+            if let Err(why) = check_in(code, &[], &tx, &setup) {
+                panic!(
+                    "{fork:?}, code {}: {why}",
+                    alloy_primitives::hex::encode(code)
+                );
+            }
+        }
     }
 }

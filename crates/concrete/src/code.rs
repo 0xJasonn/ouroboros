@@ -5,8 +5,8 @@
 //!
 //! There are two instruction streams. `insts` is the code as it is, one instruction per
 //! EVM instruction; `fast` is it translated by [`crate::fast`], with the stack shuffles of
-//! each section resolved. The loop runs `fast`, and `insts` where a block would under- or
-//! overflow, checking every instruction.
+//! each section resolved. The loop runs `fast` once the code is translated, and `insts`,
+//! checking every instruction, until then and where a block would under- or overflow.
 //!
 //! Decoding matches `ouroboros_evm::Program`'s, so both interpreters run the same instruction
 //! stream: instruction `i` of `insts` is instruction `i` there, and each block of
@@ -513,7 +513,7 @@ impl Heights {
 }
 
 /// Whether `run` stops after `op` and may start again at the next instruction: a call (the
-/// frame resumes there), or an instruction that isn't run yet or a fork lacks.
+/// frame resumes there), or `INVALID`, an unknown byte or an instruction the fork lacks.
 pub(crate) fn leaves_run(op: Op) -> bool {
     matches!(
         op,
@@ -586,8 +586,8 @@ pub(crate) fn heights(op: Op, arg: u32) -> (usize, usize) {
     (pops, STACK_LIMIT - pushes.saturating_sub(pops))
 }
 
-/// How many items `op` pops, then pushes. Instructions that stop as unsupported pop nothing
-/// here, so they report that rather than an underflow.
+/// How many items `op` pops, then pushes. Invalid instructions pop nothing here, so
+/// they report that rather than an underflow.
 fn effect(op: Op, arg: u32) -> (usize, usize) {
     match op {
         Op::Stop
@@ -703,7 +703,8 @@ fn effect(op: Op, arg: u32) -> (usize, usize) {
 #[derive(Debug)]
 pub struct Code {
     bytes: Vec<u8>,
-    /// Read only for an account's code: never for initcode, nor for code that never runs.
+    /// Read for an account's code (`EXTCODEHASH`, coverage) and for what a stepping recorder
+    /// follows, so for most initcode and most code that never runs it isn't worked out.
     hash: OnceCell<B256>,
     fork: Hardfork,
     /// Whether the analysis translates it for the `fast` loop.
@@ -958,7 +959,7 @@ fn lower(op: &Opcode, fork: Hardfork) -> (Op, u32) {
         Opcode::TLoad => plain(Op::TLoad),
         Opcode::TStore => plain(Op::TStore),
         Opcode::MCopy => plain(Op::MCopy),
-        // Lowered by `Code::new`, which owns the constant pool.
+        // Lowered by `Analysis::build`, which owns the constant pool.
         Opcode::Push { size: _, value: _ } => plain(Op::PushWide),
         Opcode::Dup(depth) => (Op::Dup, index(depth.get())),
         Opcode::Swap(depth) => (Op::Swap, index(depth.get())),
@@ -977,10 +978,9 @@ fn lower(op: &Opcode, fork: Hardfork) -> (Op, u32) {
     }
 }
 
-/// The gas `op` costs before it runs: evm2's static table (`OpcodeConfig::static_gas`), the
-/// same for every fork from Berlin on. What depends on operands or state is charged by the
-/// instruction.
-fn static_gas(op: &Opcode) -> u16 {
+/// The gas `op` costs before it runs in `fork`: evm2's static table (`OpcodeConfig::static_gas`).
+/// What depends on operands or state is charged by the instruction.
+fn static_gas(op: &Opcode, fork: Hardfork) -> u16 {
     match op {
         Opcode::Stop
         | Opcode::SStore
@@ -1052,19 +1052,37 @@ fn static_gas(op: &Opcode) -> u16 {
         Opcode::Exp | Opcode::JumpI => 10,
         Opcode::BlockHash => 20,
         Opcode::Keccak256 => 30,
-        Opcode::Balance
-        | Opcode::ExtCodeSize
-        | Opcode::ExtCodeCopy
-        | Opcode::ExtCodeHash
-        | Opcode::SLoad
-        | Opcode::TLoad
-        | Opcode::TStore
-        | Opcode::Call
-        | Opcode::CallCode
-        | Opcode::DelegateCall
-        | Opcode::StaticCall => 100,
+        Opcode::Balance => access(fork, 20, 400, 700),
+        Opcode::ExtCodeSize | Opcode::ExtCodeCopy => access(fork, 20, 700, 700),
+        Opcode::ExtCodeHash => access(fork, 0, 400, 700),
+        Opcode::SLoad => access(fork, 50, 200, 800),
+        Opcode::Call | Opcode::CallCode | Opcode::DelegateCall | Opcode::StaticCall => {
+            access(fork, 40, 700, 700)
+        }
+        Opcode::TLoad | Opcode::TStore => 100,
         Opcode::Log { topics: _ } => 375,
-        Opcode::SelfDestruct => 5000,
+        Opcode::SelfDestruct => {
+            if fork >= Hardfork::TangerineWhistle {
+                5000
+            } else {
+                0
+            }
+        }
+    }
+}
+
+/// The static gas of an instruction that reads an account or slot: from Berlin a warm read
+/// (EIP-2929), the cold part charged by the instruction; before it the same each time, at
+/// Frontier's price, then Tangerine Whistle's (EIP-150) and Istanbul's (EIP-1884).
+fn access(fork: Hardfork, frontier: u16, tangerine: u16, istanbul: u16) -> u16 {
+    if fork >= Hardfork::Berlin {
+        100
+    } else if fork >= Hardfork::Istanbul {
+        istanbul
+    } else if fork >= Hardfork::TangerineWhistle {
+        tangerine
+    } else {
+        frontier
     }
 }
 
@@ -1306,8 +1324,9 @@ fn ends_segment(op: Op) -> bool {
 /// For each `fast` instruction, the static gas of the segment from it on (charged where a
 /// segment is entered) and of the part after it (charged ahead of it, and given back where an
 /// instruction needs evm2's remaining gas). A segment runs on through `Goto`s and ends at an
-/// instruction [`ends_segment`] or before a `JUMPDEST`, which charges its own.
-fn segment_gas(fast: &[Inst], attached: &[u32]) -> (Vec<u32>, Vec<u32>) {
+/// instruction [`ends_segment`] or before a `JUMPDEST`, which charges its own. Of an
+/// instruction's `attached` gas, `trailing` is for instructions after it.
+fn segment_gas(fast: &[Inst], attached: &[u32], trailing: &[u32]) -> (Vec<u32>, Vec<u32>) {
     let n = fast.len();
     let (mut total, mut rest) = (vec![0u32; n], vec![0u32; n]);
     let mut done = vec![false; n];
@@ -1348,7 +1367,7 @@ fn segment_gas(fast: &[Inst], attached: &[u32]) -> (Vec<u32>, Vec<u32>) {
             if let (Some(r), Some(t), Some(d)) =
                 (rest.get_mut(q), total.get_mut(q), done.get_mut(q))
             {
-                *r = acc;
+                *r = acc.saturating_add(trailing.get(q).copied().unwrap_or(0));
                 acc = acc.saturating_add(attached.get(q).copied().unwrap_or(0));
                 *t = acc;
                 *d = true;
@@ -1412,6 +1431,22 @@ impl Code {
     /// alive costs for it. Its analysis counts once it runs.
     pub fn heap_bytes(&self) -> usize {
         heap(&self.bytes) + self.analysis.get().map_or(0, Analysis::heap_bytes)
+    }
+
+    /// Whether it has run, and so holds its analysis.
+    pub(crate) fn is_analysed(&self) -> bool {
+        self.analysis.get().is_some()
+    }
+
+    /// The same code as it was before it ran, without its analysis.
+    pub(crate) fn unrun(&self) -> Self {
+        Self {
+            bytes: self.bytes.clone(),
+            hash: self.hash.clone(),
+            fork: self.fork,
+            translate: self.translate,
+            analysis: OnceCell::new(),
+        }
     }
 
     /// How the loop runs it, worked out on the first call.
@@ -1683,7 +1718,7 @@ impl Translation {
             }),
             "a jump goes on past its target, so every target must be a JUMPDEST in `fast`"
         );
-        let (fast_gas, fast_rest) = segment_gas(&fast.insts, &fast.gas);
+        let (fast_gas, fast_rest) = segment_gas(&fast.insts, &fast.gas, &fast.after);
         let jumps = jump_records(insts, pcs, &fast);
         let mut fast_insts = fast.insts;
         fast_insts.extend(std::iter::repeat_n(Inst::new(Op::Stop, 0), PAD));
@@ -1791,17 +1826,8 @@ struct Entry {
 
 /// The entries for `fork`, one per opcode byte, from the engine's decoding of that byte alone.
 fn table(fork: Hardfork) -> &'static [Entry; 256] {
-    static TABLES: LazyLock<[[Entry; 256]; 7]> = LazyLock::new(|| {
-        let forks = [
-            Hardfork::Berlin,
-            Hardfork::London,
-            Hardfork::Paris,
-            Hardfork::Shanghai,
-            Hardfork::Cancun,
-            Hardfork::Prague,
-            Hardfork::Osaka,
-        ];
-        forks.map(|fork| {
+    static TABLES: LazyLock<[[Entry; 256]; Hardfork::ALL.len()]> = LazyLock::new(|| {
+        Hardfork::ALL.map(|fork| {
             std::array::from_fn(|byte| {
                 let byte = u8::try_from(byte).unwrap_or(0xfe);
                 let program = Program::decode(&[byte]);
@@ -1831,7 +1857,7 @@ fn table(fork: Hardfork) -> &'static [Entry; 256] {
                     gas: if op == Op::Invalid {
                         0
                     } else {
-                        static_gas(&opcode)
+                        static_gas(&opcode, fork)
                     },
                     width,
                     ends: halts || leaves_run(op),
@@ -1839,16 +1865,9 @@ fn table(fork: Hardfork) -> &'static [Entry; 256] {
             })
         })
     });
-    let [berlin, london, paris, shanghai, cancun, prague, osaka] = &*TABLES;
-    match fork {
-        Hardfork::Berlin => berlin,
-        Hardfork::London => london,
-        Hardfork::Paris => paris,
-        Hardfork::Shanghai => shanghai,
-        Hardfork::Cancun => cancun,
-        Hardfork::Prague => prague,
-        Hardfork::Osaka => osaka,
-    }
+    TABLES
+        .get(fork as usize)
+        .unwrap_or_else(|| unreachable!("a table for every fork"))
 }
 
 /// The entry for `byte`; a byte always has one.
@@ -1977,7 +1996,7 @@ mod tests {
                 if inst.op == Op::Invalid {
                     0
                 } else {
-                    static_gas(&instr.op)
+                    static_gas(&instr.op, fork)
                 }
             })
             .collect();

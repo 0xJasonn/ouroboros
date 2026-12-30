@@ -13,14 +13,14 @@
 //!   each in Medusa's corpus shape (`call` with `from`, `to`, `value`, `data` and
 //!   `dataAbiValues`, then `blockNumberDelay` and `blockTimestampDelay`), plus whether the
 //!   call reverted, as a sequence may pass through a reverted call.
-//! - `DIR/<contract>/states.json`: every kept state's id, parent, depth and file, and how many
+//! - `DIR/<contract>/states.json`: each such state's id, parent, depth and file, and how many
 //!   kept states have no witness, so no sequence.
 //!
 //! A fuzz campaign's states also say what made them (`source`: the label the campaign's
 //! `coverage by source` line counts by, such as `call`, `mutated`, `repeat`, `transplant`,
-//! `directed`, `symbolic`, `gap` or `domain`) and what that call added (`added`: the paths,
-//! changed slots and value buckets new to the campaign; zeros for a chain's last state, kept
-//! though its call added nothing). Under `--jobs N` each worker has a tree of its own: a state
+//! `symbolic`, `gap` or `domain`) and what that call added (`added`: the
+//! paths and changed slots new to the campaign; zeros for a chain's last state, kept though
+//! its call added nothing). Under `--jobs N` each worker has a tree of its own: a state
 //! names its `worker` too, its file is `<worker>-<state>.json`, and its parent is in the same
 //! worker's tree.
 //!
@@ -55,12 +55,12 @@ pub(crate) struct Entry {
     pub(crate) made: Option<Made>,
 }
 
-/// What made a fuzz campaign's state: its call's source, and the paths, slots and values new
+/// What made a fuzz campaign's state: its call's source, and the paths and slots new
 /// to the campaign that call found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Made {
     pub(crate) source: &'static str,
-    pub(crate) added: [usize; 3],
+    pub(crate) added: [usize; 2],
 }
 
 #[derive(Default)]
@@ -183,13 +183,13 @@ fn made_fields(fields: &mut Value, entry: &Entry) {
     }
     if let Some(Made {
         source,
-        added: [paths, slots, values],
+        added: [paths, slots],
     }) = entry.made
     {
         fields.insert(String::from("source"), Value::from(source));
         fields.insert(
             String::from("added"),
-            json!({ "paths": paths, "slots": slots, "values": values }),
+            json!({ "paths": paths, "slots": slots }),
         );
     }
 }
@@ -274,7 +274,7 @@ mod tests {
             calls,
             made: Some(Made {
                 source: "mutated",
-                added: [2, 1, 0],
+                added: [2, 1],
             }),
         }
     }
@@ -323,7 +323,7 @@ mod tests {
             (
                 &json!(1),
                 &json!("mutated"),
-                &json!({"paths": 2, "slots": 1, "values": 0})
+                &json!({"paths": 2, "slots": 1})
             )
         );
         assert!(states["states"][0].get("source").is_none(), "{states}");

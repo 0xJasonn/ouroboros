@@ -13,12 +13,14 @@
     reason = "short names mirror the algebra under test"
 )]
 
+use std::thread;
 use std::time::{Duration, Instant};
 
 use alloy_primitives::U256;
 use ouroboros_branch::cuts::{Outcome, Stop, beyond_caps, prove};
 use ouroboros_branch::exact_limits;
-use ouroboros_expr::{BinOp, ExprId, ExprPool, Sort, Width, evm};
+use ouroboros_branch::nia::{Racer, race};
+use ouroboros_expr::{BinOp, Evaluator, ExprId, ExprPool, Model, Node, Sort, Value, Width, evm};
 use proptest::prelude::*;
 
 const WORD: Sort = Sort::BitVec(Width::WORD);
@@ -365,17 +367,47 @@ fn newton_from(
 fn six_newton_steps_from_twice_the_root_are_proved_exact() {
     let mut pool = ExprPool::new();
     let query = newton(&mut pool, 64, Seed::Twice, 6);
+    let five_steps_wrong = [("i", w(u64::MAX)), ("n", U256::ZERO)];
+    assert!(!holds_at(&mut pool, &query, 64, &five_steps_wrong));
     let outcome = prove(&pool, &query, &Stop::default());
     assert!(matches!(outcome, Outcome::Proved { .. }), "{outcome:?}");
 }
 
-/// Five steps leave the result off for some 64-bit roots, so nothing may prove them.
+/// Whether all of `query` holds with its `bits`-bit variables set to `values` by name.
+fn holds_at(pool: &mut ExprPool, query: &[ExprId], bits: u16, values: &[(&str, U256)]) -> bool {
+    let width = Width::new(bits).unwrap();
+    let mut model = Model::new();
+    for &(name, value) in values {
+        let id = pool.var(name, Sort::BitVec(width)).unwrap();
+        let &Node::Var(var) = pool.node(id) else {
+            panic!("{name} isn't a variable");
+        };
+        model.assign(pool, var, Value::Bv { value, width }).unwrap();
+    }
+    let mut evaluator = Evaluator::new(pool, &model);
+    query
+        .iter()
+        .all(|&c| evaluator.eval(c) == Value::Bool(true))
+}
+
+/// Five steps from twice the root leave the result off for large 64-bit roots: the query
+/// holds at `i = 2^64 - 1`, `n = 0`, so nothing may prove it. It must also get past the
+/// check without cuts and into the cut search, which unsatisfiable-looking bounds could
+/// otherwise turn into a false proof.
 #[test]
 fn five_newton_steps_are_not_proved() {
     let mut pool = ExprPool::new();
     let query = newton(&mut pool, 64, Seed::Twice, 5);
+    let witness = [("i", w(u64::MAX)), ("n", U256::ZERO)];
+    assert!(
+        holds_at(&mut pool, &query, 64, &witness),
+        "no counterexample at {witness:?}"
+    );
     let outcome = prove(&pool, &query, &Stop::default());
-    assert!(matches!(outcome, Outcome::NotProved { .. }), "{outcome:?}");
+    assert!(
+        matches!(outcome, Outcome::NotProved { cuts, .. } if cuts > 0),
+        "{outcome:?}"
+    );
 }
 
 /// From five eighths of a 128-bit root, the relative-error recurrence leaves six steps
@@ -411,9 +443,9 @@ fn a_stop_interrupts_the_check_running() {
     let query = newton(&mut pool, 64, Seed::Twice, 6);
     let stop = Stop::default();
     let started = Instant::now();
-    let outcome = std::thread::scope(|scope| {
+    let outcome = thread::scope(|scope| {
         scope.spawn(|| {
-            std::thread::sleep(Duration::from_millis(100));
+            thread::sleep(Duration::from_millis(100));
             stop.stop();
         });
         prove(&pool, &query, &stop)
@@ -424,6 +456,41 @@ fn a_stop_interrupts_the_check_running() {
         "{outcome:?}"
     );
     assert!(took < Duration::from_millis(500), "{took:?}");
+}
+
+/// A race ends soon after it is stopped, whatever Z3 is doing then. Z3 forgets an interrupt
+/// that comes as a check starts, and doesn't pass one on to a nested check that starts after
+/// it: sent only once, about one in a hundred of these was lost, and the race ran on for 9 s or more.
+#[test]
+fn a_race_stopped_as_it_starts_ends() {
+    let mut pool = ExprPool::new();
+    let query = newton(&mut pool, 64, Seed::Affine, 5);
+    let (pool, query) = (&pool, &query);
+    thread::scope(|scope| {
+        for first in 0..6 {
+            scope.spawn(move || {
+                for step in (first..600).step_by(6) {
+                    let delay = Duration::from_micros(step * 10);
+                    let late = stopped_after(pool, query, delay);
+                    assert!(late < Duration::from_secs(5), "{delay:?}: {late:?}");
+                }
+            });
+        }
+    });
+}
+
+/// How long a race on `query` runs on once stopped, `delay` after it starts.
+fn stopped_after(pool: &ExprPool, query: &[ExprId], delay: Duration) -> Duration {
+    let stop = Stop::default();
+    thread::scope(|scope| {
+        let stopped = scope.spawn(|| {
+            thread::sleep(delay);
+            stop.stop();
+            Instant::now()
+        });
+        race(pool, query, Racer::Smt, &stop);
+        Instant::now().saturating_duration_since(stopped.join().unwrap())
+    })
 }
 
 /// The input is `i * i + r % i`: the remainder needs bounds below the root, or the

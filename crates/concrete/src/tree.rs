@@ -26,8 +26,8 @@ impl State {
     /// The state the tree began from.
     pub const ROOT: Self = Self(0);
 
-    /// Its index among the tree's states, in the order they were kept, for data a fuzzer
-    /// keeps beside the tree.
+    /// Its index among the tree's states, for data a fuzzer keeps beside the tree. A state
+    /// kept later may take the index of one the tree dropped.
     pub fn index(self) -> usize {
         self.0
     }
@@ -40,8 +40,9 @@ struct Node {
     depth: u32,
     /// How many kept states have this one as their parent: none at a leaf.
     children: u32,
-    /// What [`Tree::bytes`] counts for it.
+    /// What [`Tree::bytes`] counts for it, and whether it owns its cheats' state.
     bytes: usize,
+    owns: bool,
     /// From the parent to this state; empty at the root.
     delta: Delta,
     block: Block,
@@ -77,6 +78,7 @@ impl Tree {
                 depth: 0,
                 children: 0,
                 bytes,
+                owns: true,
                 delta,
                 block: interp.block.clone(),
                 carried: Rc::new(interp.carried()),
@@ -126,10 +128,15 @@ impl Tree {
         self.node(state).parent
     }
 
-    /// How many changes the transaction that made `state` made ([`Delta::entries`]): none
-    /// for a call that left the world as it found it.
-    pub fn changes(&self, state: State) -> usize {
-        self.node(state).delta.entries()
+    /// Whether the transaction that made `state` left anything for the next to find: a change
+    /// to the world, the block (`vm.warp`) or the cheats' state (`vm.mockCall`).
+    pub fn changed(&self, state: State) -> bool {
+        let node = self.node(state);
+        node.delta.entries() > 0
+            || node.parent.is_none_or(|parent| {
+                let parent = self.node(parent);
+                node.block != parent.block || node.carried != parent.carried
+            })
     }
 
     /// How many transactions `state` is from the root.
@@ -193,6 +200,7 @@ impl Tree {
         let mut path = Vec::new();
         while self.node(up).depth > self.node(down).depth {
             interp.world.unapply(&self.node(up).delta);
+            self.recount(up);
             up = self.parent(up).unwrap_or(State::ROOT);
         }
         while self.node(down).depth > self.node(up).depth {
@@ -201,6 +209,7 @@ impl Tree {
         }
         while up != down {
             interp.world.unapply(&self.node(up).delta);
+            self.recount(up);
             up = self.parent(up).unwrap_or(State::ROOT);
             path.push(down);
             down = self.parent(down).unwrap_or(State::ROOT);
@@ -286,7 +295,8 @@ impl Tree {
         owns: bool,
     ) -> State {
         let parent = self.loaded;
-        let delta = interp.world.delta();
+        let mut delta = interp.world.delta();
+        delta.drop_analyses();
         let bytes = cost(&delta, owns);
         let depth = self.node(parent).depth + 1;
         let node = Node {
@@ -294,6 +304,7 @@ impl Tree {
             depth,
             children: 0,
             bytes,
+            owns,
             delta,
             block: interp.block.clone(),
             carried,
@@ -316,6 +327,18 @@ impl Tree {
         self.bytes += bytes;
         self.loaded = state;
         state
+    }
+
+    /// Counts `state`'s bytes again as its chain is left: calls after it may have run, and so
+    /// analysed, code it holds.
+    fn recount(&mut self, state: State) {
+        if let Some(Some(node)) = self.nodes.get_mut(state.index())
+            && node.delta.holds_code()
+        {
+            let bytes = cost(&node.delta, node.owns);
+            self.bytes = self.bytes - node.bytes + bytes;
+            node.bytes = bytes;
+        }
     }
 
     /// Takes `state`'s node out, its index then free for a later state.

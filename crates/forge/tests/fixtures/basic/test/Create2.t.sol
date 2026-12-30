@@ -121,13 +121,13 @@ contract Create2Test is Cheats {
         new Create2Pair{salt: salt}(b, a);
     }
 
-    /// PASS: ADDRESS inside the account is its address.
-    /// A created address is no precompile and no other small address.
+    /// PASS: a created address is no precompile and no other small address.
     function check_no_small_address(bytes32 salt) public {
         Create2Leaf leaf = new Create2Leaf{salt: salt}();
         assert(uint160(address(leaf)) > 0x100);
     }
 
+    /// PASS: ADDRESS inside the account is its address.
     function check_address_inside(bytes32 salt) public {
         Create2Pair pair = new Create2Pair{salt: salt}(0, 0);
         assert(pair.self() == address(pair));

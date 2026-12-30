@@ -12,7 +12,7 @@ use alloy_primitives::U256;
 use ouroboros_expr::{
     ExprId, ExprPool, FunId, Model, Node, Sort, Value, VarId, Width, crypto, eval,
 };
-use ouroboros_smt::{held, pins};
+use ouroboros_smt::{held, pins, realized};
 
 /// No unknown function has a real value.
 fn none(_: &ExprPool, _: FunId, _: &[(U256, Width)]) -> Option<U256> {
@@ -238,4 +238,56 @@ fn an_unknown_function_is_pinned_where_its_value_is_known() {
         )
         .unwrap();
     assert_eq!(pins(&mut pool, query, &model, &real).unwrap(), None);
+}
+
+/// A chain of reads, `slots(slots(k)) == 5`, with slot 0 holding 2 and slot 2 holding 5: the
+/// witness's own values for `slots` are replaced by the real ones, and the outer read's key,
+/// which the first round moves from 0 to 2, is fetched in a second round. With one round the
+/// model isn't settled; a function the caller doesn't know keeps the witness's values.
+#[test]
+fn a_witness_reads_the_real_values_of_a_chain_of_slots() {
+    let mut pool = ExprPool::new();
+    let (k, k_id) = var(&mut pool, "k");
+    let fun = pool.declare_fun("slots", vec![WORD], WORD).unwrap();
+    let inner = pool.apply(fun, &[k_id]).unwrap();
+    let outer = pool.apply(fun, &[inner]).unwrap();
+    let five = pool.word(U256::from(5u8));
+    let query = pool.eq(outer, five).unwrap();
+    let mut witness = Model::new();
+    witness.assign(&pool, k, Value::word(U256::ZERO)).unwrap();
+    witness
+        .define(
+            &pool,
+            fun,
+            vec![Value::word(U256::ZERO)],
+            Value::word(U256::ZERO),
+        )
+        .unwrap();
+    let real = |_: &ExprPool, at: FunId, args: &[(U256, Width)]| {
+        let &[(key, _)] = args else {
+            return None;
+        };
+        (at == fun).then(|| match key.to::<u8>() {
+            0 => U256::from(2u8),
+            2 => U256::from(5u8),
+            _ => U256::ZERO,
+        })
+    };
+    assert_eq!(eval(&pool, &witness, query), Value::Bool(false));
+    let model = realized(&mut pool, query, &witness, &real, 2)
+        .unwrap()
+        .unwrap();
+    assert_eq!(eval(&pool, &model, query), Value::Bool(true));
+    assert_eq!(
+        model.entry(fun, &[Value::word(U256::from(2u8))]),
+        Some(&Value::word(U256::from(5u8)))
+    );
+    assert_eq!(
+        realized(&mut pool, query, &witness, &real, 1).unwrap(),
+        None
+    );
+    let unknown = realized(&mut pool, query, &witness, &none, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(eval(&pool, &unknown, query), Value::Bool(false));
 }

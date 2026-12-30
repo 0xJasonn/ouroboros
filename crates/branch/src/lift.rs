@@ -22,7 +22,7 @@ pub enum Lifted {
     /// A limit ran out.
     Unknown,
     /// The solver's model of the lifting fails the query: an operation the lifting leaves free
-    /// (Keccak, a storage read, a signed division) takes a value the real one doesn't.
+    /// (Keccak, a storage read, an `EXP`) takes a value the real one doesn't.
     Spurious,
 }
 
@@ -56,6 +56,7 @@ pub(crate) fn check_with(
         pivots: limits.pivots / 10,
         branches: limits.branches / 10,
         lemmas: limits.lemmas.min(2),
+        arith: limits.arith / 10,
     };
     let (answer, again, _) = solve(pool, conjuncts, again_limits, true, bounds);
     let work = Work {
@@ -63,6 +64,7 @@ pub(crate) fn check_with(
         pivots: work.pivots + again.pivots,
         branches: work.branches + again.branches,
         lemmas: work.lemmas + again.lemmas,
+        arith: work.arith + again.arith,
     };
     (answer, work)
 }

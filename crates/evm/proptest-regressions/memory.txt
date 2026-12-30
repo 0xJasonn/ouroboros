@@ -1,0 +1,13 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc f445b86bc7a27acf13585cd4200afe7005fcc32aa0e14e6ed4846befc1ceea1e # shrinks to ops = [Word(X(0), None)], read = Y(18), values = [(0, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 0)], words = [0, 0, 0, 0, 0, 0, 0, 0]
+cc 4f4f73f3af6d453460f81213ab66b1a6ba0453400647b0cd9196a3d6f838e8d7 # shrinks to ops = [Word(Fixed(58), None)], read = X(0), values = [(0, 0, 0), (27, 0, 0), (0, 0, 0), (0, 0, 0)], words = [0, 0, 0, 0, 0, 0, 0, 0]
+cc 433e39ed6d6ed16242fcd848f993a7c67a548a1429851aad8c523b1858d574cf # shrinks to ops = [Word(X(25), None)], read = X(26), values = [(0, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 0)], words = [0, 0, 0, 0, 0, 0, 0, 0]
+cc 3f1a6269c8b02d460003823509371480c336f11943da044da4dba485b808b932 # shrinks to ops = [Byte(Fixed(77), None)], read = Fixed(0), values = [(0, 0, 0), (0, 0, 0), (0, 46, 0), (0, 0, 0)], words = [0, 0, 0, 0, 0, 0, 0, 0]
+cc 27a2537bd44d61ff18b920494249b4f4e6c09a5860989eba9942f0dcfe80c12d # shrinks to ops = [Copy(Y(15), Fixed(0), Some(48))], read = Y(32), values = [(0, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 0)], words = [0, 0, 0, 0, 0, 0, 0, 0]
+cc 99a7735662062d6663051a17b28b4749db40c9a08ba529ec879b427694d82c3c # shrinks to ops = [Copy(X(5), Fixed(0), Some(57))], read = X(6), values = [(0, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 0)], words = [0, 0, 0, 0, 0, 0, 0, 0]
+cc f03c816af72721fb75732ad97f258c17a9297f84ddb2a40d5b074543971e89a2 # shrinks to ops = [Word(Fixed(0), None), Copy(Y(2), Fixed(0), Some(52))], read = Y(3), values = [(0, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 0)], words = [0, 0, 0, 0, 0, 0, 0, 0]

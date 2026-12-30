@@ -216,6 +216,110 @@ fn states_with_other_variables_have_one_shape_only_up_to_renaming() {
     );
 }
 
+/// A nonce tells states apart where code can read it: a proxy's, which a create in code it
+/// delegates to reads, but not one no create can come from.
+#[test]
+fn a_delegating_accounts_nonce_counts_where_code_can_create() {
+    const PROXY: Address = address!("0x00000000000000000000000000000000000000dd");
+    // PUSH0 PUSH0 PUSH0 PUSH0 PUSH1 TARGET GAS DELEGATECALL STOP
+    const DELEGATES: &[u8] = &[0x5f, 0x5f, 0x5f, 0x5f, 0x60, 0xcc, 0x5a, 0xf4, 0x00];
+    // PUSH0 PUSH0 PUSH0 CREATE STOP
+    const CREATES: &[u8] = &[0x5f, 0x5f, 0x5f, 0xf0, 0x00];
+    let same = |target: &[u8], proxy: &[u8]| {
+        let mut pool = ExprPool::new();
+        let mut before = start(&mut pool, target);
+        before.set_code(PROXY, proxy);
+        let [first, second] = [1, 2].map(|nonce| {
+            let mut state = before.clone();
+            state.set_nonce(PROXY, nonce);
+            state.identity(&mut pool, true).unwrap()
+        });
+        first.same_as(&second)
+    };
+    assert!(!same(CREATES, DELEGATES));
+    assert!(same(GUARD, DELEGATES), "no code can create");
+    assert!(same(CREATES, GUARD), "the account can't delegate");
+    // STOP, then metadata of one string key, whose value holds a DELEGATECALL's byte.
+    let mut metadata = vec![0x00];
+    metadata.extend(b"\xa1\x64solc\x43\xf4\xf4\xf4\x00\x0a");
+    assert!(same(CREATES, &metadata), "metadata isn't code");
+    // The same bytes with no length that leads to a map are code.
+    metadata.push(0x00);
+    assert!(!same(CREATES, &metadata));
+}
+
+/// Every account's nonce counts where code can prank and have a create run in its own account,
+/// or can call a cheat that reads a nonce, however its selector is pushed.
+#[test]
+fn any_accounts_nonce_counts_where_code_can_pick_it() {
+    const SOMEONE: Address = address!("0x00000000000000000000000000000000000000dd");
+    const DELEGATED: Address = address!("0x00000000000000000000000000000000000000ee");
+    // PUSH0 PUSH0 PUSH0 CREATE STOP
+    const CREATES: &[u8] = &[0x5f, 0x5f, 0x5f, 0xf0, 0x00];
+    // PUSH4 prank(address,bool), DELEGATECALL
+    const PRANKS: &[u8] = &[0x63, 0xa7, 0xf8, 0xbf, 0x5c];
+    const PRANKS_AND_DELEGATES: &[u8] = &[0x63, 0xa7, 0xf8, 0xbf, 0x5c, 0xf4];
+    let pushed = |selector: [u8; 4], last: u8| {
+        let mut code = vec![0x7f];
+        code.extend(selector);
+        code.extend([0; 27]);
+        code.push(last);
+        code
+    };
+    let same = |account: Address, target: &[u8], other: &[u8]| {
+        let mut pool = ExprPool::new();
+        let mut before = start(&mut pool, target);
+        before.set_code(DELEGATED, other);
+        let [first, second] = [1, 2].map(|nonce| {
+            let mut state = before.clone();
+            state.set_nonce(account, nonce);
+            state.identity(&mut pool, true).unwrap()
+        });
+        first.same_as(&second)
+    };
+    assert!(!same(SOMEONE, PRANKS_AND_DELEGATES, CREATES));
+    assert!(
+        same(SOMEONE, PRANKS_AND_DELEGATES, GUARD),
+        "no code can create"
+    );
+    assert!(same(SOMEONE, PRANKS, CREATES), "what pranks can't delegate");
+    // setNonce(address,uint64), then a word that only starts with it, then transfer's selector.
+    assert!(!same(SOMEONE, &pushed([0xf8, 0xe1, 0x8b, 0x57], 0), GUARD));
+    assert!(same(SOMEONE, &pushed([0xf8, 0xe1, 0x8b, 0x57], 1), GUARD));
+    assert!(same(SOMEONE, &pushed([0xa9, 0x05, 0x9c, 0xbb], 0), GUARD));
+    // An EIP-7702 account runs its implementation's code: TARGET's, or one that isn't there.
+    let delegation = |to: Address| [&[0xef, 0x01, 0x00], to.as_slice()].concat();
+    assert!(!same(DELEGATED, CREATES, &delegation(TARGET)));
+    assert!(same(DELEGATED, GUARD, &delegation(TARGET)));
+    assert!(!same(DELEGATED, GUARD, &delegation(SOMEONE)));
+}
+
+/// An `EXTCODEHASH`, or a create there, tells an account without code that has a nonce from one
+/// that has none, but not one nonce from another.
+#[test]
+fn a_codeless_accounts_nonce_counts_as_none_or_some_where_code_can_hash_or_create() {
+    const SOMEONE: Address = address!("0x00000000000000000000000000000000000000dd");
+    // PUSH0 EXTCODEHASH STOP
+    const HASHES: &[u8] = &[0x5f, 0x3f, 0x00];
+    // PUSH0 PUSH0 PUSH0 CREATE STOP
+    const CREATES: &[u8] = &[0x5f, 0x5f, 0x5f, 0xf0, 0x00];
+    let same = |target: &[u8], nonces: [u64; 2]| {
+        let mut pool = ExprPool::new();
+        let before = start(&mut pool, target);
+        let [first, second] = nonces.map(|nonce| {
+            let mut state = before.clone();
+            state.set_nonce(SOMEONE, nonce);
+            state.identity(&mut pool, true).unwrap()
+        });
+        first.same_as(&second)
+    };
+    for reads in [HASHES, CREATES] {
+        assert!(!same(reads, [0, 1]));
+        assert!(same(reads, [1, 2]));
+    }
+    assert!(same(GUARD, [0, 1]), "no code can hash or create");
+}
+
 /// Merging keeps exactly the concrete states of the siblings: each one's witness satisfies
 /// the merged constraints, which are the common ones and one disjunction of the rest.
 #[test]

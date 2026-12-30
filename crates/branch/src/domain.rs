@@ -1,8 +1,8 @@
 //! What stage 1 knows about a term without solving: an unsigned range plus known bits for
 //! bitvectors, and three-valued truth for Bools. Every operation over-approximates, so a
-//! `False` or an empty range is a proof, and anything else proves nothing.
+//! decided truth or an empty range is a proof, and `Unknown` proves nothing.
 
-use alloy_primitives::U256;
+use alloy_primitives::{I256, U256};
 use ouroboros_expr::{BinOp, Width};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,8 +184,179 @@ impl Abs {
     }
 }
 
-/// The range and bits of `op(a, b)` at `width`, from those of `a` and `b`.
+/// `value` when `mask` is `2^k - 1` and `value` already fits in it, so `value & mask` is
+/// `value`: Solidity's casts to narrower types, which the general rule would leave with no
+/// lower bound.
+fn fits_mask(value: Abs, mask: Abs) -> Option<Abs> {
+    let m = mask.singleton()?;
+    (m & m.wrapping_add(U256::from(1u8)) == U256::ZERO && value.hi <= m).then_some(value)
+}
+
+/// The range and bits of `op(a, b)` at `width`, from those of `a` and `b`: the unsigned rule,
+/// narrowed by the signed one where the operation is signed arithmetic. A term built from
+/// `int256` math, as in `K / x - c`, keeps a tight range only through the signed rule: its
+/// negative values are the top of the unsigned range, which the unsigned rules give up on.
 pub(crate) fn bin(op: BinOp, a: Abs, b: Abs, width: Width) -> Abs {
+    let unsigned = unsigned_bin(op, a, b, width);
+    if unsigned.singleton().is_some() {
+        return unsigned;
+    }
+    let signed = match op {
+        BinOp::Add => signed_bin(a, b, width, |x, y| {
+            Signed::new(x.lo.checked_add(y.lo)?, x.hi.checked_add(y.hi)?)
+        }),
+        BinOp::Sub => signed_bin(a, b, width, |x, y| {
+            Signed::new(x.lo.checked_sub(y.hi)?, x.hi.checked_sub(y.lo)?)
+        }),
+        BinOp::Mul => signed_bin(a, b, width, |x, y| corners(x, y, I256::checked_mul)),
+        BinOp::SDiv => signed_bin(a, b, width, signed_quotient),
+        BinOp::SMod => signed_bin(a, b, width, signed_remainder),
+        BinOp::And
+        | BinOp::Or
+        | BinOp::Xor
+        | BinOp::Div
+        | BinOp::Mod
+        | BinOp::Exp
+        | BinOp::Shl
+        | BinOp::Shr
+        | BinOp::Sar
+        | BinOp::Byte
+        | BinOp::SignExtend => None,
+    };
+    // Both over-approximate the same values, so they meet unless there are none.
+    signed
+        .and_then(|signed| unsigned.meet(signed))
+        .unwrap_or(unsigned)
+}
+
+/// The values `lo..=hi` of a term read as two's complement, within one sign or across zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Signed {
+    lo: I256,
+    hi: I256,
+}
+
+impl Signed {
+    fn new(lo: I256, hi: I256) -> Option<Self> {
+        (lo <= hi).then_some(Self { lo, hi })
+    }
+
+    fn contains_zero(self) -> bool {
+        self.lo <= I256::ZERO && I256::ZERO <= self.hi
+    }
+}
+
+/// `value`'s values as signed intervals, one for each side of the sign boundary it has
+/// values on, so each holds values of one sign only.
+fn signed_halves(value: Abs, width: Width) -> [Option<Signed>; 2] {
+    let sign = width.sign_bit();
+    // Sign-extended to 256 bits, so a narrow word's order is `I256`'s.
+    let extend = |raw: U256| {
+        if raw >= sign {
+            I256::from_raw(raw | !width.mask())
+        } else {
+            I256::from_raw(raw)
+        }
+    };
+    let one = U256::from(1u8);
+    [
+        (value.lo < sign).then(|| Signed {
+            lo: extend(value.lo),
+            hi: extend(value.hi.min(sign - one)),
+        }),
+        (value.hi >= sign).then(|| Signed {
+            lo: extend(value.lo.max(sign)),
+            hi: extend(value.hi),
+        }),
+    ]
+}
+
+/// The words of `range`'s values at `width`, or `None` if some value doesn't fit, where the
+/// operation would wrap, or if the range crosses zero, whose words no one unsigned range
+/// holds more tightly than every word.
+fn signed_word(range: Signed, width: Width) -> Option<Abs> {
+    let max = I256::from_raw(width.sign_bit() - U256::from(1u8));
+    let min = (-max).checked_sub(I256::ONE)?;
+    if range.lo < min || range.hi > max {
+        return None;
+    }
+    let word = |value: I256| value.into_raw() & width.mask();
+    // Across zero, `lo`'s word is above `hi`'s, which is an empty range.
+    Abs::range(word(range.lo), word(range.hi), width)
+}
+
+/// `quadrant` on each pair of sign halves of `a` and `b`, joined: `None` if any pair may leave
+/// the signed range or crosses zero.
+fn signed_bin(
+    a: Abs,
+    b: Abs,
+    width: Width,
+    quadrant: impl Fn(Signed, Signed) -> Option<Signed>,
+) -> Option<Abs> {
+    let (xs, ys) = (signed_halves(a, width), signed_halves(b, width));
+    let mut joined: Option<Abs> = None;
+    for x in xs.into_iter().flatten() {
+        for y in ys.into_iter().flatten() {
+            let word = signed_word(quadrant(x, y)?, width)?;
+            joined = Some(joined.map_or(word, |joined| joined.join(word)));
+        }
+    }
+    joined
+}
+
+/// The least and greatest of `f` at the four corners: its range over `x` and `y` when `f` is
+/// monotone in each argument across them, as a product or a quotient is within one sign.
+fn corners(x: Signed, y: Signed, f: impl Fn(I256, I256) -> Option<I256>) -> Option<Signed> {
+    let values = [
+        f(x.lo, y.lo)?,
+        f(x.lo, y.hi)?,
+        f(x.hi, y.lo)?,
+        f(x.hi, y.hi)?,
+    ];
+    Signed::new(*values.iter().min()?, *values.iter().max()?)
+}
+
+/// `SDIV` of a dividend and a divisor of one sign each. Truncating division is monotone in
+/// each argument while neither changes sign, so the corners bound it; a zero divisor gives 0.
+/// `MIN / -1`, which wraps, gives up.
+fn signed_quotient(x: Signed, y: Signed) -> Option<Signed> {
+    let nonzero = if y.lo.is_zero() {
+        Signed::new(I256::ONE, y.hi)
+    } else {
+        Some(y)
+    };
+    let quotient = match nonzero {
+        Some(divisor) => Some(corners(x, divisor, I256::checked_div)?),
+        None => None,
+    };
+    let zero = y.contains_zero().then_some(Signed {
+        lo: I256::ZERO,
+        hi: I256::ZERO,
+    });
+    [quotient, zero]
+        .into_iter()
+        .flatten()
+        .reduce(|a, b| Signed {
+            lo: a.lo.min(b.lo),
+            hi: a.hi.max(b.hi),
+        })
+}
+
+/// `SMOD` of a dividend and a divisor of one sign each: the dividend's sign, a magnitude below
+/// the divisor's and at most the dividend's; 0 for a zero divisor.
+fn signed_remainder(x: Signed, y: Signed) -> Option<Signed> {
+    let divisor = y.lo.unsigned_abs().max(y.hi.unsigned_abs());
+    let dividend = x.lo.unsigned_abs().max(x.hi.unsigned_abs());
+    let bound = I256::from_raw(dividend.min(divisor.saturating_sub(U256::from(1u8))));
+    if x.lo.is_negative() {
+        Signed::new(-bound, I256::ZERO)
+    } else {
+        Signed::new(I256::ZERO, bound)
+    }
+}
+
+/// The unsigned rule of [`bin`].
+fn unsigned_bin(op: BinOp, a: Abs, b: Abs, width: Width) -> Abs {
     let mask = width.mask();
     let top = Abs::top(width);
     let ranged = |lo: U256, hi: U256| Abs::range(lo, hi, width).unwrap_or(top);
@@ -206,6 +377,7 @@ pub(crate) fn bin(op: BinOp, a: Abs, b: Abs, width: Width) -> Abs {
             Some(hi) if hi <= mask => ranged(a.lo * b.lo, hi),
             Some(_) | None => top,
         },
+        BinOp::And if let Some(kept) = fits_mask(a, b).or_else(|| fits_mask(b, a)) => kept,
         BinOp::And => Abs::from_bits_or_top(a.ones & b.ones, a.zeros | b.zeros, width)
             .meet(ranged(U256::ZERO, a.hi.min(b.hi)))
             .unwrap_or(top),
@@ -245,8 +417,55 @@ pub(crate) fn bin(op: BinOp, a: Abs, b: Abs, width: Width) -> Abs {
             None => top,
         },
         BinOp::Byte => ranged(U256::ZERO, U256::from(0xffu8)),
-        BinOp::Sub | BinOp::SDiv | BinOp::SMod | BinOp::Exp | BinOp::Sar | BinOp::SignExtend => top,
+        // A non-negative value shifts as `SHR` does; a negative one is `SHR` of its complement,
+        // complemented. TickMath v4's `sar(255, tick)` is 0 or all ones, which no one range
+        // and set of bits holds, but each sign alone is exact.
+        BinOp::Sar => by_sign(b, 255, width, |half, negative| {
+            if negative {
+                not(bin(BinOp::Shr, a, not(half, width), width), width)
+            } else {
+                bin(BinOp::Shr, a, half, width)
+            }
+        }),
+        // The low `byte + 1` bytes, then copies of their top bit: Solidity's casts to signed
+        // types narrower than a word, such as TickMath's `int24` tick.
+        BinOp::SignExtend
+            if let Some(byte) = a
+                .singleton()
+                .and_then(|byte| usize::try_from(byte).ok())
+                .filter(|&byte| byte < 31) =>
+        {
+            let sign_bit = 8 * byte + 7;
+            let low = U256::MAX >> (255 - sign_bit);
+            by_sign(b, sign_bit, width, |half, negative| {
+                if negative {
+                    bin(BinOp::Or, half, Abs::exact(!low, width), width)
+                } else {
+                    bin(BinOp::And, half, Abs::exact(low, width), width)
+                }
+            })
+        }
+        BinOp::Sub | BinOp::SDiv | BinOp::SMod | BinOp::Exp | BinOp::SignExtend => top,
     }
+}
+
+/// `f` of the values of `value` with bit `sign_bit` clear and of those with it set, joined.
+/// `value` is never empty, so at least one half is there.
+fn by_sign(value: Abs, sign_bit: usize, width: Width, f: impl Fn(Abs, bool) -> Abs) -> Abs {
+    let bit = U256::from(1u8) << sign_bit;
+    let halves = [
+        Abs::bits(U256::ZERO, bit, width)
+            .and_then(|half| value.meet(half))
+            .map(|half| f(half, false)),
+        Abs::bits(bit, U256::ZERO, width)
+            .and_then(|half| value.meet(half))
+            .map(|half| f(half, true)),
+    ];
+    halves
+        .into_iter()
+        .flatten()
+        .reduce(Abs::join)
+        .unwrap_or_else(|| Abs::top(width))
 }
 
 /// `ADDMOD`/`MULMOD`: the result is below a nonzero modulus, and 0 for modulus 0.
@@ -470,7 +689,7 @@ mod tests {
         assert_eq!((field.lo, field.hi), (w(0x1e), w(0x20)));
     }
 
-    /// The two places a range would be wrong if it ignored wrapping or truncation.
+    /// Places where a range would be wrong if it ignored wrapping or truncation.
     #[test]
     fn wrapping_and_truncation_drop_the_range() {
         let word = Width::WORD;
@@ -533,7 +752,7 @@ mod tests {
         ]
     }
 
-    /// A quarter of samples are exact, so constant shifts and masks get exercised.
+    /// At least half the samples are exact, so constant shifts and masks get exercised.
     fn sample() -> impl Strategy<Value = Sample> {
         let spread = || prop_oneof![1 => Just(U256::ZERO), 3 => word()];
         (word(), spread(), spread(), word(), any::<bool>()).prop_map(
@@ -621,6 +840,19 @@ mod tests {
             }
             if y > U256::ZERO {
                 ops.push(BinOp::Div);
+            }
+            let (sx, sy) = (I256::from_raw(x), I256::from_raw(y));
+            if sx.checked_add(sy).is_some() {
+                ops.push(BinOp::Add);
+            }
+            if sx.checked_sub(sy).is_some() {
+                ops.push(BinOp::Sub);
+            }
+            if sx.checked_mul(sy).is_some() {
+                ops.push(BinOp::Mul);
+            }
+            if sx.checked_div(sy).is_some() {
+                ops.push(BinOp::SDiv);
             }
             let shift = exact(U256::from(lo));
             for op in ops {
@@ -722,6 +954,118 @@ mod tests {
             let reference = reference.filter(|abs| abs.ones & abs.zeros == U256::ZERO);
             assert_eq!(start.normalize(), reference, "{start:?}");
         }
+    }
+
+    /// A word of `int256` value `v`.
+    fn int(v: i128) -> U256 {
+        I256::try_from(v).unwrap().into_raw()
+    }
+
+    fn signed_range(lo: i128, hi: i128) -> Abs {
+        Abs::range(int(lo), int(hi), Width::WORD).unwrap()
+    }
+
+    fn signed_bounds(abs: Abs) -> (I256, I256) {
+        (I256::from_raw(abs.lo), I256::from_raw(abs.hi))
+    }
+
+    fn i(v: i128) -> I256 {
+        I256::try_from(v).unwrap()
+    }
+
+    /// A signed quotient by an unknown divisor of one sign is bounded by the corners, and a
+    /// divisor range reaching zero adds EVM's 0.
+    #[test]
+    fn signed_division_by_an_unknown_keeps_its_range() {
+        let word = Width::WORD;
+        let quotient = bin(
+            BinOp::SDiv,
+            signed_range(1000, 1000),
+            signed_range(7, 9),
+            word,
+        );
+        assert_eq!(signed_bounds(quotient), (i(111), i(142)));
+        let negative = bin(
+            BinOp::SDiv,
+            signed_range(-1000, -1000),
+            signed_range(7, 9),
+            word,
+        );
+        assert_eq!(signed_bounds(negative), (i(-142), i(-111)));
+        let by_negative = bin(
+            BinOp::SDiv,
+            signed_range(1000, 2000),
+            signed_range(-9, -7),
+            word,
+        );
+        assert_eq!(signed_bounds(by_negative), (i(-285), i(-111)));
+        let through_zero = bin(
+            BinOp::SDiv,
+            signed_range(1000, 1000),
+            signed_range(0, 9),
+            word,
+        );
+        assert_eq!(signed_bounds(through_zero), (i(0), i(1000)));
+        // `MIN / -1` wraps to `MIN`: no signed range, so the unsigned rule's answer stands.
+        let min = Abs::exact(Width::WORD.sign_bit(), word);
+        let wraps = bin(BinOp::SDiv, min, Abs::exact(U256::MAX, word), word);
+        assert!(contains(wraps, Width::WORD.sign_bit()));
+    }
+
+    /// Mixed-sign sums and products, which wrap as unsigned words, keep their signed range.
+    #[test]
+    fn signed_arithmetic_keeps_ranges_the_unsigned_rules_drop() {
+        let word = Width::WORD;
+        let sum = bin(
+            BinOp::Add,
+            signed_range(-10, -5),
+            signed_range(20, 30),
+            word,
+        );
+        assert_eq!(signed_bounds(sum), (i(10), i(25)));
+        let product = bin(BinOp::Mul, signed_range(-10, -5), signed_range(3, 4), word);
+        assert_eq!(signed_bounds(product), (i(-40), i(-15)));
+        let difference = bin(BinOp::Sub, signed_range(5, 10), signed_range(-4, -2), word);
+        assert_eq!(signed_bounds(difference), (i(7), i(14)));
+        let remainder = bin(
+            BinOp::SMod,
+            signed_range(50, 100),
+            signed_range(-9, -7),
+            word,
+        );
+        assert_eq!(signed_bounds(remainder), (i(0), i(8)));
+        // Across zero no single unsigned range is tighter than every word.
+        let across = bin(BinOp::Add, signed_range(-10, -5), signed_range(0, 30), word);
+        assert_eq!((across.lo, across.hi), (U256::ZERO, U256::MAX));
+    }
+
+    /// TwocryptoMath v2.1.0's `get_y` near its wrap: `b = 2.56e51 / x_j - 3e32` for a balance
+    /// within 1e6 wei of 8.0000000096e18. Its sign, which `get_y`'s guards branch on, is
+    /// decided once the quotient keeps its range.
+    #[test]
+    fn a_quotient_chain_over_a_narrow_balance_keeps_its_sign() {
+        let word = Width::WORD;
+        let e = |digits: u32| U256::from(10u8).pow(U256::from(digits));
+        let center = U256::from(8_000_000_009_600_000_000u64);
+        let balance = Abs::range(center - e(6), center + e(6), word).unwrap();
+        let k = Abs::exact(U256::from(256u16) * e(49), word);
+        let quotient = bin(BinOp::SDiv, k, balance, word);
+        let b = bin(
+            BinOp::Sub,
+            quotient,
+            Abs::exact(U256::from(3u8) * e(32), word),
+            word,
+        );
+        let zero = Abs::exact(U256::ZERO, word);
+        assert_eq!(slt(b, zero, word), Truth::False);
+        assert_eq!(slt(zero, b, word), Truth::True);
+        let scaled = bin(
+            BinOp::SDiv,
+            Abs::exact(U256::from(3u8) * e(64), word),
+            b,
+            word,
+        );
+        assert!(scaled.hi - scaled.lo < e(40), "{scaled:?}");
     }
 
     #[test]

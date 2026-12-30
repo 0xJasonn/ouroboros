@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
-// A branch behind the one square root of a constant. The directed calls set an argument to a
-// word it is compared with, or move it by what its operand lacks, neither of which solves a
-// product: the engine is asked for it (`fuzz --symbolic-worker`), and the fuzzer's guesses
+// A branch behind the one square root of a constant. The engine is asked for it (`fuzz --symbolic-worker`), and the fuzzer's guesses
 // climb to it by how close their squares come. The branch runs in the forwarder's account, as
 // code behind a proxy does. `tests/fuzz.rs` runs it both ways.
 

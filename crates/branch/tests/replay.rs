@@ -7,7 +7,9 @@
 //! answered by it, with no solver work. With `OUROBOROS_REPLAY_ENUMERATE` set, every query whose
 //! inputs are few enough bits is enumerated without that limit instead, to time that. With
 //! `OUROBOROS_REPLAY_CUTS` set, each query goes to `enumerate::refuted_by_cuts` alone. With
-//! `OUROBOROS_REPLAY_NIA` set, each query goes to each of `nia`'s racers alone, timed.
+//! `OUROBOROS_REPLAY_NIA` set, each query goes to each of `nia`'s racers alone, timed. With
+//! `OUROBOROS_REPLAY_CHEAP` set, each query goes to the branch checker with stage 2B off.
+//! `OUROBOROS_REPLAY_LEMMAS=<n>` replaces the in-house solver's limit on lemma rounds.
 //!
 //! The files are read back from the printer's output, so divisions arrive guarded and narrow
 //! products as extracts: the lifted query is equivalent but not always the same, and the shadow
@@ -176,7 +178,7 @@ impl Reader {
             .try_fold(first, |acc, &x| f(&mut self.pool, acc, x))
     }
 
-    /// The printer's 512-bit operations, which the pool can't hold: `addmod`/`mulmod` as
+    /// The printer's operations wider than a word, which the pool can't hold: `addmod`/`mulmod` as
     /// `extract(255, 0, bvurem(op(zext a, zext b), zext n))`, `mul_div` as
     /// `extract(255, 0, bvudiv(bvmul(zext a, zext b), zext d))` and `mul_high` as
     /// `extract(511, 256, bvmul(zext a, zext b))`.
@@ -502,6 +504,12 @@ impl Reader {
             "bvurem" => self.division(BinOp::Mod, arg(0)?, arg(1)?),
             "bvsdiv" => self.division(BinOp::SDiv, arg(0)?, arg(1)?),
             "bvsrem" => self.division(BinOp::SMod, arg(0)?, arg(1)?),
+            "bvumulo" => {
+                let high = self.pool.mul_high(arg(0)?, arg(1)?).ok()?;
+                let zero = self.pool.word(U256::ZERO);
+                let fits = self.pool.eq(high, zero).ok()?;
+                self.pool.not(fits).ok()
+            }
             "evm_exp" => self.pool.bin(BinOp::Exp, arg(0)?, arg(1)?).ok(),
             "bvnot" => self.pool.bv_not(arg(0)?).ok(),
             "concat" => self.pool.concat(arg(0)?, arg(1)?).ok(),
@@ -530,8 +538,8 @@ impl Reader {
     }
 }
 
-/// The query's conjuncts, or the first command using something the reader doesn't (arrays,
-/// functions).
+/// The query's conjuncts, or the name of the first command using something the reader doesn't
+/// take (a stored or constant array).
 fn load(text: &str) -> Result<(ExprPool, Vec<ExprId>), String> {
     let mut reader = Reader {
         pool: ExprPool::new(),
@@ -675,6 +683,32 @@ fn replay() {
                         started.elapsed().as_secs_f64() * 1e3
                     );
                 }
+            }
+            Ok((pool, conjuncts)) if std::env::var_os("OUROBOROS_REPLAY_CHEAP").is_some() => {
+                let started = std::time::Instant::now();
+                let Some((&cond, path)) = conjuncts.split_last() else {
+                    continue;
+                };
+                let budget = ouroboros_branch::Budget {
+                    exact: false,
+                    sweeps: true,
+                    ..ouroboros_branch::Budget::default()
+                };
+                let answer = match ouroboros_branch::check(
+                    &pool,
+                    path,
+                    &ouroboros_expr::Model::new(),
+                    cond,
+                    budget,
+                ) {
+                    ouroboros_branch::Feasibility::Feasible(model) => format!("sat {model:?}"),
+                    ouroboros_branch::Feasibility::Infeasible => "unsat".to_owned(),
+                    ouroboros_branch::Feasibility::Inconclusive => "undecided".to_owned(),
+                };
+                println!(
+                    "{name} {recorded} cheap {answer} {:.2} ms",
+                    started.elapsed().as_secs_f64() * 1e3
+                );
             }
             Ok((pool, conjuncts)) if std::env::var_os("OUROBOROS_REPLAY_CUTS").is_some() => {
                 let started = std::time::Instant::now();

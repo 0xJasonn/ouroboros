@@ -77,8 +77,9 @@ const FIRST_CHILD: Address = address!("0x36Cf660559Fa2aeD1bFB8b44604b98b416F82EF
 /// }
 /// ```
 ///
-/// So calls set and zero slots (some twice in one call), revert whole, create accounts with storage and wei, send wei
-/// to accounts that may not exist, and revert an inner frame and go on, and set a slot through `vm.store`, then copy the loaded slots to `FIRST_CHILD` with
+/// So calls set and zero slots (some twice in one call), revert whole, create accounts with
+/// storage and wei, send wei to accounts that may not exist, revert an inner frame and go on,
+/// and set a slot through `vm.store`, then copy the loaded slots to `FIRST_CHILD` with
 /// `copyStorage`, which replaces whole slots.
 const STORE_CODE: &[u8] = &hex!(
     "60806040526004361061001d575f3560e01c806348cab63a146103ac575b5f808061002a36826103e0565b9194509250905061003c600684610409565b9250825f036100b057610050600382610409565b5f8061005d600886610409565b815260208101919091526040015f2055610078600282610409565b5f036100ae5760015f8061008d600886610409565b81526020019081526020015f205f8282546100a89190610428565b90915550505b005b826001036100da57805f806100c6600886610409565b81526020019081526020015f208190555f5ffd5b8260020361011b576100ed600282610409565b816040516100fa906103d4565b9081526020016040518091039082f09050801580156100ae573d5f5f3e3d5ffd5b8260030361019b575f61012f600484610409565b61013b906103e8610428565b6001600160a01b03166101506103e884610409565b6040515f81818185875af1925050503d805f8114610189576040519150601f19603f3d011682016040523d82523d5f602084013e61018e565b606091505b50509050806100ae575f5ffd5b8260040361021e576040516324655b1d60e11b8152600481018390526024810182905230906348cab63a906044015f604051808303815f87803b1580156101e0575f5ffd5b505af19250505080156101f1575060015b5060015f8060086102028685610428565b61020c9190610409565b815260208101919091526040015f2055005b5f737109709ecfa91a80626ff3989d68f67f5b1dd12d30610240600886610409565b61024b600386610409565b6040516001600160a01b0390931660248401526044830191909152606482015260840160408051601f198184030181529181526020820180516001600160e01b03166370ca10bb60e01b179052516102a3919061044d565b5f604051808303815f865af19150503d805f81146102dc576040519150601f19603f3d011682016040523d82523d5f602084013e6102e1565b606091505b50509050806102ee575f5ffd5b6040513060248201527336cf660559fa2aed1bfb8b44604b98b416f82ef46044820152737109709ecfa91a80626ff3989d68f67f5b1dd12d9060640160408051601f198184030181529181526020820180516001600160e01b031663203dac0d60e01b1790525161035f919061044d565b5f604051808303815f865af19150503d805f8114610398576040519150601f19603f3d011682016040523d82523d5f602084013e61039d565b606091505b505080915050806100ae575f5ffd5b3480156103b7575f5ffd5b506100ae6103c6366004610463565b805f806100c6600886610409565b60888061048483390190565b5f5f5f606084860312156103f2575f5ffd5b505081359360208301359350604090920135919050565b5f8261042357634e487b7160e01b5f52601260045260245ffd5b500690565b8082018082111561044757634e487b7160e01b5f52601160045260245ffd5b92915050565b5f82518060208501845e5f920191825250919050565b5f5f60408385031215610474575f5ffd5b5050803592602090910135915056fe608060405260405160883803806088833981016040819052601e916029565b5f556007600155603f565b5f602082840312156038575f5ffd5b5051919050565b603e80604a5f395ff3fe60806040525f5ffdfea2646970667358221220013504975f52b3de6c426b6e5eb5b246d46b2d375f3f6889fae717bc096abade64736f6c634300081e0033a2646970667358221220b2772c9622773ddc6dd97518e051d2811460aae15bc29342ba9d1053df014a1e64736f6c634300081e0033"
@@ -491,7 +492,8 @@ fn a_wait_is_kept_with_its_block_and_writes_no_history() {
         (U256::from(12u8), U256::from(103u8))
     );
     assert_eq!(moving.world.accounts[&HISTORY].storage.len(), 0);
-    assert_eq!(tree.changes(waited), 0);
+    assert_eq!(tree.shape(waited), Shape::default());
+    assert!(tree.changed(waited));
     let after = at(&moving);
     moving.transact(&call(0, 1, 7, 0, 0));
     tree.discard(&mut moving);
@@ -503,8 +505,9 @@ fn a_wait_is_kept_with_its_block_and_writes_no_history() {
 }
 
 /// A delta's shape counts its entries by kind, as `--diagnose` records kept states: the
-/// counts `a_store_is_one_slot_and_the_senders_nonce`, `a_create_over_wei_changes_that_accounts_code`
-/// and `a_create_at_a_fresh_address_is_one_entry_for_the_account` total.
+/// counts `a_store_is_one_slot_and_the_senders_nonce`,
+/// `a_create_over_wei_changes_that_accounts_code` and
+/// `a_create_at_a_fresh_address_is_one_entry_for_the_account` total.
 #[test]
 fn a_kept_states_shape_counts_its_entries_by_kind() {
     let mut run = interp(root());
@@ -604,6 +607,52 @@ fn deployed_code_is_analysed_when_it_first_runs() {
         ..call(0, 0, 0, 0, 0)
     });
     assert!(code.heap_bytes() > code.bytes().len());
+}
+
+/// A state keeps the code its call deployed and ran without the analysis the run made, and
+/// counts the one a later call makes of it once the chain that made that call is left.
+#[test]
+fn a_kept_state_counts_its_codes_analysis_only_once_a_later_call_runs_it() {
+    // Creates a contract from its calldata as initcode, then calls it: `CREATE(0, 0, size)`,
+    // `CALL(gas, child, 0, 0, 0, 0, 0)`.
+    let mut world = root();
+    let factory = Code::new(
+        &hex!("365f5f37365f5ff05f5f5f5f5f855af100"),
+        Config::default().hardfork,
+    );
+    world.accounts.get_mut(&STORE).unwrap().code = Rc::new(factory);
+    let mut run = interp(world);
+    let mut tree = Tree::new(&run);
+    let root_bytes = tree.bytes();
+    run.transact(&Tx {
+        // Deploys one byte, `STOP`.
+        input: hex!("60015ff3").to_vec(),
+        ..call(0, 0, 0, 0, 0)
+    });
+    let last = |run: &Interp<'_, ()>| {
+        let (address, account) = run.world.accounts.last().unwrap();
+        (*address, Rc::clone(&account.code))
+    };
+    let (child, ran) = last(&run);
+    assert_eq!(ran.bytes(), &[0]);
+    assert!(ran.heap_bytes() > 1, "the call that deployed it ran it");
+    let deployed = tree.keep(&run);
+    let kept = tree.bytes();
+    tree.load(&mut run, State::ROOT);
+    assert_eq!(tree.bytes(), kept);
+    tree.load(&mut run, deployed);
+    let (_, code) = last(&run);
+    assert_eq!(code.heap_bytes(), 1);
+    run.transact(&Tx {
+        to: To::Call(child),
+        ..call(0, 0, 0, 0, 0)
+    });
+    tree.discard(&mut run);
+    tree.load(&mut run, State::ROOT);
+    assert!(code.heap_bytes() > 1);
+    assert_eq!(tree.bytes(), kept + code.heap_bytes() - 1);
+    assert_eq!(tree.evict(deployed), Some(State::ROOT));
+    assert_eq!(tree.bytes(), root_bytes);
 }
 
 /// Each kept state has its own serial, the root 0: one that takes an evicted state's index

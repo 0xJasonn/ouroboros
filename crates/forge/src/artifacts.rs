@@ -17,6 +17,7 @@ use ouroboros_concrete::Template;
 use ouroboros_evm::forge_env::CREATE2_DEPLOYER;
 
 use crate::layout::{self, Layout};
+use crate::repro;
 use crate::sources;
 
 #[derive(Debug, thiserror::Error)]
@@ -75,6 +76,9 @@ pub struct Artifact {
     /// The bytes of every string and hex literal in its source file, outside inline
     /// assembly: what the code may hash, such as `keccak256("...")`, which solc folds into a constant.
     pub literals: Vec<Vec<u8>>,
+    /// Every number literal in its source file, outside inline assembly: keys a compiler may
+    /// fold into a storage slot, as Solar folds `m[0xfa..]` without pushing the key.
+    pub numbers: Vec<alloy_primitives::U256>,
     /// The project it was built in, which [`crate::reach`] compiles its source again from.
     pub project: Arc<Project>,
     /// Its code before libraries are linked in, when it needs any.
@@ -119,6 +123,8 @@ pub struct Natspec {
     /// The `forge-config:` lines of each of the contract's own functions' doc comments, by
     /// name, as forge keys them.
     pub function_config: BTreeMap<String, Vec<String>>,
+    /// Whether the contract's own doc comment has the tag of a repro ouroboros wrote.
+    pub repro: bool,
 }
 
 /// What a build compiled, for compiling it again ([`crate::reach`]): its import remappings, as
@@ -378,6 +384,7 @@ pub fn load(out: &Path, root: &Path) -> Result<Vec<Artifact>, Error> {
 /// Gives `artifact` its source file's literals and function spans, and its contract's tags.
 fn attach(artifact: &mut Artifact, source: &sources::Source) {
     artifact.literals.clone_from(&source.literals);
+    artifact.numbers.clone_from(&source.numbers);
     artifact.functions.clone_from(&source.functions);
     let Some(docs) = source.contracts.get(&artifact.name) else {
         return;
@@ -386,6 +393,7 @@ fn attach(artifact: &mut Artifact, source: &sources::Source) {
     if let Some(text) = &docs.contract {
         natspec.contract = halmos_tags(text);
         natspec.contract_config = forge_config(text);
+        natspec.repro = text.contains(repro::TAG);
     }
     natspec.function_config = docs
         .functions
@@ -459,7 +467,7 @@ fn parse(path: &Path) -> Result<Option<Parsed>, Error> {
     let Some(metadata) = raw.metadata else {
         return Ok(None);
     };
-    // Without a layout the fuzzer's state buckets see no mappings: on Aave a build without
+    // Without a layout the fuzzer's state signatures see no mappings: on Aave a build without
     // it kept seven times the states and made calls at half the rate. A compiler before
     // solc 0.5.13 has none to give, such as WETH9's 0.4 in many test setups.
     let layout = match (&raw.storage_layout, &metadata.compiler) {
@@ -537,6 +545,7 @@ fn parse(path: &Path) -> Result<Option<Parsed>, Error> {
             source_map,
             functions: Vec::new(),
             literals: Vec::new(),
+            numbers: Vec::new(),
             project: Arc::default(),
             unlinked,
             layout,
@@ -839,17 +848,22 @@ impl Index {
     /// The literals searched for the storage slots `artifact`'s tests can reach as
     /// constants, as solc folds `m[3]` ([`ouroboros_expr::slot_inputs`]): those of its own
     /// code only, which embeds the initcode of what it creates and the code it etches, with
-    /// the libraries and the artifacts its string literals name for `vm.deployCode` added.
-    /// A project's literals together are thousands, which crowd a test's own keys out of
-    /// the search or make it take seconds.
+    /// the libraries and the artifacts its string literals name for `vm.deployCode` added,
+    /// and the number literals of their sources, which a compiler that folds a whole key
+    /// into its slot (Solar) leaves out of the code. A project's literals together are
+    /// thousands, which crowd a test's own keys out of the search or make it take seconds.
     pub fn slot_literals(&self, artifact: &Artifact) -> Vec<alloy_primitives::U256> {
-        let named = artifact
-            .literals
+        let named: Vec<&Artifact> = std::iter::once(artifact)
+            .chain(
+                artifact
+                    .literals
+                    .iter()
+                    .filter_map(|literal| std::str::from_utf8(literal).ok())
+                    .filter_map(|name| self.find(name)),
+            )
+            .collect();
+        let pushed = named
             .iter()
-            .filter_map(|literal| std::str::from_utf8(literal).ok())
-            .filter_map(|name| self.find(name));
-        let pushed: BTreeSet<alloy_primitives::U256> = std::iter::once(artifact)
-            .chain(named)
             .flat_map(|artifact| [&artifact.bytecode, &artifact.deployed])
             .flatten()
             .chain(&self.libraries)
@@ -865,9 +879,20 @@ impl Index {
                         }
                     })
                     .collect::<Vec<_>>()
-            })
-            .collect();
-        pushed.into_iter().collect()
+            });
+        let numbers = named
+            .iter()
+            .flat_map(|artifact| artifact.numbers.iter().copied());
+        // Selectors from the whole project: a contract the test creates keeps a selector it
+        // folded into a slot only in its own source, and a project has few numbers that size.
+        let selectors = self
+            .artifacts
+            .iter()
+            .flat_map(|artifact| artifact.numbers.iter().copied())
+            .filter(|&number| ouroboros_expr::selector_key(number).is_some());
+        let all: BTreeSet<alloy_primitives::U256> =
+            pushed.chain(numbers).chain(selectors).collect();
+        all.into_iter().collect()
     }
 
     /// The artifacts whose deployed code `code` is, but for immutables and the addresses of
@@ -952,15 +977,31 @@ impl Index {
     }
 }
 
-/// The `bytecode` of the artifact file at `path`.
+/// The creation code of the artifact file at `path`, wherever forge finds it
+/// (`alloy_json_abi::ContractObject`): forge's own `bytecode`, solc's `evm.bytecode`, or a
+/// plain hex string, as Truffle and solc's combined JSON write it.
 fn read_creation_code(path: &Path) -> Option<Vec<u8>> {
     #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Bytecode {
+        Object { object: String },
+        Hex(String),
+    }
+    #[derive(Deserialize)]
+    struct Evm {
+        bytecode: Option<Bytecode>,
+    }
+    #[derive(Deserialize)]
     struct File {
-        bytecode: Code,
+        #[serde(alias = "bin")]
+        bytecode: Option<Bytecode>,
+        evm: Option<Evm>,
     }
     let json = std::fs::read(path).ok()?;
     let file: File = from_artifact(&json).ok()?;
-    hex::decode(&file.bytecode.object).ok()
+    let (Bytecode::Object { object } | Bytecode::Hex(object)) =
+        file.bytecode.or_else(|| file.evm?.bytecode)?;
+    hex::decode(object).ok()
 }
 
 /// `T` from an artifact's JSON, read from [`without_ast`]'s text when there is one: a cut in
@@ -1173,6 +1214,50 @@ mod tests {
                 "{json}"
             );
         }
+    }
+
+    /// Solar folds `m[0xfaaa..] = 50` into one `PUSH32` of the slot, with no push of the key:
+    /// the key comes to the slot search from the source's number literals.
+    #[test]
+    fn slot_literals_add_the_sources_numbers_to_the_codes_pushes() {
+        let slot = alloy_primitives::U256::from(0x4fad_u64) << 240usize;
+        let key = alloy_primitives::U256::from(0xfaaa_u64);
+        let mut code = vec![0x7f];
+        code.extend(slot.to_be_bytes::<32>());
+        let artifact = Artifact {
+            source: "test/K.t.sol".to_owned(),
+            name: "K".to_owned(),
+            abi: JsonAbi::new(),
+            bytecode: Some(Vec::new()),
+            deployed: Some(code),
+            immutables: Vec::new(),
+            natspec: Natspec::default(),
+            source_id: None,
+            source_map: None,
+            functions: Vec::new(),
+            literals: Vec::new(),
+            numbers: vec![key],
+            project: Arc::default(),
+            unlinked: None,
+            layout: Default::default(),
+        };
+        let index = Index::new(vec![artifact.clone()]);
+        assert_eq!(index.slot_literals(&artifact), vec![key, slot]);
+        let mut attached = Artifact {
+            numbers: Vec::new(),
+            ..artifact
+        };
+        let source = sources::parse(
+            "test/K.t.sol",
+            "contract K { mapping(uint => uint) m; function f() public { m[0xfaaa] = 50; } }",
+            0,
+        )
+        .unwrap();
+        attach(&mut attached, &source);
+        assert_eq!(
+            attached.numbers,
+            [50u64, 0xfaaa].map(alloy_primitives::U256::from).to_vec()
+        );
     }
 
     #[test]

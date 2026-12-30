@@ -152,6 +152,29 @@ impl PathIndex {
         Some(image.get(&cond).copied().unwrap_or(cond))
     }
 
+    /// The images that apply a function, a hash among them, in path order.
+    pub fn applying(&self) -> Vec<ExprId> {
+        let funs: SmallVec<[u32; 4]> = self
+            .locals
+            .iter()
+            .filter(|(symbol, _)| matches!(symbol, Symbol::Fun(_)))
+            .map(|(_, &local)| local)
+            .collect();
+        if funs.is_empty() {
+            return Vec::new();
+        }
+        self.images
+            .iter()
+            .zip(&self.spans)
+            .filter(|&(_, &(start, end))| {
+                self.symbols
+                    .get(start as usize..end as usize)
+                    .is_some_and(|symbols| symbols.iter().any(|local| funs.contains(local)))
+            })
+            .map(|(&image, _)| image)
+            .collect()
+    }
+
     /// The images linked to `cond` through shared symbols, transitively, with the
     /// symbol-free ones, and the rest, each in path order: the split
     /// `slice` makes of [`PathIndex::images`] and `cond`.

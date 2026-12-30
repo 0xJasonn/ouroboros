@@ -14,13 +14,13 @@ use ouroboros_evm::expect::{
     COUNTED_AGAIN, COUNTED_OVERWRITTEN, call_unmet_message, create_unmet_message,
 };
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ExpectedCalls {
     calls: Vec<ExpectedCall>,
     creates: Vec<ExpectedCreate>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct ExpectedCall {
     callee: Address,
     /// What the call's input starts with.
@@ -34,7 +34,7 @@ struct ExpectedCall {
     seen: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct ExpectedCreate {
     deployer: Address,
     code: Vec<u8>,

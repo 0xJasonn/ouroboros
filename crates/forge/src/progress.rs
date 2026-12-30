@@ -9,7 +9,7 @@
 //! [`FUZZ_BEAT`], as Echidna and Medusa write theirs. Lines the run prints go through
 //! [`Display::println`], which clears the status line first so the two don't mix.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -145,6 +145,16 @@ pub fn current() -> (String, String) {
 /// The invariant search is now at `search`.
 pub fn search(search: Search) {
     status().search = Some(search);
+}
+
+thread_local! {
+    /// What this thread's events start with: which of a hunt's rounds it is on.
+    static NAME: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+/// Starts this thread's events with `name` from now on.
+pub fn name_thread(name: &str) {
+    NAME.with_borrow_mut(|own| name.clone_into(own));
 }
 
 thread_local! {
@@ -371,7 +381,7 @@ pub fn event(text: &str) {
     if MUTED.get() {
         return;
     }
-    write_event(text);
+    NAME.with_borrow(|name| write_event(&format!("{name}{text}")));
 }
 
 /// Writes `text` and a newline to stderr between status redraws, whichever thread asks.

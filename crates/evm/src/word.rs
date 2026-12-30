@@ -4,6 +4,7 @@
 use alloy_primitives::U256;
 use ouroboros_expr::{BinOp, ExprId, ExprPool, Sort, SortError, Width, evm};
 
+use crate::access::Wraps;
 use crate::memory::Byte;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -76,6 +77,96 @@ pub(crate) fn bin(pool: &mut ExprPool, op: BinOp, a: Word, b: Word) -> Word {
     let (x, y) = (a.expr(pool), b.expr(pool));
     let id = well_sorted(pool.bin(op, x, y));
     Word::from_expr(pool, id)
+}
+
+/// When `op` on `top` and `next`, the stack's top two words, giving `result`, wraps as
+/// `wraps` reads words: unsigned, `top + next` or `top * next` past `2^256 - 1` and
+/// `top - next` below zero; signed, any of them outside `[-2^255, 2^255)`. No other `op`
+/// wraps.
+pub(crate) fn wraps(
+    pool: &mut ExprPool,
+    wraps: Wraps,
+    op: BinOp,
+    (top, next): (Word, Word),
+    result: Word,
+) -> ExprId {
+    let operands = (top.expr(pool), next.expr(pool));
+    let result = result.expr(pool);
+    well_sorted(wrap_condition(pool, wraps, op, operands, result))
+}
+
+fn wrap_condition(
+    pool: &mut ExprPool,
+    wraps: Wraps,
+    op: BinOp,
+    (x, y): (ExprId, ExprId),
+    r: ExprId,
+) -> Result<ExprId, SortError> {
+    let zero = pool.word(U256::ZERO);
+    match (wraps, op) {
+        (Wraps::Unsigned, BinOp::Add) => pool.ult(r, x),
+        (Wraps::Unsigned, BinOp::Sub) => pool.ult(x, y),
+        (Wraps::Unsigned, BinOp::Mul) => {
+            let high = pool.mul_high(x, y)?;
+            let fits = pool.eq(high, zero)?;
+            pool.not(fits)
+        }
+        // The operands' signs allow it (the same for `+`, different for `-`) and the
+        // result's differs from the first operand's.
+        (Wraps::Signed, BinOp::Add | BinOp::Sub) => {
+            let x_negative = pool.slt(x, zero)?;
+            let y_negative = pool.slt(y, zero)?;
+            let r_negative = pool.slt(r, zero)?;
+            let same = pool.eq(x_negative, y_negative)?;
+            let operands = if op == BinOp::Add {
+                same
+            } else {
+                pool.not(same)?
+            };
+            let kept = pool.eq(r_negative, x_negative)?;
+            let flipped = pool.not(kept)?;
+            pool.and(operands, flipped)
+        }
+        // Over the magnitudes: their unsigned product wraps, which prints as SMT-LIB's
+        // `bvumulo`, or passes the signed range's edge, `2^255` itself only when the signs
+        // differ. A signed high word or `r / x` puts a 512-bit product or a division in
+        // the query, which the solvers time out on.
+        (Wraps::Signed, BinOp::Mul) => {
+            let x_negative = pool.slt(x, zero)?;
+            let y_negative = pool.slt(y, zero)?;
+            let x_negated = pool.bin(BinOp::Sub, zero, x)?;
+            let y_negated = pool.bin(BinOp::Sub, zero, y)?;
+            let x_size = pool.ite(x_negative, x_negated, x)?;
+            let y_size = pool.ite(y_negative, y_negated, y)?;
+            let high = pool.mul_high(x_size, y_size)?;
+            let fits = pool.eq(high, zero)?;
+            let wide = pool.not(fits)?;
+            let low = pool.bin(BinOp::Mul, x_size, y_size)?;
+            let edge = pool.word(U256::from(1u8) << 255);
+            let past = pool.ult(edge, low)?;
+            let at = pool.eq(low, edge)?;
+            let same = pool.eq(x_negative, y_negative)?;
+            let at_edge = pool.and(at, same)?;
+            let out = pool.or(past, at_edge)?;
+            pool.or(wide, out)
+        }
+        (
+            Wraps::Unsigned | Wraps::Signed,
+            BinOp::And
+            | BinOp::Or
+            | BinOp::Xor
+            | BinOp::Div
+            | BinOp::SDiv
+            | BinOp::Mod
+            | BinOp::SMod
+            | BinOp::Exp
+            | BinOp::Shl
+            | BinOp::Shr
+            | BinOp::Sar
+            | BinOp::Byte
+            | BinOp::SignExtend,
+        ) => Ok(pool.bool_const(false)),
+    }
 }
 
 /// `a + b`, or `2^256 - 1` where that overflows, as evm2 credits a transfer's recipient.
@@ -189,9 +280,10 @@ pub fn in_block_hash_window(current: U256, number: U256) -> bool {
 }
 
 /// `BLOCKHASH(number)` in block `current`: zero unless `number` is one of the 256 blocks
-/// before it (as hevm does). Within them, a concrete number gets [`known_block_hash`], and a
-/// symbolic one `blockhash(number)`, a function nothing interprets: any hash at all, so a
-/// counterexample that relies on one fails to replay rather than passing for real.
+/// before it (as hevm does). Within them, a concrete number in a concrete block gets
+/// [`known_block_hash`], and otherwise the hash is `blockhash(number)`, a function nothing
+/// interprets: any hash at all, so a counterexample that relies on one fails to replay
+/// rather than passing for real.
 pub(crate) fn block_hash(pool: &mut ExprPool, current: Word, number: Word) -> Word {
     if let (Word::Concrete(current), Word::Concrete(number)) = (current, number) {
         if in_block_hash_window(current, number) {
@@ -306,3 +398,89 @@ const _: () = assert!(
     size_of::<Word>() == 40,
     "a word is 40 bytes, the unit of the stack"
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use ouroboros_expr::{Model, Node, Value, eval};
+    use proptest::prelude::*;
+
+    /// A word near an edge of either range, or any word.
+    fn edgy() -> impl Strategy<Value = U256> {
+        let half = U256::from(1u8) << 255;
+        prop_oneof![
+            (0u64..3).prop_map(U256::from),
+            (0u64..3).prop_map(move |k| half - U256::from(k)),
+            (0u64..3).prop_map(move |k| half + U256::from(k)),
+            (0u64..3).prop_map(|k| U256::MAX - U256::from(k)),
+            any::<[u64; 4]>().prop_map(U256::from_limbs),
+            any::<u128>().prop_map(U256::from),
+        ]
+    }
+
+    fn op() -> impl Strategy<Value = BinOp> {
+        prop_oneof![Just(BinOp::Add), Just(BinOp::Sub), Just(BinOp::Mul)]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2048))]
+
+        /// The condition on symbolic words holds exactly where the concrete words wrap.
+        #[test]
+        fn a_wrap_condition_holds_where_the_words_wrap(
+            op in op(),
+            signed in any::<bool>(),
+            (top, next) in (edgy(), edgy()),
+        ) {
+            let mut pool = ExprPool::new();
+            let words = [top, next].map(|value| (pool.fresh_var("w", Sort::BitVec(Width::WORD)), value));
+            let [(x, _), (y, _)] = words;
+            let (a, b) = (Word::Symbolic(x), Word::Symbolic(y));
+            let kind = if signed { Wraps::Signed } else { Wraps::Unsigned };
+            let result = bin(&mut pool, op, a, b);
+            let cond = wraps(&mut pool, kind, op, (a, b), result);
+            let mut model = Model::new();
+            for (id, value) in words {
+                let &Node::Var(var) = pool.node(id) else {
+                    panic!("a variable");
+                };
+                model.assign(&pool, var, Value::word(value)).unwrap();
+            }
+            prop_assert_eq!(
+                eval(&pool, &model, cond),
+                Value::Bool(evm::wraps(signed, op, top, next))
+            );
+        }
+    }
+
+    /// The concrete test at the edges of both ranges.
+    #[test]
+    fn words_wrap_at_the_edges_of_their_range() {
+        let (one, max) = (U256::from(1u8), U256::MAX);
+        let min = U256::from(1u8) << 255;
+        let cases = [
+            (false, BinOp::Add, max, one, true),
+            (false, BinOp::Add, max, U256::ZERO, false),
+            (false, BinOp::Sub, U256::ZERO, one, true),
+            (false, BinOp::Sub, one, one, false),
+            (false, BinOp::Mul, min, U256::from(2u8), true),
+            (false, BinOp::Mul, min - one, U256::from(2u8), false),
+            (true, BinOp::Add, min - one, one, true),
+            (true, BinOp::Add, max, one, false),
+            (true, BinOp::Sub, min, one, true),
+            (true, BinOp::Sub, U256::ZERO, one, false),
+            (true, BinOp::Mul, max, min, true),
+            (true, BinOp::Mul, max, min - one, false),
+            (true, BinOp::Mul, U256::from(2u8), min >> 1usize, true),
+            (true, BinOp::Div, max, min, false),
+        ];
+        for (signed, op, top, next, wrapped) in cases {
+            assert_eq!(
+                evm::wraps(signed, op, top, next),
+                wrapped,
+                "{signed} {op:?} {top} {next}"
+            );
+        }
+    }
+}

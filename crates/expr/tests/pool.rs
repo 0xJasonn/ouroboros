@@ -86,6 +86,36 @@ fn boolean_simplifications() {
     assert_eq!(pool.bool_value(same), Some(true));
 }
 
+/// A choice inside an arm of a choice on the same condition takes that arm's side, also
+/// when written on the negation: merging `a && b` tests `a` again inside `a`'s arm, and
+/// the folded form is what lets `ite(a, 0, ite(b, 0, 1)) != 0` become `!(a || b)`.
+#[test]
+fn a_choice_on_the_same_condition_inside_an_arm_folds() {
+    let mut pool = ExprPool::new();
+    let x = pool.var("x", WORD).unwrap();
+    let y = pool.var("y", WORD).unwrap();
+    let z = pool.var("z", WORD).unwrap();
+    let c = pool.ult(x, y).unwrap();
+    let not_c = pool.not(c).unwrap();
+    let inner = pool.ite(c, x, y).unwrap();
+    let on_negation = pool.ite(not_c, y, x).unwrap();
+    let flat = pool.ite(c, x, z).unwrap();
+    for inner in [inner, on_negation] {
+        assert_eq!(pool.ite(c, inner, z).unwrap(), flat);
+    }
+    let flat = pool.ite(c, z, y).unwrap();
+    assert_eq!(pool.ite(c, z, inner).unwrap(), flat);
+    let zero = pool.word(U256::ZERO);
+    let one = pool.word(U256::from(1u8));
+    let d = pool.ult(y, x).unwrap();
+    let then = pool.ite(c, zero, one).unwrap();
+    let other = pool.ite(d, zero, one).unwrap();
+    let merged = pool.ite(c, then, other).unwrap();
+    let holds = pool.eq(zero, merged).and_then(|e| pool.not(e)).unwrap();
+    let neither = pool.or(c, d).and_then(|e| pool.not(e)).unwrap();
+    assert_eq!(holds, neither, "{:?}", pool.node(holds));
+}
+
 #[test]
 fn select_skips_provably_different_stores() {
     let mut pool = ExprPool::new();
@@ -154,6 +184,27 @@ fn extract_sees_through_concat_and_zero_extend() {
     let inner = pool.extract(11, 4, both).unwrap();
     let nested = pool.extract(3, 0, inner).unwrap();
     assert_eq!(pool.extract(7, 4, lo).unwrap(), nested);
+}
+
+#[test]
+fn extract_sees_through_a_mask_that_keeps_its_bits() {
+    let mut pool = ExprPool::new();
+    let x = pool.var("x", Sort::BitVec(Width::WORD)).unwrap();
+    let owner = pool
+        .var("owner", Sort::BitVec(Width::new(32).unwrap()))
+        .unwrap();
+    // `x` written four bytes past a word boundary, over another argument's low bytes.
+    let high = pool.extract(255, 32, x).unwrap();
+    let written = pool.concat(owner, high).unwrap();
+    let mask = pool.word((U256::from(1u8) << 224) - U256::from(1u8));
+    let masked = pool.bin(BinOp::And, written, mask).unwrap();
+    let read = pool.extract(223, 0, masked).unwrap();
+    let low = pool.extract(31, 0, x).unwrap();
+    assert_eq!(pool.concat(read, low), Ok(x));
+    // One bit past the mask is 0, whatever `owner` holds.
+    let past = pool.extract(224, 0, masked).unwrap();
+    let unmasked = pool.extract(224, 0, written).unwrap();
+    assert_ne!(past, unmasked);
 }
 
 #[test]
@@ -1064,6 +1115,38 @@ fn keccak_takes_only_bytes() {
 }
 
 #[test]
+fn a_create2_address_stays_one_when_a_path_learns_part_of_its_salt() {
+    let mut pool = ExprPool::new();
+    let salt = pool.var("salt", WORD).unwrap();
+    let known = pool.var("known", WORD).unwrap();
+    let bytes = [salt, known].map(|word| pool.extract(7, 0, word).unwrap());
+    let hash = pool.keccak(&bytes).unwrap();
+    let address = pool.created_address(hash).unwrap();
+    let (key, zero) = (pool.word(w(0xbeef)), pool.word(U256::ZERO));
+    let mut image = |of: &[ExprId]| {
+        let vars = of.iter().map(|&var| {
+            let &Node::Var(var) = pool.node(var) else {
+                panic!("a variable")
+            };
+            (var, zero)
+        });
+        let vars = vars.collect();
+        pool.substitute(&[address], &vars).unwrap()[&address]
+    };
+    let (partly, whole) = (image(&[known]), image(&[known, salt]));
+    assert_ne!(partly, address);
+    let same = pool.eq(partly, key).unwrap();
+    assert_eq!(pool.bool_value(same), Some(false));
+    assert!(
+        pool.created_addresses()
+            .iter()
+            .any(|&(made, _)| made == partly)
+    );
+    // With all of it known the address is a constant, and may be compared as one.
+    assert!(pool.const_value(whole).is_some());
+}
+
+#[test]
 fn a_create2_address_reads_past_writes_at_constants() {
     let mut pool = ExprPool::new();
     let salt = pool.var("salt", WORD).unwrap();
@@ -1525,6 +1608,39 @@ fn structure_hashes_follow_structure_not_ids_or_names() {
     assert_ne!(hashes[&narrow], word);
 }
 
+/// `ADDMOD`, `MULMOD` and a full product's quotient put their first two operands in ID order.
+#[test]
+fn structure_hashes_ignore_the_order_a_modular_operations_operands_were_made_in() {
+    let hashes = |variable_first: bool, swap_modulus: bool| {
+        let mut pool = ExprPool::new();
+        let mut made = [None; 2];
+        for at in if variable_first { [0, 1] } else { [1, 0] } {
+            made[at] = Some(if at == 0 {
+                pool.var("x", WORD).unwrap()
+            } else {
+                let y = pool.var("y", WORD).unwrap();
+                pool.bv_not(y).unwrap()
+            });
+        }
+        let [x, not_y] = made.map(Option::unwrap);
+        let n = pool.word(w(1_000_003));
+        let (b, n) = if swap_modulus { (n, not_y) } else { (not_y, n) };
+        let terms = [
+            pool.addmod(x, b, n).unwrap(),
+            pool.mulmod(x, b, n).unwrap(),
+            pool.mul_div(x, b, n).unwrap(),
+        ];
+        let hashes = pool.structure_hashes(&terms);
+        terms.map(|term| hashes[&term])
+    };
+    let expected = hashes(true, false);
+    assert_eq!(hashes(false, false), expected);
+    // The modulus isn't one of the two.
+    for (swapped, hash) in hashes(true, true).into_iter().zip(expected) {
+        assert_ne!(swapped, hash);
+    }
+}
+
 #[test]
 fn equal_xors_cancel_their_shared_operand() {
     let mut pool = ExprPool::new();
@@ -1923,4 +2039,214 @@ fn a_hash_against_a_constant_is_left_to_the_query() {
         "{:?}",
         pool.node(same)
     );
+}
+
+/// Solar and solc write the same Uniswap TickMath arithmetic differently; each pair must
+/// become one term, or a differential test of the two builds forks on their equality.
+#[test]
+fn solar_and_solc_forms_meet() {
+    let mut pool = ExprPool::new();
+    let x = pool.var("x", WORD).unwrap();
+    let lo = pool.var("lo", WORD).unwrap();
+    let hi = pool.var("hi", WORD).unwrap();
+    let word = |pool: &mut ExprPool, v: U256| pool.word(v);
+    let zero = word(&mut pool, U256::ZERO);
+    let one = word(&mut pool, w(1));
+    let k128 = word(&mut pool, w(128));
+
+    // MSB step: `gt(r, 2^128 - 1)` against Solar's `lt(0, shr(128, r))`.
+    let below = word(&mut pool, U256::MAX >> 128);
+    let solc = pool.ult(below, x).unwrap();
+    let high = pool.bin(Shr, k128, x).unwrap();
+    let solar = pool.ult(zero, high).unwrap();
+    assert_eq!(solar, solc, "0 < x >> k is 2^k - 1 < x");
+
+    // `uint160(v)`: solc's mask against Solar's shifts.
+    let k96 = word(&mut pool, w(96));
+    let low160 = word(&mut pool, U256::MAX >> 96);
+    let solc = pool.bin(And, low160, x).unwrap();
+    let up = pool.bin(Shl, k96, x).unwrap();
+    let solar = pool.bin(Shr, k96, up).unwrap();
+    assert_eq!(solar, solc, "(x << k) >> k is a mask");
+
+    // `c ? hi : lo`: solc's choice against Solar's `lo + (hi - lo) * c`.
+    let c = pool.ult(lo, hi).unwrap();
+    let solc = pool.ite(c, hi, lo).unwrap();
+    let flag = pool.ite(c, one, zero).unwrap();
+    let delta = pool.bin(Sub, hi, lo).unwrap();
+    let scaled = pool.bin(Mul, delta, flag).unwrap();
+    let solar = pool.bin(Add, lo, scaled).unwrap();
+    assert_eq!(solar, solc, "a branchless choice is a choice");
+
+    // Rounding up: solc's `x % 2^32 == 0 ? 0 : 1` against Solar's `0 < x & (2^32 - 1)`.
+    let power = word(&mut pool, w(1) << 32);
+    let rem = pool.bin(Mod, x, power).unwrap();
+    let exact = pool.eq(zero, rem).unwrap();
+    let solc = pool.ite(exact, zero, one).unwrap();
+    let low32 = word(&mut pool, (w(1) << 32) - w(1));
+    let masked = pool.bin(And, x, low32).unwrap();
+    let above = pool.ult(zero, masked).unwrap();
+    let solar = pool.ite(above, one, zero).unwrap();
+    assert_eq!(
+        solar, solc,
+        "a remainder by 2^k is a mask, and 0 < y is y != 0"
+    );
+
+    // `int24(c ? hi : lo)`: Solar masks each arm to 24 bits before extending.
+    let two = word(&mut pool, w(2));
+    let low24 = word(&mut pool, w(0xff_ffff));
+    let choice = pool.ite(c, hi, lo).unwrap();
+    let solc = pool.bin(SignExtend, two, choice).unwrap();
+    let hi24 = pool.bin(And, low24, hi).unwrap();
+    let lo24 = pool.bin(And, low24, lo).unwrap();
+    let masked_choice = pool.ite(c, hi24, lo24).unwrap();
+    let solar = pool.bin(SignExtend, two, masked_choice).unwrap();
+    assert_eq!(
+        solar, solc,
+        "sign extension reads past no mask that keeps its bytes"
+    );
+
+    // log2's fraction step: solc's `shr(128, shr(127, r * r))` against Solar's `shr(255, ..)`.
+    let square = pool.bin(Mul, x, x).unwrap();
+    let k127 = word(&mut pool, w(127));
+    let k255 = word(&mut pool, w(255));
+    let inner = pool.bin(Shr, k127, square).unwrap();
+    let solc = pool.bin(Shr, k128, inner).unwrap();
+    let solar = pool.bin(Shr, k255, square).unwrap();
+    assert_eq!(solar, solc, "two shifts the same way are one");
+}
+
+/// The near misses keep their meaning: different shift amounts, a mask that drops a byte
+/// the extension reads, and shifts in opposite directions.
+#[test]
+fn solar_forms_near_misses_stay() {
+    let mut pool = ExprPool::new();
+    let x = pool.var("x", WORD).unwrap();
+    let k96 = pool.word(w(96));
+    let k95 = pool.word(w(95));
+    let up = pool.bin(Shl, k95, x).unwrap();
+    let down = pool.bin(Shr, k96, up).unwrap();
+    assert!(matches!(pool.node(down), Node::Bin(Shr, _, _)));
+    let two = pool.word(w(2));
+    let low16 = pool.word(w(0xffff));
+    let masked = pool.bin(And, low16, x).unwrap();
+    let extended = pool.bin(SignExtend, two, masked).unwrap();
+    assert!(matches!(pool.node(extended), &Node::Bin(SignExtend, _, m) if m == masked));
+    let back = pool.bin(Shl, k96, down).unwrap();
+    assert!(matches!(pool.node(back), Node::Bin(Shl, _, _)));
+}
+
+/// A name finds only a variable declared by it, so a fresh one is read by its ID.
+#[test]
+fn a_fresh_variable_is_read_by_its_id() {
+    let mut pool = ExprPool::new();
+    let fresh = pool.fresh_var("x", Sort::BitVec(Width::WORD));
+    let &Node::Var(var) = pool.node(fresh) else {
+        panic!("a variable");
+    };
+    assert_eq!(pool.var_expr(var), fresh);
+    let name = pool.var_name(var).to_owned();
+    let named = pool.var(&name, Sort::BitVec(Width::WORD)).unwrap();
+    assert_ne!(named, fresh);
+}
+
+/// A choice compared with one of its own arms is the comparison of the arms, under the
+/// condition: `max(v, 2) < v` is false without a solver, for any `v`.
+#[test]
+fn a_choice_compared_with_its_own_arm_folds() {
+    let mut pool = ExprPool::new();
+    let [v, w] = ["v", "w"].map(|name| pool.var(name, Sort::BitVec(Width::WORD)).unwrap());
+    let two = pool.word(U256::from(2u8));
+    for k in [two, w] {
+        let above = pool.ult(k, v).unwrap();
+        let max = pool.ite(above, v, k).unwrap();
+        let min = pool.ite(above, k, v).unwrap();
+        for never in [pool.ult(max, v), pool.ult(k, min)] {
+            assert_eq!(pool.bool_value(never.unwrap()), Some(false));
+        }
+        assert_eq!(pool.ult(k, max), Ok(above));
+        assert_eq!(pool.ult(min, v), Ok(above));
+    }
+}
+
+/// Over every value of two 2-bit words and either condition, each comparison of a choice with
+/// its own arm has the value it has unfolded.
+#[test]
+fn a_choice_compared_with_its_own_arm_keeps_its_value() {
+    let mut pool = ExprPool::new();
+    let width = Width::new(2).unwrap();
+    let [x, y] = ["x", "y"].map(|name| pool.var(name, Sort::BitVec(width)).unwrap());
+    let free = pool.var("c", Sort::Bool).unwrap();
+    let conds = [
+        free,
+        pool.ult(x, y).unwrap(),
+        pool.slt(y, x).unwrap(),
+        pool.eq(x, y).unwrap(),
+    ];
+    let ids = [x, y, free].map(|id| {
+        let &Node::Var(var) = pool.node(id) else {
+            panic!("a variable");
+        };
+        var
+    });
+    for (cond, arm, swapped, op) in conds.into_iter().flat_map(|cond| {
+        (0..12).map(move |case| (cond, case % 2 == 0, case / 2 % 2 == 0, case / 4))
+    }) {
+        let choice = pool.ite(cond, x, y).unwrap();
+        let arm = if arm { x } else { y };
+        let (a, b) = if swapped {
+            (arm, choice)
+        } else {
+            (choice, arm)
+        };
+        let folded = match op {
+            0 => pool.ult(a, b),
+            1 => pool.slt(a, b),
+            _ => pool.eq(a, b),
+        }
+        .unwrap();
+        for input in 0..32u8 {
+            let mut model = Model::new();
+            for (var, value) in ids.into_iter().zip([input & 3, input >> 2 & 3]) {
+                let value = U256::from(value);
+                model
+                    .assign(&pool, var, Value::Bv { value, width })
+                    .unwrap();
+            }
+            model
+                .assign(&pool, ids[2], Value::Bool(input >> 4 == 1))
+                .unwrap();
+            let word = |id| match eval(&pool, &model, id) {
+                Value::Bv { value, width: _ } => value,
+                other @ (Value::Bool(_) | Value::Array(_)) => panic!("{other:?}"),
+            };
+            let expected = match op {
+                0 => evm::ult(word(a), word(b)),
+                1 => evm::slt(word(a), word(b), width),
+                _ => word(a) == word(b),
+            };
+            assert_eq!(eval(&pool, &model, folded), Value::Bool(expected));
+        }
+    }
+}
+
+/// The two words a condition swaps give a commutative operation the same operands either way;
+/// others, and pairs swapped by different conditions, stay a choice.
+#[test]
+fn a_swapped_pair_combines_as_the_pair() {
+    let mut pool = ExprPool::new();
+    let [a, b] = ["a", "b"].map(|name| pool.var(name, WORD).unwrap());
+    let above = pool.ult(b, a).unwrap();
+    let other = pool.var("c", Sort::Bool).unwrap();
+    let low = pool.ite(above, b, a).unwrap();
+    let high = pool.ite(above, a, b).unwrap();
+    for op in [Add, Mul, And, Or, Xor] {
+        let pair = pool.bin(op, a, b).unwrap();
+        assert_eq!(pool.bin(op, low, high), Ok(pair));
+        assert_eq!(pool.bin(op, high, low), Ok(pair));
+        let unrelated = pool.ite(other, a, b).unwrap();
+        assert_ne!(pool.bin(op, low, unrelated), Ok(pair));
+    }
+    let pair = pool.bin(Sub, a, b).unwrap();
+    assert_ne!(pool.bin(Sub, high, low), Ok(pair));
 }

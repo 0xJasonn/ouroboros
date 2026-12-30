@@ -7,10 +7,10 @@
 
 `run` compares two commits. Each is built once, in a detached worktree of its own under
 `$OUROBOROS_WORK/bench/trees`, through `bench/link.py`, then relinked with shuffled sections
-(`--layouts` seeds besides the default layout). Every case runs `--runs` times on each layout of each
-commit, pinned to one core, the two commits alternating. The deciding number is the median of
-`instructions:u`; `cycles:u` is the second check; the spreads between layouts and between runs say
-what noise looks like.
+(`--layouts` seeds besides the default layout; symbolic cases run on the default alone). Every case
+runs `--runs` times on each layout of each commit, pinned to one core, the two commits alternating.
+The deciding number is the median of `instructions:u`; `cycles:u` is the second check; the spreads
+between layouts and between runs say what noise looks like.
 
 `compare` sets other engines beside one commit's: the concrete interpreter against evm2 (its stable
 build and its nightly tail-call build) on the same calls, and the symbolic engine against Foundry's
@@ -304,7 +304,7 @@ def parse_perf(text):
 
 
 OUROBOROS_VERDICT = re.compile(
-    r"^\[(PASS|FAIL|VACUOUS|UNKNOWN|STUCK|BOUNDED|MISMATCH|ERROR|TIMEOUT|NO_FAILURE)\] ([^(\s]+)"
+    r"^\[(PASS|FAIL|VACUOUS|UNKNOWN|STUCK|BOUNDED|MISMATCH|ERROR|REVERT_ALL|NO_FAILURE|NOT_FOUND|MAX|ROUNDING)\] ([^(\s]+)"
 )
 STATES_KEPT = re.compile(r", (\d+) states kept,")
 # A failure's reason can hold brackets (`args=[]`), so the name is the word before `(` after the last `] `.

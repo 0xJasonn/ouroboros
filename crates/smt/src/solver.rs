@@ -46,7 +46,8 @@ pub enum SolverError {
 /// A solver final queries can be raced on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SolverKind {
-    /// The configured solver: every race runs it, and its model is the one reported.
+    /// The configured solver: every race runs it, and its model is the one reported unless
+    /// the first `sat` decides ([`Solver::with_race_fastest`]) or it reaches its limit.
     Bitwuzla,
     /// cvc5 with bit-vectors solved as integers (`--solve-bv-as-int=iand`).
     Cvc5,
@@ -87,6 +88,7 @@ impl SolverKind {
         self.args(Limits {
             time_ms,
             memory_mb: None,
+            strict: false,
         })
     }
 
@@ -175,24 +177,30 @@ pub struct Checked {
     pub fallback: bool,
     /// Whether the answer is the one for [`Script::abstracted_text`].
     pub abstracted: bool,
+    /// How long the solvers had run on the query, prefetched, when it was asked for; zero
+    /// for a query asked for cold.
+    pub ahead: Duration,
 }
 
 /// Final queries run as external processes, one per solver and query. With workers,
 /// queries announced with [`Self::prefetch`] are solved ahead, several at once, and
-/// [`Self::check`] takes their answers in whatever order it asks for them, so what it
-/// returns is the same as without workers.
+/// [`Self::check`] takes their answers in whatever order it asks for them, so without
+/// rivals what it returns is the same as without workers.
 ///
 /// With workers and rivals, each query is raced: the solver that has done best on the
 /// test's queries of its class starts first, the others join if it hasn't answered
-/// within a learned delay, and the first `unsat` decides. A rival's `sat` waits for
-/// Bitwuzla's model, which is the one reported unless Bitwuzla reaches its limit; two
-/// solvers that disagree make the answer unknown.
+/// within 0.25 s, or at once on a nonlinear query, and the first `unsat` decides. A rival's
+/// `sat` waits for Bitwuzla's model, which is the one reported unless Bitwuzla reaches its
+/// limit, and two solvers that disagree make the answer unknown; under
+/// [`Self::with_race_fastest`] the first `sat` decides too.
 #[derive(Debug, Clone)]
 pub struct Solver {
     program: PathBuf,
     rivals: Vec<(SolverKind, PathBuf)>,
     fastest: bool,
     time_limit_ms: Option<u64>,
+    /// Whether Bitwuzla too is stopped past its limit.
+    strict: bool,
     memory_limit_mb: Option<u64>,
     /// Shared by every clone, so a test's options with their own time limit use them too.
     workers: Option<Arc<Workers>>,
@@ -215,6 +223,7 @@ pub(crate) enum Answer {
 pub(crate) struct Limits {
     time_ms: Option<u64>,
     memory_mb: Option<u64>,
+    strict: bool,
 }
 
 /// A solver to run on a query.
@@ -255,6 +264,11 @@ impl Query {
         self.solvers
             .get(index)
             .map_or_else(String::new, |program| program.kind.unknown(self.limits))
+    }
+
+    /// Whether Bitwuzla too is stopped past its limit.
+    pub(crate) fn strict(&self) -> bool {
+        self.limits.strict
     }
 
     /// The time limit the solver at `index` is given, as it rounds it.
@@ -310,6 +324,7 @@ impl Cancel {
             by: SolverKind::Bitwuzla,
             reason: "given up: answered beside the solver".to_owned(),
             fallback: false,
+            ahead: Duration::ZERO,
         }
     }
 }
@@ -329,6 +344,8 @@ pub(crate) struct Decided {
     pub(crate) reason: String,
     /// A rival's `sat`, taken because Bitwuzla reached its limit.
     pub(crate) fallback: bool,
+    /// How long the race had run when it was asked for: the head start a prefetch gave it.
+    pub(crate) ahead: Duration,
 }
 
 impl Solver {
@@ -338,6 +355,7 @@ impl Solver {
             rivals: Vec::new(),
             fastest: false,
             time_limit_ms: None,
+            strict: false,
             memory_limit_mb: None,
             workers: None,
         }
@@ -351,6 +369,22 @@ impl Solver {
     #[must_use]
     pub fn with_time_limit_ms(mut self, ms: u64) -> Self {
         self.time_limit_ms = Some(ms);
+        self
+    }
+
+    /// The limit [`Self::with_time_limit_at_most_ms`] set, if it did.
+    pub fn strict_limit(&self) -> Option<Duration> {
+        let ms = self.time_limit_ms.filter(|_| self.strict)?;
+        Some(Duration::from_millis(ms))
+    }
+
+    /// The shorter of `ms` and the limit it has, with workers kept to for Bitwuzla as for its
+    /// rivals: Bitwuzla has run 26 s past a limit of 2 s. Whether a query is answered then
+    /// depends on how busy the machine is, so this is for a search that proves nothing.
+    #[must_use]
+    pub fn with_time_limit_at_most_ms(mut self, ms: u64) -> Self {
+        self.time_limit_ms = Some(self.time_limit_ms.map_or(ms, |limit| limit.min(ms)));
+        self.strict = true;
         self
     }
 
@@ -382,6 +416,21 @@ impl Solver {
     pub fn with_race_fastest(mut self, fastest: bool) -> Self {
         self.fastest = fastest;
         self
+    }
+
+    /// Whether the first `sat` decides, also one from outside the race
+    /// ([`Self::with_race_fastest`]).
+    pub fn takes_first_model(&self) -> bool {
+        self.fastest
+    }
+
+    /// This solver with workers of its own, one of `parts` equal parts of this one's but at
+    /// least two: with one, no worker stops a query past a strict limit.
+    #[must_use]
+    pub fn split(&self, parts: usize) -> Self {
+        let threads = self.workers.as_ref().map_or(1, |workers| workers.count());
+        self.clone()
+            .with_threads(threads.div_ceil(parts.max(1)).max(2))
     }
 
     /// At most `threads` solver processes at once, all on worker threads, which solve
@@ -453,6 +502,7 @@ impl Solver {
             limits: Limits {
                 time_ms: self.time_limit_ms,
                 memory_mb: self.memory_limit_mb,
+                strict: self.strict,
             },
             fastest: self.fastest,
             class: script.class(),
@@ -520,10 +570,33 @@ impl Solver {
             .is_some_and(|workers| workers.pending(ticket))
     }
 
+    /// Puts `ticket`'s query ahead of the prefetched ones, as if it were asked for.
+    pub fn hurry(&self, ticket: &Ticket) {
+        if let Some(workers) = &self.workers {
+            workers.hurry(ticket);
+        }
+    }
+
+    /// Whether [`Self::check`] on `ticket`'s query would return without waiting on a
+    /// solver: the query and the real one chained after an abstracted query are answered.
+    /// Always with no workers, whose queries are solved when asked.
+    pub fn settled(&self, ticket: &Ticket) -> bool {
+        self.workers
+            .as_ref()
+            .is_none_or(|workers| workers.settled(ticket))
+    }
+
     /// Waits until one of `tickets` is answered or no longer pending.
     pub fn wait_any(&self, tickets: &[&Ticket]) {
         if let Some(workers) = &self.workers {
             workers.wait_any(tickets);
+        }
+    }
+
+    /// As [`Self::wait_any`], for `time` at most.
+    pub fn wait_any_for(&self, tickets: &[&Ticket], time: Duration) {
+        if let Some(workers) = &self.workers {
+            workers.wait_any_for(tickets, time);
         }
     }
 
@@ -592,10 +665,12 @@ impl Solver {
         script: &Script,
         cancel: &Cancel,
     ) -> Result<Checked, SolverError> {
+        let mut ahead = Duration::ZERO;
         if script.abstracted_text().is_some() {
             let chained = self.chained(pool, script);
             let decided = self.decide(self.first_query(pool, script), chained, cancel)?;
             let (by, fallback) = (decided.by, decided.fallback);
+            ahead += decided.ahead;
             match Self::verdict(pool, script, decided) {
                 Ok(verdict @ (Verdict::Unsat | Verdict::Sat(_))) => {
                     // A `sat` set the real query going, which is no longer needed.
@@ -607,6 +682,7 @@ impl Solver {
                         by,
                         fallback,
                         abstracted: true,
+                        ahead,
                     });
                 }
                 // A model of the abstraction alone, or one too unlike the real query's to
@@ -622,6 +698,7 @@ impl Solver {
         let wide = query.wide.clone();
         let decided = self.decide(query, None, cancel)?;
         let (by, fallback) = (decided.by, decided.fallback);
+        ahead += decided.ahead;
         let verdict = match (Self::verdict(pool, script, decided), wide) {
             (Err(SolverError::Model(_)) | Ok(Verdict::SatAbstracted(_)), Some(wide)) => {
                 let mut query = self.query(pool, script);
@@ -629,12 +706,14 @@ impl Solver {
                 query.wide = None;
                 let decided = self.decide(query, None, cancel)?;
                 let (by, fallback) = (decided.by, decided.fallback);
+                ahead += decided.ahead;
                 let verdict = Self::finish(by, Self::verdict(pool, script, decided))?;
                 return Ok(Checked {
                     verdict,
                     by,
                     fallback,
                     abstracted: false,
+                    ahead,
                 });
             }
             (result, _) => Self::finish(by, result)?,
@@ -644,6 +723,7 @@ impl Solver {
             by,
             fallback,
             abstracted: false,
+            ahead,
         })
     }
 
@@ -678,6 +758,7 @@ impl Solver {
             by: SolverKind::Bitwuzla,
             reason: query.unknown(0),
             fallback: false,
+            ahead: Duration::ZERO,
         })
     }
 
@@ -704,6 +785,7 @@ impl Solver {
             by,
             reason,
             fallback: _,
+            ahead: _,
         } = decided;
         match answer {
             Answer::Unsat => Ok(Verdict::Unsat),
@@ -975,9 +1057,8 @@ fn read_model(pool: &ExprPool, requests: &[ExprId], output: &str) -> Result<Mode
     Ok(model)
 }
 
-/// The tokens of a subtree, with list boundaries, in order. Iterative, like the parser.
 /// Whether two terms are the same, up to how their bitvector literals are written: cvc5
-/// echoes a requested `(_ bv5 8)` as `#b00000101`.
+/// echoes a requested `(_ bv5 8)` as `#b00000101`. Iterative, like the parser.
 fn same_term(left: &Arena, left_root: usize, right: &Arena, right_root: usize) -> bool {
     let mut pairs = vec![(left_root, right_root)];
     while let Some((l, r)) = pairs.pop() {
@@ -1120,6 +1201,28 @@ mod tests {
             matches!(&result, Err(SolverError::Solver(message)) if message.ends_with("panicked: a bug")),
             "{result:?}"
         );
+    }
+
+    #[test]
+    fn a_wait_ends_with_its_time_or_the_answer() {
+        let mut pool = ExprPool::new();
+        let x = pool.var("x", Sort::BitVec(Width::WORD)).unwrap();
+        let zero = pool.word(U256::ZERO);
+        let query = pool.eq(x, zero).unwrap();
+        let script = crate::print(&pool, query).unwrap();
+        let slow = Workers::solving(2, |_, _, _, _| {
+            std::thread::sleep(Duration::from_secs(1));
+            Err(SolverError::Solver(String::from("slow")))
+        });
+        let solver = Solver {
+            workers: Some(Arc::new(slow)),
+            ..Solver::default()
+        };
+        let ticket = solver.prefetch(&pool, &script).unwrap();
+        solver.wait_any_for(&[&ticket], Duration::from_millis(10));
+        assert!(solver.pending(&ticket) && !solver.answered(&ticket));
+        solver.wait_any_for(&[&ticket], Duration::from_secs(60));
+        assert!(solver.answered(&ticket));
     }
 
     #[test]

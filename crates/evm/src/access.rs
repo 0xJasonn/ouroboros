@@ -8,6 +8,7 @@
 
 use alloy_primitives::{Address, U256};
 use imbl::Vector;
+use ouroboros_expr::{BinOp, ExprId};
 
 use crate::program::Pc;
 use crate::word::Word;
@@ -87,4 +88,27 @@ pub struct Access {
     pub branches: Vector<Branch>,
     /// Each comparison of two concrete words, in order, also in calls that failed.
     pub comparisons: Vector<Comparison>,
+}
+
+/// Which wraps [`crate::Config::wraps`] records: past `2^256` or below zero as unsigned
+/// words, or out of the signed range as two's-complement ones. Bytecode doesn't say which a
+/// word is, so the reader of a contract chooses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wraps {
+    Unsigned,
+    Signed,
+}
+
+/// An arithmetic instruction that may wrap ([`crate::Path::wraps`]): the code and `pc` it
+/// is at, the operation, the
+/// condition on the path's inputs under which it wraps as [`Wraps`] chose, and the one under
+/// which it wraps as the other kind of word. A path that rules the other out checked the
+/// operation as that kind: its words aren't the kind chosen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Wrap {
+    pub code: Address,
+    pub pc: Pc,
+    pub op: BinOp,
+    pub cond: ExprId,
+    pub other: ExprId,
 }

@@ -163,7 +163,6 @@ fn build_term(pool: &mut ExprPool, vars: &[ExprId], (var, op, k): (usize, u8, u6
     }
 }
 
-/// A comparison between two of three 4-bit variables or a constant, maybe negated.
 /// A comparison (`Ult`, `Slt` or `Eq`) of two sides, each a constant or a term of a variable,
 /// that holds or is negated.
 type Comparison = (
@@ -372,6 +371,7 @@ fn a_quotient_bound_bounds_the_dividend() {
         past,
         Budget {
             exact: false,
+            sweeps: true,
             repairs: 0,
         },
     );
@@ -608,7 +608,7 @@ proptest! {
 }
 
 /// solc's cleanup check on a `uint8` argument, `x == x & 0xff`, holds only when the high
-/// bits are clear, so it bounds the full word (design item 6, input-domains-design.md).
+/// bits are clear, so it bounds the full word.
 #[test]
 fn a_cleanup_check_bounds_the_argument_by_its_mask() {
     let mut pool = ExprPool::new();

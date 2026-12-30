@@ -62,11 +62,13 @@ pub struct Entry {
 pub enum Stuck {
     /// A jump to a target the domain doesn't know, at the end of this block.
     Dynamic(u32),
-    /// A path ran more than its share of blocks, ending at this one.
+    /// A path ran more than its share of blocks, or all of them together more than theirs,
+    /// ending at this one.
     Budget(u32),
 }
 
-/// What the dispatcher does, in block order within each list.
+/// What the dispatcher does: the entries in the order of their kinds, functions by selector,
+/// and the other lists in block order, `stuck` by reason first.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Dispatch {
     /// One per function, then `receive` and the fallback where the contract has them.
@@ -527,8 +529,8 @@ fn branch(
         }
         Val::Var(var) => [vec![Cond::nonzero(var)], vec![Cond::nonzero(var).negated()]],
         Val::Test(cond) => [vec![cond], vec![cond.negated()]],
-        // Either holding takes the jump, which tells which one apart from nothing; neither
-        // holding falls through.
+        // Either holding takes the jump, which doesn't tell which one held; neither holding
+        // falls through.
         Val::Any(a, b) => [Vec::new(), vec![a.negated(), b.negated()]],
         Val::All(a, b) => [vec![a, b], Vec::new()],
         Val::Word0 | Val::Table { .. } | Val::Unknown => {

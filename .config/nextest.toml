@@ -5,7 +5,7 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 # Tests otherwise start in name order, which left the slowest running alone at the end:
 # started first, they run alongside the rest, and the suite takes about 135 s instead of 210.
 [[profile.default.overrides]]
-filter = 'test(six_steps_from_below_the_root_need_tight_bounds) | test(racing_changes_no_result_and_bitwuzla_agrees_with_every_rival_unsat) | test(stage_2_decides_at_least_what_stage_1_does) | test(a_seed_far_above_small_roots_needs_wide_slack) | test(precision_on_a_fixed_sample) | test(six_newton_steps_from_twice_the_root_are_proved_exact) | test(infeasible_means_unsat_and_models_replay) | test(solving_ahead_changes_no_result) | test(five_newton_steps_are_not_proved) | test(early_exit_reports_the_first_failure_in_search_order_whichever_is_solved_first)'
+filter = 'test(six_steps_from_below_the_root_need_tight_bounds) | test(racing_changes_no_result_and_bitwuzla_agrees_with_every_rival_unsat) | test(stage_2b_decides_at_least_what_stage_1_does) | test(a_seed_far_above_small_roots_needs_wide_slack) | test(precision_on_a_fixed_sample) | test(six_newton_steps_from_twice_the_root_are_proved_exact) | test(infeasible_means_unsat_and_models_replay) | test(solving_ahead_changes_no_result) | test(five_newton_steps_are_not_proved) | test(early_exit_reports_the_first_failure_in_search_order_whichever_is_solved_first)'
 priority = 100
 
 # The slowest, a Newton-iteration proof in the branch checker, takes 85 s or 175 s alone with
@@ -14,6 +14,12 @@ priority = 100
 # 300 s, so it fails at 10 min.
 [[profile.default.overrides]]
 filter = 'test(six_steps_from_below_the_root_need_tight_bounds)'
+slow-timeout = { period = "60s", terminate-after = 10 }
+
+# Runs every fixture contract twice, one run with Bitwuzla held back 0.3 s a query: 212 s alone
+# with 1,128 fixture tests, and past 300 s beside the rest of the suite.
+[[profile.default.overrides]]
+filter = 'test(racing_changes_no_result_and_bitwuzla_agrees_with_every_rival_unsat)'
 slow-timeout = { period = "60s", terminate-after = 10 }
 
 # The racer's tests time solver stand-ins against each other, with margins of half a

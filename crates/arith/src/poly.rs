@@ -291,8 +291,9 @@ fn root_bound(q: &[Rat]) -> Option<Rat> {
 
 /// The integers around `x0`, where `q(x0) ≠ 0`, with no real root of `q` between them and `x0`:
 /// `[L, H]`, each `None` when no root lies on that side. `q` keeps its sign at `x0` on every
-/// integer of the cell. With no integer between `x0` and a root, `L = ⌈x0⌉` or `H = ⌊x0⌋` and the
-/// cell holds no integer, but still excludes `x0`.
+/// integer of the cell. With no integer between `x0` and the root below it, `L = ⌈x0⌉`; with none
+/// up to the root above, `H = ⌊x0⌋`. Either excludes a fractional `x0`, and with both the cell
+/// holds no integer.
 pub(crate) fn integer_cell(q: &[Rat], x0: &Rat) -> (Option<Rat>, Option<Rat>) {
     let (Some(sturm), Some(bound)) = (Sturm::new(q), root_bound(q)) else {
         return (None, None);
@@ -396,8 +397,9 @@ mod tests {
     }
 
     #[test]
-    fn a_fractional_point_next_to_a_root_has_an_empty_cell() {
-        // x − 3 at 3.5: the root is in [3, 3.5), so L = 4 > H.
+    fn a_fractional_point_next_to_a_root_has_a_cell_above_it() {
+        // x − 3 at 3.5: the root is in [3, 3.5), so L = 4 > x0, and no root
+        // bounds the cell above.
         let line = q(&[-3, 1]);
         let x0 = Rat::new(7, 2).unwrap();
         assert_eq!(integer_cell(&line, &x0), (Some(r(4)), None));

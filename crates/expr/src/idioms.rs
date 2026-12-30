@@ -25,13 +25,19 @@ impl ExprPool {
     ///
     /// - the high word of `a * b`, `mulmod(a, b, MAX) - a * b - lt(mulmod(a, b, MAX), a * b)`,
     ///   by `mul_high(a, b)` ([`Node::MulHigh`]);
+    /// - the same word computed from the operands' 128-bit halves, `x1 * y1` and the carries of
+    ///   the other three products, by `mul_high(a, b)`;
     /// - Euclid's `x % d + d * (x / d)` by `x`, and a quotient times its divisor,
     ///   `d * mul_div(a, b, d)`, by `a * b - mulmod(a, b, d)`, both 0 for `d = 0`, and its high
     ///   word by `mul_high(a, b) % d - lt(a * b, mulmod(a, b, d))`;
     /// - a product's quotient by a factor, `a * d / d`, by `d != 0 && mul_high(a, d) == 0 ? a :
     ///   a * d / d`;
     /// - the overflow checks `a * b / a == b` by `mul_high(a, b) == 0 && (a != 0 || b == 0)`,
-    ///   and `MAX / b < a` by `b == 0 ? a != 0 : mul_high(a, b) != 0`;
+    ///   its signed form `sdiv(a * b, a) == b` by the signed product fitting a word (through
+    ///   the magnitudes' `mul_high`) or being `-1 * MIN`, and `MAX / b < a` by `b == 0 ? a != 0
+    ///   : mul_high(a, b) != 0`;
+    /// - a quotient held against a constant, or a quotient by a constant against a short word,
+    ///   by comparisons without the division;
     /// - the full-precision quotient (Remco Bloemen's `mulDiv`: the 512-bit product less
     ///   `mulmod(a, b, d)`, divided by `d`'s lowest set bit, times `d`'s odd part's inverse
     ///   by Newton's method) by `d == 0 ? q[d := 0] : mul_div(a, b, d)` ([`Node::MulDiv`]).
@@ -47,11 +53,14 @@ impl Normal<'_> {
         loop {
             let next = match self.high_word(&poly)? {
                 Some(next) => Some(next),
-                None => match self.quotient_product(&poly)? {
+                None => match self.split_high_word(&poly)? {
                     Some(next) => Some(next),
-                    None => match self.euclid(&poly)? {
+                    None => match self.quotient_product(&poly)? {
                         Some(next) => Some(next),
-                        None => self.full_quotient(&poly)?,
+                        None => match self.euclid(&poly)? {
+                            Some(next) => Some(next),
+                            None => self.full_quotient(&poly)?,
+                        },
                     },
                 },
             };
@@ -63,8 +72,9 @@ impl Normal<'_> {
     }
 
     /// The laws on a node that isn't a sum or an equation between words, over children in
-    /// normal form: the quotient bound `MAX / b < a`, the high word of a quotient times its
-    /// divisor, and a product's quotient by one of its factors.
+    /// normal form: the quotient bound `MAX / b < a`, an order between a quotient and a constant
+    /// or a short word, the high word of a quotient times its divisor, and a product's quotient
+    /// by one of its factors.
     pub(crate) fn atom_laws(&mut self, id: ExprId) -> Result<ExprId, SortError> {
         match *self.pool.node(id) {
             Node::Bin(BinOp::Div, n, d) => {
@@ -174,7 +184,11 @@ impl Normal<'_> {
     /// for a constant `d`, as a comparison without the division. A quotient by 0 is 0 and by
     /// 1 is `x`; past those it is at most `MAX / 2`, and the comparison becomes thresholds on
     /// the quotient itself.
-    fn ratio_order(&mut self, lhs: ExprId, rhs: ExprId) -> Result<Option<ExprId>, SortError> {
+    pub(crate) fn ratio_order(
+        &mut self,
+        lhs: ExprId,
+        rhs: ExprId,
+    ) -> Result<Option<ExprId>, SortError> {
         let (side, bound, below) = match (self.pool.const_value(lhs), self.pool.const_value(rhs)) {
             (None, Some(bound)) => (lhs, bound, true),
             (Some(bound), None) => (rhs, bound, false),
@@ -356,7 +370,9 @@ impl Normal<'_> {
     }
 
     /// The overflow check `a * b / a == b`, as the equation `difference == 0` with
-    /// `difference` = `±(a * b / a - b)`: `mul_high(a, b) == 0 && (a != 0 || b == 0)`.
+    /// `difference` = `±(a * b / a - b)`: `mul_high(a, b) == 0 && (a != 0 || b == 0)`. With
+    /// `SDIV`, as solmate's and Solar's checked signed products test it, the product must fit
+    /// a signed word instead, or be `-1 * MIN`.
     pub(crate) fn product_check(&mut self, difference: &Poly) -> Result<Option<ExprId>, SortError> {
         let &[first, second] = difference.terms() else {
             return Ok(None);
@@ -371,7 +387,8 @@ impl Normal<'_> {
             let Some(quotient) = self.unchosen(quotient)? else {
                 continue;
             };
-            let &Node::Bin(BinOp::Div, product, a) = self.pool.node(quotient) else {
+            let &Node::Bin(op @ (BinOp::Div | BinOp::SDiv), product, a) = self.pool.node(quotient)
+            else {
                 continue;
             };
             if coefficient != sign.wrapping_neg() || !(sign == U256::from(1u8) || sign == U256::MAX)
@@ -385,9 +402,13 @@ impl Normal<'_> {
                 continue;
             }
             let b = self.build(&b);
-            let high = self.pool.mul_high(a, b)?;
             let zero = self.pool.word(U256::ZERO);
-            let fits = self.pool.eq(high, zero)?;
+            let fits = if op == BinOp::SDiv {
+                self.signed_product_fits(a, b)?
+            } else {
+                let high = self.pool.mul_high(a, b)?;
+                self.pool.eq(high, zero)?
+            };
             let a_zero = self.pool.eq(a, zero)?;
             let a_nonzero = self.pool.not(a_zero)?;
             let b_zero = self.pool.eq(b, zero)?;
@@ -396,6 +417,40 @@ impl Normal<'_> {
             return self.run(check).map(Some);
         }
         Ok(None)
+    }
+
+    /// Whether `sdiv(a * b, a)` gives `b` back for `a != 0`: the signed product fits a word,
+    /// its magnitude below `2^255` or, negative, equal to it; or it is `-1 * MIN`, which wraps
+    /// to `MIN`, and `sdiv(MIN, -1)` is `MIN` again. A wrapped product is off from the true
+    /// one by a multiple of `2^256`, more than truncation can take back.
+    fn signed_product_fits(&mut self, a: ExprId, b: ExprId) -> Result<ExprId, SortError> {
+        let zero = self.pool.word(U256::ZERO);
+        let min = self.pool.word(U256::from(1u8) << 255usize);
+        let (a_negative, a_magnitude) = self.magnitude(a)?;
+        let (b_negative, b_magnitude) = self.magnitude(b)?;
+        let high = self.pool.mul_high(a_magnitude, b_magnitude)?;
+        let no_high = self.pool.eq(high, zero)?;
+        let low = self.pool.bin(BinOp::Mul, a_magnitude, b_magnitude)?;
+        let below = self.pool.ult(low, min)?;
+        let at = self.pool.eq(low, min)?;
+        let same_sign = self.pool.eq(a_negative, b_negative)?;
+        let negative = self.pool.not(same_sign)?;
+        let at_negative = self.pool.and(negative, at)?;
+        let low_fits = self.pool.or(below, at_negative)?;
+        let fits = self.pool.and(no_high, low_fits)?;
+        let minus_one = self.pool.word(U256::MAX);
+        let a_minus_one = self.pool.eq(a, minus_one)?;
+        let b_min = self.pool.eq(b, min)?;
+        let wraps_back = self.pool.and(a_minus_one, b_min)?;
+        self.pool.or(fits, wraps_back)
+    }
+
+    /// Whether the signed word `x` is negative, and its magnitude, `2^255` for `MIN`.
+    fn magnitude(&mut self, x: ExprId) -> Result<(ExprId, ExprId), SortError> {
+        let zero = self.pool.word(U256::ZERO);
+        let negative = self.pool.slt(x, zero)?;
+        let negated = self.pool.bin(BinOp::Sub, zero, x)?;
+        Ok((negative, self.pool.ite(negative, negated, x)?))
     }
 
     /// The quotient `id` stands for: itself, or the quotient in the other branch of the
@@ -451,6 +506,106 @@ impl Normal<'_> {
         Ok(None)
     }
 
+    /// The schoolbook law: for `a = x1 * 2^128 + x0` and `b = y1 * 2^128 + y0`, the high word of
+    /// `a * b` is `x1 * y1` plus what the middle products `x1 * y0` and `x0 * y1` and the low
+    /// one `x0 * y0` carry past `2^256`. Among `poly`'s terms, scaled by `k`, that is
+    /// `k * mul_high(a, b)`. Every partial sum is at most the high word or below `2^256`, so
+    /// nothing wraps and the identity holds for every `a` and `b`.
+    fn split_high_word(&mut self, poly: &Poly) -> Result<Option<Poly>, SortError> {
+        // The shortest form has three summands. `x1 * y1` alone is one of them, and building
+        // them for it would come back here for it.
+        if poly.terms().len() < 3 {
+            return Ok(None);
+        }
+        for &(monomial, k) in poly.terms() {
+            let mut atoms = monomial.atoms();
+            let (Some(first), Some(second), None) = (atoms.next(), atoms.next(), atoms.next())
+            else {
+                continue;
+            };
+            let (Some(a), Some(b)) = (self.halved(first), self.halved(second)) else {
+                continue;
+            };
+            for part in self.split_products(a, b)? {
+                let part = part.scaled(k);
+                if poly.contains(&part) {
+                    let high = self.pool.mul_high(a, b)?;
+                    let high = self.run(high)?;
+                    return Ok(Some(poly.minus(&part).plus(&Poly::atom(high).scaled(k))));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// `x` when `id` is `x >> 128`.
+    fn halved(&self, id: ExprId) -> Option<ExprId> {
+        // The shift amount comes first.
+        let &Node::Bin(BinOp::Shr, by, x) = self.pool.node(id) else {
+            return None;
+        };
+        (self.pool.const_value(by) == Some(U256::from(128u8))).then_some(x)
+    }
+
+    /// The high word of `a * b` as libraries write it from halves: the carries of both middle
+    /// products added at once (OpenZeppelin's tests), or one middle product after the other, in
+    /// either order (Hacker's Delight's `mulhu`). Each summand is put in normal form alone: the
+    /// whole sum's is `mul_high(a, b)`, by the law these are built for.
+    fn split_products(&mut self, a: ExprId, b: ExprId) -> Result<[Poly; 3], SortError> {
+        let (x1, x0) = (self.high_half(a)?, self.low_half(a)?);
+        let (y1, y0) = (self.high_half(b)?, self.low_half(b)?);
+        let top = self.pool.bin(BinOp::Mul, x1, y1)?;
+        let left = self.pool.bin(BinOp::Mul, x1, y0)?;
+        let right = self.pool.bin(BinOp::Mul, x0, y1)?;
+        let bottom = self.pool.bin(BinOp::Mul, x0, y0)?;
+        let bottom = self.high_half(bottom)?;
+        let together = {
+            let (left_low, right_low) = (self.low_half(left)?, self.low_half(right)?);
+            let carry = self.pool.bin(BinOp::Add, left_low, right_low)?;
+            let carry = self.pool.bin(BinOp::Add, carry, bottom)?;
+            [
+                top,
+                self.high_half(left)?,
+                self.high_half(right)?,
+                self.high_half(carry)?,
+            ]
+        };
+        let mut in_turn = |first: ExprId, second: ExprId| -> Result<[ExprId; 3], SortError> {
+            let first = self.pool.bin(BinOp::Add, first, bottom)?;
+            let rest = self.low_half(first)?;
+            let second = self.pool.bin(BinOp::Add, rest, second)?;
+            Ok([top, self.high_half(first)?, self.high_half(second)?])
+        };
+        let (left_first, right_first) = (in_turn(left, right)?, in_turn(right, left)?);
+        Ok([
+            self.sum(&together)?,
+            self.sum(&left_first)?,
+            self.sum(&right_first)?,
+        ])
+    }
+
+    /// The sum of `words`, each in normal form.
+    fn sum(&mut self, words: &[ExprId]) -> Result<Poly, SortError> {
+        let mut sum = Poly::default();
+        for &word in words {
+            let word = self.run(word)?;
+            sum = sum.plus(&self.poly(word));
+        }
+        Ok(sum)
+    }
+
+    /// `x >> 128`.
+    fn high_half(&mut self, x: ExprId) -> Result<ExprId, SortError> {
+        let half = self.pool.word(U256::from(128u8));
+        self.pool.bin(BinOp::Shr, half, x)
+    }
+
+    /// `x % 2^128`, as a mask.
+    fn low_half(&mut self, x: ExprId) -> Result<ExprId, SortError> {
+        let mask = self.pool.word(U256::MAX >> 128usize);
+        self.pool.bin(BinOp::And, x, mask)
+    }
+
     /// Euclid's law: `k * (x % d + d * (x / d))` among `poly`'s terms is `k * x`, or 0 for
     /// `d = 0`, where EVM division gives 0 for both. The identity holds exactly, so it holds
     /// modulo `2^256`. (`mulmod(a, b, d) + d * mul_div(a, b, d)` needs no case of its own: the
@@ -490,7 +645,10 @@ impl Normal<'_> {
                 let d_zero = self.pool.eq(d, zero)?;
                 let dividend = self.build(&dividend);
                 let whole = self.pool.ite(d_zero, zero, dividend)?;
-                Some(Poly::atom(self.run(whole)?))
+                // Read back as a sum where the choice folds to one: as an atom, normalizing
+                // again would flatten it into the terms around it.
+                let whole = self.run(whole)?;
+                Some(self.poly(whole))
             }
         })
     }

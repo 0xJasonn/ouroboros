@@ -14,13 +14,13 @@ contract DynamicTest {
         Inner inner;
     }
 
-    /// PASS: the calldata is exactly the selector, the offset, the length and the data
+    /// BOUNDED: the calldata is exactly the selector, the offset, the length and the data
     /// padded to words, with nothing after it.
     function check_exact_size(bytes calldata b) public pure {
         assert(msg.data.length == 4 + 32 + 32 + ((b.length + 31) / 32) * 32);
     }
 
-    /// PASS: the padding after the data is zeros.
+    /// BOUNDED: the padding after the data is zeros.
     function check_padding_is_zero(bytes calldata b) public pure {
         if (b.length % 32 != 0) {
             bytes32 last;
@@ -53,12 +53,12 @@ contract DynamicTest {
         assert(!(p.x == 3 && p.inner.y && p.inner.z.length == 1 && p.inner.z[0] == 9));
     }
 
-    /// PASS, but only for the lengths 0, 1 and 2.
+    /// BOUNDED: only for the lengths 0, 1 and 2.
     function check_array_pass(uint256[] memory a) public pure {
         assert(a.length <= 2);
     }
 
-    /// PASS for the length the tag names.
+    /// BOUNDED: only for the length the tag names.
     /// @custom:halmos --array-lengths a=5
     function check_named_length(uint256[] memory a) public pure {
         assert(a.length == 5);

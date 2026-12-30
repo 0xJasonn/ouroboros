@@ -14,7 +14,9 @@ tikv-jemallocator = "0.8.0"
 
 [dev-dependencies]
 alloy-consensus = { version = "2.9.0", default-features = false, features = ["std"] }
-alloy-primitives = { version = "1.8.1", default-features = false }
+alloy-primitives = { version = "1.8.1", default-features = false, features = ["rlp"] }
+# The logs hash of `examples/eest/`.
+alloy-rlp = "0.3.17"
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 # evm2's `asm-keccak` turns on alloy-primitives' for every crate here, so all three hash alike.
 evm2 = { version = "1.0.0", default-features = false, features = ["std", "map-foldhash", "asm-keccak"] }
@@ -23,6 +25,7 @@ evm2-eest = "1.0.0"
 serde_json = "1.0.157"
 ouroboros-concrete = { path = "../../crates/concrete" }
 ouroboros-evm = { path = "../../crates/evm" }
+ouroboros-expr = { path = "../../crates/expr" }
 revm = "43.0.3"
 
 [lints]

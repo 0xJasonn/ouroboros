@@ -1,5 +1,6 @@
 //! Whether alloy's process-wide Keccak cache (`keccak-cache-global`) slows down when several
-//! fuzz workers share it.
+//! fuzz workers share it. `crates/expr/Cargo.toml` turns the cache on in every build with
+//! `ouroboros-expr`, this one included, so take the feature out there before the first run.
 //!
 //!     cargo run --release --example keccak_contention -- "(no cache)"
 //!     cargo run --release --example keccak_contention --features alloy-primitives/keccak-cache-global -- "(cache)"
@@ -7,7 +8,7 @@
 //! Each thread is a worker with its own world and interpreter, running ERC-20 transfer batches
 //! (16 transfers, the benchmark's batch) from the deployed state. Two input mixes: every worker
 //! sends to the same 16 recipients (the slots they hash are shared), or each worker has its own
-//! 16 (as many distinct inputs as workers, so more inserts and evictions). It reports the time
+//! 16 (16 distinct recipients per worker, so more inserts and evictions). It reports the time
 //! per batch per worker: without contention it stays flat as workers are added, up to the
 //! cores the machine has.
 

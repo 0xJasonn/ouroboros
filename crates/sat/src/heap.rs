@@ -69,6 +69,7 @@ impl<K: AsIndex, V> HeapData<K, V> {
         Heap { data: self, comp }
     }
 
+    /// Raw mutable access to all the elements of the heap
     /// The live entries, without the unused slots past `next_slot`.
     pub(crate) fn heap(&self) -> &[V] {
         if self.next_slot == 0 {
@@ -77,7 +78,6 @@ impl<K: AsIndex, V> HeapData<K, V> {
             &self.heap[ROOT as usize..self.next_slot]
         }
     }
-    /// Raw mutable access to all the elements of the heap
     pub(crate) fn heap_mut(&mut self) -> &mut [V] {
         if self.next_slot == 0 {
             &mut []

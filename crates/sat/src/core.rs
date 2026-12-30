@@ -568,9 +568,8 @@ impl<Cb: Callbacks> Solver<Cb> {
         self.v.monotone_assumption = b;
     }
 
-    /// Analyzes final conflict calling [`Theory::on_final_lit_explanation`] on each clause used.
-    /// This method does not preform garbage collection so it keeps
-    /// [`ClauseRef`](theory::ClauseRef)s stable.
+    /// Analyzes final conflict calling [`Th::on_final_lit_explanation`] on each clause used.
+    /// This method does not preform garbage collection so it keeps [`ClauseRef`]s stable.
     ///
     /// Panics if the solver is not in a conflict state
     pub fn analyze_final_conflict<Th: Theory>(&mut self, th: &mut Th) {
@@ -1447,7 +1446,7 @@ impl SolverV {
         if utils::drand(&mut self.opts.random_seed) < self.opts.random_var_freq
             && !self.order_heap().is_empty()
         {
-            // Only the live entries: `len()` counts allocated slots, padding included.
+            // Only the live entries: `len()` counts allocated slots, which hold stale values.
             let live = self.vars.order_heap_data.heap();
             let idx_tmp = utils::irand(&mut self.opts.random_seed, live.len() as i32) as usize;
             next = live[idx_tmp].var();

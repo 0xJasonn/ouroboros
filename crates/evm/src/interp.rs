@@ -815,10 +815,10 @@ impl State {
     }
 
     /// Whether `self` and `other` hold the same set of concrete states: the same world,
-    /// block, state snapshots, `setArbitraryStorage` marks and constraints, compared by
-    /// expression, so two states are the same only when nothing distinguishes them. What led
-    /// to each, and its witness, may differ. Comparing [`State::identity`]s instead finds
-    /// states that are the same up to a renaming of their variables.
+    /// block, state snapshots, `setArbitraryStorage` marks, pending pranks and constraints,
+    /// compared by expression, so two states are the same only when nothing distinguishes
+    /// them. What led to each, and its witness, may differ. Comparing [`State::identity`]s
+    /// instead finds states that are the same up to a renaming of their variables.
     pub fn same_as(&self, other: &Self) -> bool {
         self.block == other.block
             && self.history_unknown == other.history_unknown
@@ -827,6 +827,7 @@ impl State {
             && self.labels == other.labels
             && self.delegations == other.delegations
             && self.blob_hashes == other.blob_hashes
+            && self.pranks == other.pranks
             && self.mocks == other.mocks
             && self.block_hashes == other.block_hashes
             && self.hooks == other.hooks

@@ -7281,6 +7281,23 @@ fn concrete_states_are_extended_first_to_every_depth() {
     assert!(wide[0].states.get(3) > Some(&3), "{wide:?}");
 }
 
+/// Two calls that leave the same storage, one of them with a prank still on, leave two states:
+/// whichever comes second, the prank must reach the next call. One contract has each order.
+#[test]
+fn a_state_with_a_prank_left_on_is_not_the_one_without() {
+    for (contract, pranks) in [
+        ("InvPrankLeftSecondTest", "PranksSecond.b()"),
+        ("InvPrankLeftFirstTest", "PranksFirst.a()"),
+    ] {
+        let results = run_fixture("basic", contract);
+        let calls = sequence(verdict(&results, "invariant_door_stays_shut()"));
+        assert!(
+            calls.iter().any(|call| call.contains(pranks)),
+            "{contract}: {calls:?}"
+        );
+    }
+}
+
 /// A state reached again at a shallower depth than where it was kept is still searched to
 /// the full depth: concrete first, the three-call route keeps the state at depth 3 before
 /// the two-call route reaches it at depth 2, and only the two-call route fails in time.

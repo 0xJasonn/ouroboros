@@ -274,6 +274,33 @@ fn a_hunt_follows_a_path_without_a_witness_while_others_wait() {
     );
 }
 
+/// The side that runs first loops over the calldata and forks at each word, both ways on into the
+/// loop, so none of its paths ever ends; the other is an `INVALID`. A hunt that waited for a path
+/// to end would never get there.
+#[test]
+fn a_hunt_leaves_a_side_whose_paths_do_not_end() {
+    // PUSH0 CALLDATALOAD PUSH1 failure JUMPI PUSH1 32
+    let mut code = vec![0x5f, 0x35, 0x60, 21, 0x57, 0x60, 0x20];
+    // JUMPDEST DUP1 CALLDATALOAD PUSH1 on JUMPI, and at on: JUMPDEST PUSH1 32 ADD PUSH1 back JUMP STOP
+    code.extend([0x5b, 0x80, 0x35, 0x60, 13, 0x57]);
+    code.extend([0x5b, 0x60, 0x20, 0x01, 0x60, 7, 0x56, 0x00]);
+    // At failure: JUMPDEST INVALID
+    code.extend([0x5b, 0xfe]);
+    let config = Config {
+        hunt: Some(400),
+        hunt_dives: true,
+        loop_bound: None,
+        merge_diamonds: false,
+        ..Config::default()
+    };
+    let exploration = explore_with(&mut ExprPool::new(), &code, &config);
+    assert!(exploration.dropped > 0);
+    assert_eq!(
+        outcomes(&exploration),
+        [Outcome::Halted(Halt::InvalidOpcode(0xfe))]
+    );
+}
+
 #[test]
 fn a_side_the_checker_cant_decide_is_explored_without_a_witness() {
     // No square is 2 mod 2^256, but stage 1 can't prove that, and stage 2B is off.

@@ -224,7 +224,11 @@ target, with symbolic arguments and sender, and checks the invariant on each new
 **Hunting.** `--hunt` starts the search over in rounds. Each gives a call only so much
 work and extends only so many states, so one call with endless paths can't keep it from
 longer sequences. Some rounds stay at `--invariant-depth` and others go past it. Up to four
-run at once, and the first failure confirmed by a replay ends them all. A hunt proves
+run at once, and the first failure confirmed by a replay ends them all. A hunt of a
+`check_` test is a single round that takes turns between several parts of the test's
+paths, so one part with endless paths can't keep it from the others. The lengths of a
+dynamic argument are searched one after another in the same time, though, so endless paths
+at one length do keep it from the next. A hunt proves
 nothing: without a failure the verdict is `NOT_FOUND`.
 
 **Senders.** Without `targetSender`, calls come from the default senders `0x10000`,

@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
 use alloy_primitives::U256;
@@ -287,6 +287,15 @@ const SPARE_TABLES: usize = 4;
 // several huge pools in turn.
 thread_local! {
     static SPARE: RefCell<Vec<Table>> = const { RefCell::new(Vec::new()) };
+    static EVALUATED: Cell<u64> = const { Cell::new(0) };
+}
+
+/// How many nodes this thread's evaluators have held values for, counted when an evaluator's
+/// values are dropped. A node computed again after [`Values::forget`] mostly counts once, so
+/// this is a lower bound on the work. It is for a search that shares itself out by what each
+/// part costs, some of which builds no expression, and mustn't depend on the clock.
+pub fn evaluated() -> u64 {
+    EVALUATED.get()
 }
 
 impl Memo {
@@ -375,6 +384,8 @@ impl Drop for Memo {
                 *slot = 0;
             }
         }
+        // At thread exit there is nobody left to read it.
+        let _ = EVALUATED.try_with(|count| count.set(count.get() + table.values.len() as u64));
         table.values.clear();
         table.free.clear();
         // When the spares are full, keep the larger tables. After the thread's storage is

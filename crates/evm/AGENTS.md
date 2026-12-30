@@ -83,7 +83,14 @@ reason in its commit.
 - **A hunt can give parked paths turns** (`Config::hunt_unwitnessed`). Paths left without a witness
   wait for every other path of their group, which in a hunt rarely ends, and the path that breaks a
   rule is often one of them. So one start in four takes the path parked longest, which isn't parked
-  again. Each costs the exact stage, so only `--hunt`'s long rounds and single checks do it.
+  again. Each costs the exact stage, so only `--hunt`'s long rounds do it.
+- **A hunt of one check searches by dives** (`Config::hunt_dives`). Going newest first, one call
+  that forks for minutes before a path ends keeps every other side waiting. So several newest-first
+  searches (`Dive`) take turns, which end with a path or at `HUNT_TURN`; a new one starts at the
+  waiting path reached from the root by taking, at each fork, the side where fewest began. Parked
+  paths get one turn in `PARKED_SHARE`. A turn's cost counts expressions built and nodes
+  evaluated, never time, so the order repeats. Invariant hunts don't
+  use them: in the long rounds they lost Damn Vulnerable DeFi's Climber, why is not yet known.
 - **A picked call is built when its path runs** (`Pick`). A pick can leave thousands of paths
   waiting, so a waiting path holds which call it took, not that call's calldata or frame, and the
   paths of one pick share one state (`Waiting`) in the order they would have waited in.

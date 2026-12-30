@@ -29,6 +29,9 @@
 //! different ways. A worker's round also ends once it holds its part of the memory, and the
 //! first failure ends every worker's.
 //!
+//! A check test has one round ([`check`]), on one thread and with no limit but the time, which
+//! searches by dives ([`Config::hunt_dives`]).
+//!
 //! A hunt finds nothing a replay doesn't confirm, and never proves: what it left out is
 //! [`Limit::Hunt`], and its verdict without a failure is [`Verdict::NotFound`].
 
@@ -162,6 +165,8 @@ pub struct Round {
     /// where one call has the time: they cost the checker its exact stage, and in the other
     /// rounds they kept Damn Vulnerable DeFi's Puppet from being found.
     unwitnessed: bool,
+    /// Whether it searches by dives ([`Config::hunt_dives`]), as a check test does.
+    dives: bool,
     /// Whether each sequence goes on with a function it hasn't called yet.
     pub(super) grows: bool,
 }
@@ -184,6 +189,7 @@ impl Round {
             deeper: 0,
             grows: false,
             unwitnessed: false,
+            dives: false,
         }
     }
 
@@ -208,6 +214,7 @@ impl Round {
             deeper: LONGER,
             grows: true,
             unwitnessed: false,
+            dives: false,
         }
     }
 
@@ -286,6 +293,7 @@ impl Round {
             config: Config {
                 hunt: Some(self.work),
                 hunt_unwitnessed: self.unwitnessed,
+                hunt_dives: self.dives,
                 ..options.config
             },
             invariant_depth: options.invariant_depth.saturating_add(self.deeper),
@@ -323,7 +331,9 @@ impl Series {
     }
 }
 
-/// `options` for a check test, which one exploration searches until the time is up.
+/// `options` for a check test: one round until the time is up, for all its explorations. There
+/// is one for each combination of argument lengths and state `setUp` left, one after another, so
+/// one whose paths don't run out leaves the next no time.
 pub(super) fn check(options: &Options) -> Options {
     let Some(time) = options.hunt else {
         return options.clone();
@@ -341,7 +351,8 @@ pub(super) fn check(options: &Options) -> Options {
         query: u64::try_from(time.as_millis()).unwrap_or(u64::MAX),
         deeper: 0,
         grows: false,
-        unwitnessed: true,
+        unwitnessed: false,
+        dives: true,
     };
     round.applied(Options {
         round: Some(round.clone()),

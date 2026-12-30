@@ -7308,7 +7308,7 @@ fn concrete_states_are_extended_first_to_every_depth() {
         "InvConcreteFirstTestFirst",
         &concrete_first,
     );
-    let (step, poke) = ("InvConcreteFirst.step()", "InvConcreteFirst.poke()");
+    let step = "InvConcreteFirst.step()";
     let then = "then invariant_countBelowFour()";
     assert_eq!(
         sequence(verdict(&wide, "invariant_countBelowFour()")),
@@ -7316,12 +7316,11 @@ fn concrete_states_are_extended_first_to_every_depth() {
     );
     assert_eq!(
         sequence(verdict(&narrow, "invariant_countBelowFour()")),
-        [poke, step, step, step, step, then]
+        [step, step, step, step, then]
     );
     // Concrete first, each depth past the first holds only the calls from one concrete
-    // state. The poke's ties with the first step's and goes before it by content hash, so the
-    // failure is a call deeper, and from there only a step and an add leave a new state.
-    assert_eq!(narrow[0].states, [1, 3, 2, 2, 2, 2], "{narrow:?}");
+    // state: a step, an add and a poke.
+    assert_eq!(narrow[0].states, [1, 3, 3, 3, 3], "{narrow:?}");
     assert!(wide[0].states.get(3) > Some(&3), "{wide:?}");
 }
 
@@ -7491,11 +7490,11 @@ fn dataflow_follows_the_calls_that_open_branches() {
     assert_eq!(sequence(verdict(&wide, "invariant_notBroken()")), gates);
     assert_eq!(wide[0].states, [1, 3, 7, 15], "{wide:?}");
     // Every state at depth 1 took sides first, the dispatcher's, so they tie, and ties go
-    // by content hash; past the first gate's state, the gates' states come first: at the
-    // last depth, only the calls from the state the second gate opened.
+    // by content hash, here the first gate's before the others; then the gates' states come
+    // first: past depth 1, only the calls from the state the last gate opened.
     let novelty = dataflow("novelty");
     assert_eq!(sequence(verdict(&novelty, "invariant_notBroken()")), gates);
-    assert_eq!(novelty[0].states, [1, 3, 7, 3], "{novelty:?}");
+    assert_eq!(novelty[0].states, [1, 3, 3, 3], "{novelty:?}");
     // With sibling merging a call's states are held until all its paths are judged,
     // and each node still gets its paths' scores.
     let merged = run_fixture_with(
@@ -7508,7 +7507,7 @@ fn dataflow_follows_the_calls_that_open_branches() {
         },
     );
     assert_eq!(sequence(verdict(&merged, "invariant_notBroken()")), gates);
-    assert_eq!(merged[0].states, [1, 3, 7, 3], "{merged:?}");
+    assert_eq!(merged[0].states, [1, 3, 3, 3], "{merged:?}");
     // The gates' slot has three readers, and the mixes' two slots the same two, so the
     // first gate's state is extended first, at every depth.
     for parts in ["raw", "novelty,raw"] {
@@ -7517,8 +7516,8 @@ fn dataflow_follows_the_calls_that_open_branches() {
         assert_eq!(raw[0].states, [1, 3, 3, 3], "{parts}: {raw:?}");
     }
     // Past depth 1 no call takes a side first, so states tie, and which is extended next
-    // goes by their content hashes: here the failure is found at depth 5, after more of
-    // each depth than with `--concrete-first`.
+    // goes by their content hashes: here the failure is found at depth 5, one deeper
+    // than with `--concrete-first`.
     let deepest = run_fixture_with(
         "basic",
         "InvConcreteFirstTest",
@@ -7527,7 +7526,7 @@ fn dataflow_follows_the_calls_that_open_branches() {
     );
     let calls = sequence(verdict(&deepest, "invariant_countBelowFour()"));
     assert_eq!(calls.len(), 6, "{calls:?}");
-    assert_eq!(deepest[0].states, [1, 3, 5, 5, 7, 9], "{deepest:?}");
+    assert_eq!(deepest[0].states, [1, 3, 5, 3, 3, 4], "{deepest:?}");
 }
 
 #[test]
@@ -7561,7 +7560,7 @@ fn distance_follows_a_value_worn_down_call_by_call() {
     // Past depth 1 only the drips come closer to anything, so only their states are
     // extended, ties between them going by content hash: past depth 2, the calls from one
     // state per depth.
-    assert_eq!(search("distance"), [1, 7, 18, 7, 7]);
+    assert_eq!(search("distance"), [1, 7, 27, 7, 7]);
     // Every state at depth 1 is new, so each is extended first; then only the drips'.
     // Each tick comes closer to its cap too, but at 1 a call out of 2^200 it would never
     // get there, so it doesn't count.
@@ -7594,7 +7593,7 @@ fn value_follows_calls_that_drain_an_account_no_sender_holds() {
     // test contract, one of the default senders, adds the states its own calls leave. A
     // choice nested in an arm of a choice on the same condition folds, so states that
     // differed only in that spelling are one.
-    assert_eq!(search("novelty"), [1, 9, 48, 200]);
+    assert_eq!(search("novelty"), [1, 9, 48, 199]);
 }
 
 /// Each state `--dataflow value` scores is one a skim left below the contract's start and

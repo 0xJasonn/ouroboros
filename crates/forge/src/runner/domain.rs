@@ -128,10 +128,10 @@ pub enum Goal {
         jumped: bool,
     },
     /// Anything the campaign's coverage lacks, as told before solving: a relevant side no
-    /// kept path takes, or a write to a slot with a concrete key no kept call changed, on a
-    /// path that returns or fails an assertion. The campaign keeps no state a reverting call
-    /// made, so a side only such a path takes is no answer: in a Chimera harness most new
-    /// sides are a handler's failed `require`.
+    /// kept path takes, on a path that returns or fails an assertion, or a write to a slot
+    /// with a concrete key no kept call changed, on one that returns. The campaign keeps no
+    /// state a reverting call made, so a side only such a path takes is no answer: in a
+    /// Chimera harness most new sides are a handler's failed `require`.
     Novel(Novelty),
 }
 
@@ -147,16 +147,21 @@ impl Goal {
                 pc,
                 jumped,
             } => access.branches.iter().any(|branch| {
-                branch.jumped == *jumped && branch.pc.get() == *pc && accounts.contains(&branch.code)
+                branch.jumped == *jumped
+                    && branch.pc.get() == *pc
+                    && accounts.contains(&branch.code)
             }),
             Self::Novel(novelty) => {
-                matches!(
+                let ended = matches!(
                     path.outcome,
                     Outcome::Halted(Halt::Stop | Halt::Return(_)) | Outcome::AssertionFailed { .. }
-                ) && access
-                    .branches
-                    .iter()
-                    .any(|branch| novelty.side(branch.code, branch.pc.get(), branch.jumped))
+                );
+                // Only a path that returns lists writes, so they need no check of how it ended.
+                (ended
+                    && access
+                        .branches
+                        .iter()
+                        .any(|branch| novelty.side(branch.code, branch.pc.get(), branch.jumped)))
                     || access.writes.iter().any(|write| {
                             matches!(write.key, Word::Concrete(key) if novelty.slot(write.account, key))
                         })

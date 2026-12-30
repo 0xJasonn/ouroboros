@@ -197,7 +197,7 @@ fn chimera_installs_run_their_initcode_in_place_and_keep_what_it_returns() {
         ..deployment(&initcode, &[])
     })
     .unwrap();
-    assert!(!interp.world.accounts.contains_key(&library));
+    assert!(!interp.world.accounts.contains_key(&caller));
 }
 
 #[test]

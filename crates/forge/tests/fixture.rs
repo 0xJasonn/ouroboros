@@ -1471,7 +1471,7 @@ fn the_unchecked_wraps_flag_fails_a_test_where_arithmetic_wraps() {
         expected.sort();
         assert_eq!(verdicts(&stdout), expected, "{kind}: {stdout}");
         assert!(stdout.contains("wraps = Mul at pc "), "{kind}: {stdout}");
-        assert!(!stdout.contains("REPLAY MISMATCH"), "{kind}: {stdout}");
+        assert!(!stdout.contains("MISMATCH"), "{kind}: {stdout}");
     }
     let args = [&test[..], &["--unchecked-wraps", "both"]].concat();
     let (code, stdout, stderr) = ouroboros("unchecked_wraps", &args);

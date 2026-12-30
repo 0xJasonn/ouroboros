@@ -354,8 +354,8 @@ fn a_query_asked_for_stops_a_rival_of_another_one_asked_for() {
 
 #[test]
 fn a_race_that_ends_leaves_the_others_rivals_due() {
-    // Slow's Bitwuzla holds for 8 s, and its rival decides once it starts: at once, as a
-    // product of unknowns has no race delay. Quick, asked for 50 ms in, is decided at once.
+    // Slow's Bitwuzla holds for 8 s, and its rival decides once it starts after the 250 ms
+    // delay. Quick, asked for 50 ms in, is decided at once, before that rival is due.
     let bitwuzla = fake(
         "ends-others-bitwuzla",
         &format!(
@@ -372,8 +372,8 @@ fn a_race_that_ends_leaves_the_others_rivals_due() {
     );
     let solver = racing(&bitwuzla, vec![(SolverKind::Cvc5, rival)], 3);
     let mut pool = ExprPool::new();
-    let slow = unsat(&mut pool, "slow");
-    let quick = unsat(&mut pool, "quick");
+    let slow = doubling(&mut pool, "slow", 13);
+    let quick = doubling(&mut pool, "quick", 13);
     std::thread::scope(|scope| {
         let start = Instant::now();
         let holding = scope.spawn(|| solver.check_by(&pool, &slow).unwrap());
@@ -486,10 +486,10 @@ fn where_bitwuzla_won_eight_races_a_rival_with_no_slot_still_escalates() {
 
 #[test]
 fn a_freed_slot_goes_to_a_started_races_rival_before_a_new_race() {
-    // Three slots. On a product of unknowns a rival is due as soon as the leader has
-    // started, so the slot free after alpha's Bitwuzla goes to alpha's rival, which decides
-    // at once, rather than to the Bitwuzla of beta, gamma or delta, the last two of which
-    // would hold it for 30 s.
+    // Three slots, all Bitwuzla: alpha, asked for, and beta and gamma, prefetched; delta
+    // waits for a slot. Alpha's rival is due but finds none. Beta's Bitwuzla answers after
+    // 0.6 s, and its slot goes to alpha's rival, which decides at once, rather than to
+    // delta's Bitwuzla, which would hold it for 30 s.
     let bitwuzla = fake(
         "freed-bitwuzla",
         &format!(
@@ -509,7 +509,7 @@ fn a_freed_slot_goes_to_a_started_races_rival_before_a_new_race() {
     let mut pool = ExprPool::new();
     let queries: Vec<Script> = ["alpha", "beta", "gamma", "delta"]
         .into_iter()
-        .map(|name| unsat(&mut pool, name))
+        .map(|name| doubling(&mut pool, name, 13))
         .collect();
     for query in &queries {
         solver.prefetch(&pool, query).unwrap();
@@ -736,11 +736,11 @@ fn once_the_leader_gives_up_the_others_start_at_once() {
     let rival = fake("giving-up-rival", "echo unsat");
     let solver = racing(&bitwuzla, vec![(SolverKind::Cvc5, rival)], 2);
     let mut pool = ExprPool::new();
-    let script = unsat(&mut pool, "a");
+    let script = doubling(&mut pool, "a", 13);
     let start = Instant::now();
     let checked = solver.check_by(&pool, &script).unwrap();
     assert_eq!(checked.by, SolverKind::Cvc5);
-    // Not after the 250 ms race delay, though a product of unknowns has none anyway.
+    // Not after the 250 ms race delay.
     assert!(
         start.elapsed() < Duration::from_millis(200),
         "{:?}",
@@ -783,8 +783,7 @@ fn a_rival_that_wins_where_bitwuzla_gave_up_leads_next_time() {
 #[test]
 fn a_rival_leaders_sat_starts_bitwuzla_at_once() {
     // cvc5 wins `train` and leads. Its sat at once on `delta` needs Bitwuzla's model, so
-    // Bitwuzla starts then at the latest: `delta` is a product of unknowns, with no race
-    // delay to wait out.
+    // Bitwuzla starts then rather than once the delay is up.
     let started = fresh("rival-sat-started");
     let bitwuzla = fake(
         "rival-sat-bitwuzla",
@@ -800,9 +799,9 @@ fn a_rival_leaders_sat_starts_bitwuzla_at_once() {
     );
     let solver = racing(&bitwuzla, vec![(SolverKind::Cvc5, rival)], 2);
     let mut pool = ExprPool::new();
-    let train = unsat(&mut pool, "train");
+    let train = doubling(&mut pool, "train", 13);
     assert_eq!(solver.check_by(&pool, &train).unwrap().by, SolverKind::Cvc5);
-    let delta = sat(&mut pool, "delta");
+    let delta = doubling(&mut pool, "delta", 142);
     let asked = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap();

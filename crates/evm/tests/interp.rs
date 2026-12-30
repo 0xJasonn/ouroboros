@@ -1388,9 +1388,9 @@ fn calls_and_copies_of_symbolic_size_run_on() {
         outcomes(explore_with(&sized, &symbolic, &unsplit())),
         [Outcome::Halted(Halt::Stop)]
     );
-    // PUSH0 CALLDATASIZE PUSH0 PUSH0 PUSH20 callee GAS STATICCALL: an output of the
+    // CALLDATASIZE PUSH0 PUSH0 PUSH0 PUSH20 callee GAS STATICCALL: an output of the
     // calldata's size, copied as the shorter of it and the callee's empty return data.
-    let mut out_sized = vec![0x5f, 0x36, 0x5f, 0x5f, 0x73];
+    let mut out_sized = vec![0x36, 0x5f, 0x5f, 0x5f, 0x73];
     out_sized.extend_from_slice(CALLEE.as_slice());
     out_sized.extend([0x5a, 0xfa]);
     assert_eq!(

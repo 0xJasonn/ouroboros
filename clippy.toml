@@ -1,5 +1,5 @@
-# Copy to the workspace root. Lets tests use unwrap/expect/panic/indexing/print/dbg
-# while the deny lints in Cargo.toml still apply to library and binary code.
+# Lets tests use unwrap/expect/panic/indexing/print/dbg while the lints in Cargo.toml still
+# apply to library and binary code.
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true

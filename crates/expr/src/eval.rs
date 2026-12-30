@@ -125,8 +125,8 @@ impl Value {
     }
 }
 
-/// Concrete values for variables and uninterpreted functions. Anything not assigned
-/// evaluates to the zero of its sort.
+/// Concrete values for variables and functions. Anything not assigned evaluates to the zero of
+/// its sort, except a function with a definition, which evaluates as the real one.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Model {
     vars: BTreeMap<VarId, Value>,
@@ -201,8 +201,8 @@ impl Model {
         }
     }
 
-    /// This model with every function that has a definition, Keccak or secp256k1's,
-    /// evaluating as the real one, whatever values it fixed for them.
+    /// This model with every function that has a definition, Keccak, secp256k1's or a
+    /// precompile's, evaluating as the real one, whatever values it fixed for them.
     pub fn with_real_functions(&self, pool: &ExprPool) -> Self {
         let mut model = self.clone();
         model

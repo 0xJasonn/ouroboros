@@ -144,9 +144,9 @@ impl Program {
         self.flow.get_or_init(|| Flow::new(self))
     }
 
-    /// Whether the code can create or prank, `cheat` telling what a selector pushed as a
-    /// constant would call: code with an instruction that isn't known, or a symbolic
-    /// 4-byte push, may do both.
+    /// Whether the code can create, prank or read a nonce, `cheat` telling what a selector
+    /// pushed as a constant would call: code with an instruction that isn't known, or a
+    /// symbolic 4-byte push, may do all three.
     pub(crate) fn nonce_uses(&self, cheat: impl Fn([u8; 4]) -> NonceUses) -> NonceUses {
         *self.nonce_uses.get_or_init(|| {
             if self.undetermined().is_some() {

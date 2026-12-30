@@ -1,9 +1,10 @@
-//! Real contracts (Solmate, Solady and OpenZeppelin 5.2 tokens, vaults, WETH and NFTs, Uniswap V2 core, halmos's
-//! invariant examples), deployed and set up in evm2, then random ABI-typed call sequences from three actors
-//! run through the concrete interpreter and evm2. Each transaction must halt, return and log alike and leave
-//! the contracts' storage and balances alike, and `Record` must see what an evm2 inspector sees. Actors'
-//! balances aren't compared: a transaction's value is credited to the callee without being taken from the
-//! sender, as in the symbolic engine.
+//! Real contracts (Solmate, Solady and OpenZeppelin 5.2 tokens, vaults, WETH and NFTs, Uniswap
+//! V2 core, halmos's invariant examples), deployed and set up in evm2, then random ABI-typed
+//! call sequences from three actors run through the concrete interpreter and evm2. Each
+//! transaction must halt, return and log alike and leave the contracts' storage and balances
+//! alike, and `Record` must see what an evm2 inspector sees. Actors' balances aren't compared:
+//! a transaction's value is credited to the callee without being taken from the sender, as in
+//! the symbolic engine.
 //!
 //! The corpus isn't in the repository. With one in a directory, run
 //! `REAL_CORPUS=<dir> cargo nextest run -p ouroboros-concrete --run-ignored only -E 'test(real_contracts)'`.

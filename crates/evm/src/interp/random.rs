@@ -1,9 +1,9 @@
 //! forge's `vm.random*` cheats, and `vm.unixTime`, which reads the clock. Each call returns
 //! a fresh symbolic value of its type, which covers every value forge's random number
-//! generator can draw, or every time in milliseconds forge can return (below 2^128). So a PASS holds whatever
-//! forge's seed gives, and a FAIL means that some value the generator could return fails
-//! the test: forge, drawing one value from its fixed seed, may pass the same test. The path
-//! records each value ([`Created::Random`]), so counterexamples name it and the replay
+//! generator can draw, or every time in milliseconds forge can return (below 2^128). So a PASS
+//! holds whatever forge's seed gives, and a FAIL means that some value the generator could
+//! return fails the test: forge, drawing one value from its fixed seed, may pass the same test.
+//! The path records each value ([`Created::Random`]), so counterexamples name it and the replay
 //! returns it.
 
 use alloy_primitives::U256;

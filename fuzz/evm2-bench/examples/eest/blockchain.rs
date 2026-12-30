@@ -9,8 +9,8 @@
 //! A case passes when each block's gas used is its header's and the state after the last
 //! block is the fixture's. A block the fixture expects to be invalid is left out, as a chain
 //! leaves it: checking why a block is invalid (its header, its roots, a transaction in it) is
-//! a client's work. A fixture that gives a block only as RLP is unsupported, and so is a
-//! network past Osaka.
+//! a client's work. A fixture that gives a block only as RLP, or the post-state only as a hash,
+//! is unsupported, and one for a network not in [`NETWORKS`] is skipped.
 
 use std::collections::BTreeMap;
 use std::path::Path;

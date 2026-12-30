@@ -5,7 +5,8 @@
 //! check, or a target call of the invariant search at its depth. Then comes one frame per
 //! call the path was in, named after the deployed contract and the first public or external
 //! function the call ran, `Contract.function`; just `Contract` when it ran none, such as a
-//! fallback without a body, and `<code N>` for code no artifact's deployed code matches.
+//! fallback without a body, `Contract.constructor` for creation code, and `<code N>` for other
+//! code no artifact's deployed code matches.
 //! Code with no source map, such as a fork's, names the function by the selector whose
 //! dispatcher entry the call reached (as evmole finds it), `0x<selector>`, or by its name
 //! when an artifact's ABI has that selector.
@@ -36,7 +37,7 @@ use super::coverage::{build_info, locations};
 use crate::artifacts::{BuildInfo, Index, build_infos};
 
 /// One code paths ran: its contract's name and, for each instruction, the public or
-/// external function whose source it maps into.
+/// external function whose source it maps into or, with no source map, whose entry it is.
 struct Code {
     contract: String,
     functions: Vec<Option<Arc<str>>>,

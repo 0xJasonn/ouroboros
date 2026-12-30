@@ -2,12 +2,12 @@
 //!
 //! `fulfill()` reverts because nobody asked to redeem; asking reverts because nobody deposited.
 //! Drawn at random, the calls that build such a state seldom come in order. [`Unblock`] works
-//! back from the failure: it reruns a call that reverted with [`Origins`], finds the last branch
-//! that a storage read or an argument decided, and tries what may turn it: the argument, or the
-//! value sent, at the comparison's edge, another sender, a wait or, made first, a call seen to write that slot or,
-//! its key changed to this one, that mapping. A try counts when the call then runs past that
-//! branch; the next branch that stops it is next. When a call to make first reverts itself, it
-//! is got past its own first.
+//! back from the failure: it reruns a call that reverted with [`Origins`], finds the last few
+//! branches that a storage read or an input decided, and tries what may turn one: the argument, or
+//! the value sent, at the comparison's edge, another sender, a wait or, made first, a call seen to
+//! write that slot or, its key changed to this one, that mapping. A try counts when the call then
+//! runs past that branch; the next branch that stops it is next. When a call to make first reverts
+//! itself, it is got past its own first.
 
 use alloy_primitives::{Address, B256, U256};
 use ouroboros_concrete::input::{self, Rng};
@@ -41,7 +41,7 @@ const MAX_BROKEN: usize = 3;
 const MAX_STOPPED: usize = 4;
 const MAX_GAP: u64 = 64;
 
-/// How many calls must fail for each that succeeds for a function to be pursued.
+/// A function is pursued once more than this many of its calls failed for each that succeeded.
 const STUCK: u64 = 2;
 
 /// The percent of pursuits from setUp's state: what stops a call may be something done
@@ -1084,8 +1084,8 @@ mod tests {
         assert_eq!(steps[0].leaves(), [U256::ZERO]);
     }
 
-    /// Only a function that fails twice for each success is pursued, the rarer its successes
-    /// the likelier, and none whose calls' states are gone or that a pursuit made.
+    /// Only a function that fails more than twice for each success is pursued, the rarer its
+    /// successes the likelier, and none whose calls' states are gone or that a pursuit made.
     #[test]
     fn functions_that_seldom_succeed_are_pursued() {
         let (interp, mut tree) = target();

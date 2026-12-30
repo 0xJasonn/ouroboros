@@ -31,7 +31,8 @@ pub(crate) struct Knowledge {
     /// What each class allows, by its root.
     facts: Vec<Option<Abs>>,
     /// For a class whose values lie in one of two ranges, both within its facts, the two: a
-    /// signed bound that allows both signs, or an unsigned one whose preimage wraps past zero.
+    /// signed bound that allows both signs, an unsigned one whose preimage wraps past zero, or
+    /// the values on either side of an excluded one, among others.
     /// `facts` holds their hull, which keeps every other use as it was.
     pieces: Vec<Option<[Abs; 2]>>,
     /// `(lesser, greater, strict)`: comparisons between two non-constant terms, which bound
@@ -47,7 +48,7 @@ enum Fact {
     /// The term's value satisfies the range and bits, or nothing does (`None`).
     Within(ExprId, Option<Abs>),
     /// The term's value is in one of the two, `None` being empty: a signed bound, whose
-    /// values are two unsigned ranges when it allows both signs.
+    /// values are two unsigned ranges when it allows both signs, or a preimage that wraps.
     WithinEither(ExprId, Option<Abs>, Option<Abs>),
     /// `lesser < greater`, or `lesser <= greater` if not `strict`.
     Order {
@@ -171,7 +172,7 @@ impl Reading {
 
     /// Reads each clause one of whose literals the classes refute as its other literal,
     /// to a fixpoint, closing the classes again after each round that read one; `None` if
-    /// a clause has both refuted.
+    /// a clause has both refuted, or closing them merges TRUE with FALSE.
     fn propagate(
         &mut self,
         pool: &ExprPool,
@@ -583,7 +584,8 @@ impl Knowledge {
         self.pieces.get(rep).copied().flatten()
     }
 
-    /// Each class index's root, each root's facts and the orders, for [`Self::from_nodes`].
+    /// Each class index's root, each root's facts and pieces, and the orders, for
+    /// [`Self::from_nodes`].
     #[expect(
         clippy::type_complexity,
         reason = "the parts of a Knowledge, built while its node list is borrowed"
@@ -1234,12 +1236,6 @@ fn known_value(pool: &ExprPool, term: ExprId, value: U256, facts: &mut impl FnMu
     }
 }
 
-/// Merges `f(a..)` with `f(b..)` whenever their operands are pairwise in one class, and
-/// puts `a == b` in the TRUE class once `a` and `b` share one, until nothing changes.
-/// Incremental (Nieuwenhuis–Oliveras): each class has a name, one of its members, and the parents
-/// that use it. A merge keeps the name of the class with more parents and re-signs only
-/// the other's parents, so each parent is re-signed O(log n) times. Signatures in the
-/// table that name a class gone in a merge are never looked up again: names don't return.
 /// `node` with a commutative operation's operands in ID order. The pool orders them when it
 /// builds a node, but a signature's operands are class representatives, which can come in the
 /// other order: Solady's ERC721 compares one balance key as `key = c` and the other, built after
@@ -1267,6 +1263,14 @@ fn commuted(node: Node) -> Node {
     }
 }
 
+/// Merges `f(a..)` with `f(b..)` whenever their operands are pairwise in one class, puts
+/// `a == b` in the TRUE class once `a` and `b` share one, and merges an `ite` with its branch
+/// once its condition is decided, until nothing changes.
+/// Incremental (Nieuwenhuis–Oliveras): each class has a name, one of its members, and the parents
+/// that use it. A merge keeps the name of the class with more parents and re-signs only
+/// the other's parents, except where a class joins TRUE or FALSE, so each parent is re-signed
+/// O(log n) times. Signatures in the table that name a class gone in a merge are never looked
+/// up again: names don't return.
 fn congruence(pool: &ExprPool, ids: &[ExprId], at: &impl Fn(ExprId) -> usize, uf: &mut UnionFind) {
     // By class index: the node that names a root's class, and the nodes using a member of it.
     let mut name: Vec<Option<ExprId>> = vec![None; ids.len() + 2];
@@ -1457,8 +1461,6 @@ impl Uses {
     }
 }
 
-/// `node` with each operand replaced by its class's canonical member, or `None` for
-/// leaves, which hash-consing already identifies.
 /// A node with each child replaced by its class's name, so congruent nodes have equal
 /// signatures.
 #[derive(PartialEq, Eq, Hash)]
@@ -1469,6 +1471,8 @@ enum Signature {
     Apply(FunId, Box<[ExprId]>),
 }
 
+/// `node` with each operand replaced by its class's canonical member, or `None` for
+/// leaves, which hash-consing already identifies.
 fn remap(pool: &ExprPool, node: &Node, f: &mut impl FnMut(ExprId) -> ExprId) -> Option<Signature> {
     Some(Signature::Node(match node {
         Node::Bool(_) | Node::Const { value: _, width: _ } | Node::Var(_) => return None,
@@ -1528,8 +1532,8 @@ mod tests {
     proptest! {
         /// The classes of equal terms are those of a plain congruence closure: union the
         /// equated terms, then repeatedly union any two terms with one operator whose
-        /// operands are in the same classes, until nothing changes. Only operators that
-        /// don't commute, so operand order can't differ between the two.
+        /// operands are in the same classes, until nothing changes. The operators built don't
+        /// commute, but the pool can turn a difference into a sum, which does.
         #[test]
         fn classes_are_a_plain_congruence_closure(
             built in prop::collection::vec((any::<bool>(), 0..64usize, 0..64usize), 1..40),
@@ -1564,7 +1568,7 @@ mod tests {
                 let mut changed = false;
                 for (i, &x) in ids.iter().enumerate() {
                     for (j, &y) in ids.iter().enumerate().skip(i + 1) {
-                        // The pool turns `a - b` into an addition, whose operands the closure
+                        // The pool can turn `a - b` into an addition, whose operands the closure
                         // compares in either order.
                         if let (&Node::Bin(f, a, b), &Node::Bin(g, c, d)) = (pool.node(x), pool.node(y))
                             && f == g

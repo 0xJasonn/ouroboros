@@ -42,8 +42,8 @@
 //!   - `check`: an invariant on a node: invariant, node, passes, reverts, fails, stuck.
 //!   - `reach`: a reach query on a state a target call left: depth, the answer (`sat`,
 //!     `sat-abstracted`, `unsat` or `unknown`), what keeping the state did (`new`, `seen`,
-//!     `limited`, `unreachable`, or `held` for a sibling merge) and the milliseconds both
-//!     took.
+//!     `limited`, `unreachable`, `off-chain`, or `held` for a sibling merge) and the milliseconds
+//!     both took.
 //!   - `kept`: a state kept once a target call's held siblings are merged: depth, what
 //!     keeping it did (as in `reach`), and how many held states it stands for.
 //!   - `branch`: a side of a fork the branch checker couldn't decide: the query's hash,
@@ -55,6 +55,11 @@
 //!   - `prefetch` and `decide`: queries as the runner sent and asked for them, and `race`,
 //!     written at the end, what the solvers spent on each; all three start with the
 //!     query's hash.
+//!   - `model`, `enumerate`, `in-house`, `candidate`, `cuts` and `nia`: what else worked on a
+//!     query. A model asked for while a path runs: hash and answer. The in-house solver, the
+//!     division cuts and the nonlinear solvers: hash, outcome and milliseconds. Enumeration:
+//!     `-`, purpose, answer and milliseconds. A model with bisection's candidate pinned: `-`,
+//!     purpose, and `fails` or `open`.
 //!   - `slices`: a query about to be decided, split into groups of conjuncts that share no
 //!     variable: its hash and purpose, conjuncts, groups, the groups the path's witness
 //!     satisfies with the real hash functions and their conjuncts, nodes in all and in
@@ -63,16 +68,21 @@
 //!     and `tree-evict`: a fuzz campaign's tree of states, by counts alone, to size and
 //!     benchmark it. The root's accounts, nonzero
 //!     slots and code bytes; each load's from, to, deltas undone and applied; each kept
-//!     state's maker (`call`, `transplant`, `mutated`, `repeat` or `wait`), index (an
+//!     state's maker (as `record_kept` in `fuzz.rs` lists them), index (an
 //!     evicted state's, reused), parent, depth and delta entries by kind (slots and the
 //!     accounts they are in, balances, nonces, codes, created accounts and their slots);
 //!     each discard and forget by reason; each chain's verdict: kept, states that added
 //!     coverage, states it made, the tree's size, the states to pick and the tree's bytes;
-//!     and each state taken out of the states to pick, by why (`picks` or `bytes`), with
-//!     how many states that evicted from the tree.
+//!     and each state taken out of the states to pick, by why (`picks` or `bytes`), or no
+//!     longer held (`released`), with how many states that evicted from the tree.
+//!   - `frontier-function` and `frontier-gap`: at a campaign's end, the paths its calls
+//!     didn't take, as `record_frontier` in `fuzz.rs` describes.
 //!   - `compound`: a fuzz campaign's search for a block of calls whose gains compound: the
 //!     calls it took, and the calls of the best sequence it found and the value that ends at
 //!     (`0` and `-` for none).
+//!   - `raise` and `raise-error`: a climb's request to the engine for a call's inputs: callee,
+//!     how many calls follow it, and the value before and after; or the call's place in the
+//!     sequence and the error.
 //!   - `domains-ask`, `domains-request`, `domains-found` and `domains-lookups`: a fuzz
 //!     campaign's input domains (`--domains`). As a request starts, written at once: callee
 //!     and request number. Each request as it ends: callee, request number, the milliseconds in all,
@@ -114,9 +124,11 @@
 //!
 //! Environment variables hold secrets, and a value a test reads from one can reach a state's
 //! storage or a path's constraints, as itself or through a value derived from it. So once
-//! any `vm.env*` cheat has returned a variable's value, no more `states/` or `branches/`
-//! files are written; a file written before can't hold it. `events.tsv` has counts and
-//! hashes only and is kept. [`finish`] names the variables, never their values.
+//! any `vm.env*` cheat has returned a variable's value, no more `states/`, `branches/`
+//! or `queries/` files are written; a file written before can't hold it. `events.tsv` goes on:
+//! it is mostly counts and hashes, but `access` names slots, and `domains-found`, `compound`
+//! and `raise` give values, which such a value could reach. [`finish`] names the variables, never
+//! their values.
 
 use std::cell::Cell;
 use std::collections::BTreeSet;
@@ -151,7 +163,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 ///
 /// # Errors
 ///
-/// When `dir`, its `states` directory or `events.tsv` can't be made.
+/// When `dir`, one of its directories or `events.tsv` can't be made.
 pub fn enable(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir.join("states"))?;
     fs::create_dir_all(dir.join("branches"))?;
@@ -278,8 +290,8 @@ fn cost_line(depth: &dyn Display, parent: &dyn Display, target: &dyn Display) {
     event("cost", &fields);
 }
 
-/// Notes that a test read the value of the environment variable `name`: no state or
-/// branch file is written from then on.
+/// Notes that a test read the value of the environment variable `name`: no state, branch or
+/// query file is written from then on.
 pub(crate) fn env_read(name: &str) {
     let Some(sink) = SINK.get() else {
         return;
@@ -385,7 +397,7 @@ pub fn races(solver: &Solver) {
 }
 
 /// Flushes the record, and gives the environment variables whose values tests read, after
-/// which no state or branch file was written.
+/// which no state, branch or query file was written.
 ///
 /// # Errors
 ///

@@ -16,9 +16,10 @@
 //! As with verdicts, a query near its time limit can answer `unsat` on one run and
 //! `unknown` on another, so the report can differ between runs under different load.
 //!
-//! Recorded: `setUp()`, each check test's call, and in an invariant search each target
-//! call and each invariant check. Not the deployment: its code is initcode, which the
-//! report doesn't map.
+//! Recorded: `setUp()`, each `check…` or `prove…` test's call, and in an invariant search each
+//! target call and each invariant check, but for `profit()`'s, which calls nothing. A fuzz
+//! campaign's calls count as they ran, with no path to confirm ([`record_fuzz`]). Not the
+//! deployment: its code is initcode, which the report doesn't map.
 //!
 //! Written once the run ends:
 //!
@@ -28,9 +29,11 @@
 //! - `DIR/missed.txt`: per file, the functions and line ranges not covered, marking those
 //!   that only unconfirmed paths reached, then where paths stopped short: the stuck paths
 //!   by location and reason, such as a loop bound.
+//! - `DIR/scope.json`: per source file, the lines standardized coverage counts.
+//! - `DIR/index.html`: the totals, then each file's source with its lines marked.
 //!
 //! Code no artifact's deployed code matches, such as code a test assembled itself, isn't
-//! in either file; `missed.txt` counts it.
+//! in any of them; `missed.txt` counts it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -50,14 +53,14 @@ use crate::artifacts::{Artifact, BuildInfo, FunctionSpan, Index, build_infos};
 struct Code {
     bytes: Vec<u8>,
     jumpis: BTreeSet<usize>,
-    /// Instructions confirmed paths ran.
+    /// Instructions confirmed paths or fuzzed calls ran.
     covered: FixedBitSet,
-    /// Instructions any path ran.
+    /// Instructions any path or fuzzed call ran.
     explored: FixedBitSet,
     /// Instructions a confirmed path or a fuzzed call that succeeded ran; the rest of
     /// `covered` only calls that failed ran.
     ok: FixedBitSet,
-    /// Unconfirmed paths each instruction not yet covered was on, up to [`ATTEMPTS`].
+    /// Unconfirmed paths each instruction not yet covered was on, compared with [`ATTEMPTS`].
     attempts: Vec<u32>,
     /// `JUMPI` sides, by index and whether the jump was taken, that confirmed paths took,
     /// that any path took, and unconfirmed paths that took each not yet covered.

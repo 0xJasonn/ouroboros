@@ -121,8 +121,8 @@ pub enum Outcome {
     },
 }
 
-/// A request, from another thread, that [`prove`] give up: checks not yet started are
-/// skipped, and Z3 is interrupted in the one running.
+/// A request, from another thread, that [`prove`] or [`crate::nia::check`] give up: checks not
+/// yet started are skipped, and Z3 is interrupted in the one running.
 #[derive(Debug, Default)]
 pub struct Stop {
     stopped: Mutex<bool>,
@@ -541,8 +541,9 @@ impl Prover<'_> {
         }
         let pool = self.pool;
         let order = encoding_order(pool, &roots, &abstracted);
-        // Before Z3's context, whose creation alone cost about 10 ms a check: on a
-        // TickMath query of 14 squarings, stage 2B spent 47 s a minute giving up here.
+        // Before Z3's context, whose creation alone cost about 10 ms a check: on a TickMath
+        // query of 14 squarings, stage 2B, which asked Z3 then, spent 47 s a minute giving up
+        // here.
         if over_caps(pool, &order, &abstracted) {
             return SatResult::Unknown;
         }
@@ -801,7 +802,8 @@ fn encoding_order(
         }
     }
     let mut order: Vec<ExprId> = nodes.into_iter().collect();
-    // Scales have smaller IDs than the terms bounded by them, so they come first.
+    // A scale with a smaller ID than the term it bounds comes first; a term encoded before its
+    // scale goes without that bound, which only weakens the check.
     order.sort_unstable();
     order
 }

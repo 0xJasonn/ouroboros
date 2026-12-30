@@ -67,8 +67,8 @@ pub enum Answer {
 }
 
 /// The race on `conjuncts`. Once `stop` is stopped, racers still running give up; the first
-/// racer to answer stops it too, so cuts running beside the race on the same `stop` end with it,
-/// and the race stops it when it returns, so a caller waiting on `stop` is woken.
+/// racer to answer stops it too, which ends the others, and the race stops it when it returns,
+/// so a caller waiting on `stop` is woken.
 pub fn check(pool: &ExprPool, conjuncts: &[ExprId], stop: &Stop) -> Answer {
     leave_sigint();
     let answer = Mutex::new(None);
@@ -197,8 +197,9 @@ fn params(bools: &[(&str, bool)], numbers: &[(&str, u32)]) -> Params {
     params
 }
 
-/// The translation as Z3 terms: every product exact, every axiom and identity asserted, since
-/// they hold whenever the products are right.
+/// The translation as Z3 terms: every product the lifter registers (the first
+/// [`Backend::PRODUCTS`]) exact, every axiom and identity asserted, since they hold whenever the
+/// products are right.
 #[derive(Default)]
 struct Ints {
     vars: Vec<Int>,

@@ -1,8 +1,9 @@
 //! A branch check written out on its own, to replay and time offline: the nodes a path's
 //! constraints and a condition reach, with the witness the check starts from. The text is
-//! one item per line (lines starting with `#` are comments), children before parents, each node naming its children by line
-//! order among the nodes, so a file stands alone and reads back into a fresh pool with the
-//! same structure. Nodes are read back without folding, exactly as they were.
+//! one item per line (lines starting with `#` are comments), children before parents, each node
+//! naming its children by line order among the nodes, so a file stands alone and reads back
+//! into a fresh pool with the same structure. Nodes are read back without folding, exactly as
+//! they were.
 //!
 //! ```text
 //! var <sort> <name>

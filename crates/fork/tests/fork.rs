@@ -97,7 +97,7 @@ struct Server {
     url: String,
     /// HTTP requests served.
     requests: Arc<AtomicUsize>,
-    /// Calls served, in order, as (method, first param).
+    /// Calls served, in order, each its method, a space and its first param.
     calls: Arc<Mutex<Vec<String>>>,
 }
 
@@ -162,7 +162,7 @@ fn chain(batch: &[Value]) -> (u16, String) {
     (200, Value::Array(replies).to_string())
 }
 
-/// The fake chain on an endpoint without `eth_getStorageValues`.
+/// The fake chain on an endpoint without `eth_getStorageValues` and `eth_getAccountInfo`.
 fn legacy(batch: &[Value]) -> (u16, String) {
     if batch.iter().any(|call| {
         call["method"] == "eth_getStorageValues" || call["method"] == "eth_getAccountInfo"
@@ -499,8 +499,8 @@ fn an_offline_fork_serves_what_it_holds_and_fails_the_rest() {
     assert_eq!(fork.requests(), 0);
 }
 
-/// Truebit's purchase contract at the block of hevm's tutorial: its code size and the quoted
-/// price that made the exploit free (both read with `cast` on 2026-11-12).
+/// Truebit's purchase contract at the block of hevm's tutorial: its code size (read with
+/// `cast` on 2026-11-12) and 150 of its slots in one read.
 #[test]
 #[ignore = "needs the network"]
 fn live_truebit_at_24190506() {

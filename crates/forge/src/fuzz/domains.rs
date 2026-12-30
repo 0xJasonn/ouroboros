@@ -1,7 +1,8 @@
 //! A handler's input domains from the setUp state (`runner::domain`), and what a call of it
 //! does there: whether it succeeds and the id of the paths it ran, on the concrete
-//! interpreter, each call undone. What the paths report and the tests that check the domains
-//! against every input read.
+//! interpreter, each call undone. The paths report ([`super::paths`]) and the tests
+//! that check the domains against every input read them. A campaign's side of `--domains` is here too: the engine's
+//! thread (`Helper`), the domains found (`Book`) and the draws from them.
 //!
 //! A domain holds in every state that agrees with the one it came from on its path's
 //! [`Footprint`]: the state its conditions on inputs read. Taken from one run, the footprint
@@ -664,7 +665,7 @@ pub(super) struct Job {
     caller: Option<(Address, U256)>,
     /// The arguments known to key storage ([`domain::Request::keyed`]).
     keyed: Vec<domain::Keyed>,
-    /// The branch a gap request aims at ([`domain::Request::goal`]).
+    /// What a symbolic worker's request aims at ([`domain::Request::goal`]).
     goal: Option<domain::Goal>,
 }
 
@@ -1172,7 +1173,8 @@ impl Stalls {
         }
     }
 
-    /// Whether callee `at`'s last [`WINDOW`] undirected fresh calls reverted, all but a few.
+    /// Whether at least [`STALLED`] of callee `at`'s last [`WINDOW`] undirected fresh calls
+    /// reverted.
     pub(super) fn stalled(&self, at: usize) -> bool {
         self.seen.get(at) == Some(&WINDOW)
             && self
@@ -1622,8 +1624,9 @@ pub(super) fn caller(
     (sender, drawn.unwrap_or_else(|| value.min(most)))
 }
 
-/// A value of `piece`, by the Exact mix: 35% at or just inside a guard's end, where
-/// off-by-one and rounding bugs sit; 5% at a type's end; 30% a word of `words` inside it;
+/// A value of `piece`, by the Exact mix: 35% at or just inside a guard's end, or at twice a
+/// low one or half a high one, where off-by-one and rounding bugs sit; 5% at either end (40%
+/// when neither is a guard's); 30% a word of `words` inside it;
 /// 25% `own`, the value the draw replaces, clamped into it as a harness's `between` does,
 /// so a small value lands just past the bound it missed; 5% uniform. A uniform draw over a
 /// box with one open end is astronomically large (on Aave a `targetHealthFactor` of about
@@ -2254,8 +2257,8 @@ mod tests {
         assert!(huge < 400, "{huge} of 2000 astronomically large");
     }
 
-    /// A callee is stalled once nearly all of its last window of undirected calls reverted,
-    /// and stops being so once enough of them succeed.
+    /// A callee is stalled once its window of undirected calls is full and at least half of
+    /// them reverted, and stops being so once enough of them succeed.
     #[test]
     fn a_callee_stalls_when_its_own_calls_keep_reverting() {
         let mut stalls = Stalls::new(2);

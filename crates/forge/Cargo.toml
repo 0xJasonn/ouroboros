@@ -20,8 +20,8 @@ alloy-primitives = { version = "1.8.1", default-features = false, features = ["r
 clap = { version = "4.6.10", features = ["derive"] }
 dotenvy = "0.15.7"
 # Recovers a callable ABI (selectors, argument types, mutability) from a contract's bytecode for
-# a `--target` run against an unverified contract, where Etherscan has no source. Depends only on
-# the alloy 1.x already in the lockfile.
+# a `--target` run against an unverified contract, where Etherscan has no source, and for a named
+# target no artifact matches. Depends only on the alloy 1.x already in the lockfile.
 evmole = { version = "0.10.2", default-features = false }
 fixedbitset = "0.5.9"
 inferno = { version = "0.12.8", default-features = false }
@@ -51,8 +51,8 @@ solar-parse = "0.3.1"
 # in the code a deployed contract can reach, folded (`reach`). Same release as solar-parse.
 solar-sema = "0.3.1"
 thiserror = "2.0.21"
-# The `--target` run path fetches a verified ABI from Etherscan over HTTP; same client the fork
-# crate uses for JSON-RPC, already in the lockfile.
+# Fetches a verified ABI from Etherscan over HTTP, for `--target` and named fork targets; same
+# client the fork crate uses for JSON-RPC, already in the lockfile.
 ureq = "3.6.0"
 
 # jemalloc, as forge and Reth ship: the invariant search ran 19% faster than with the system

@@ -5,7 +5,7 @@ import {Cheats} from "./Cheats.sol";
 
 /// assertEq and assertNotEq on bytes, strings and arrays.
 contract DynamicAssertsTest is Cheats {
-    /// PASS: equal contents, whatever the length.
+    /// BOUNDED: equal contents, at each length tried.
     function check_bytes_equal_to_themselves(bytes memory b) public pure {
         vm.assertEq(b, b);
         vm.assertEq(string(b), string(abi.encodePacked(b)), "same text");
@@ -45,7 +45,7 @@ contract DynamicAssertsTest is Cheats {
 
 /// Equal hashes of encodings imply equal arrays, under the hash axioms.
 contract HashedArraysTest is Cheats {
-    /// PASS: the hashes of the two encodings are equal only if the arrays are.
+    /// BOUNDED: the hashes of the two encodings are equal only if the arrays are.
     /// @custom:halmos --array-lengths x={0,1},y={0,1}
     function check_equal_hashes(uint256[] memory x, uint256[] memory y) public pure {
         vm.assume(keccak256(abi.encode(x)) == keccak256(abi.encode(y)));

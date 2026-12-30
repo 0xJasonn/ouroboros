@@ -191,7 +191,6 @@ impl Rat {
         Rat::from(BigRational::from_integer(BigInt::one() << k))
     }
 
-    /// The unsigned big-endian integer in `bytes`.
     /// A nonnegative 256-bit integer, as [`Rat::from_be_bytes`] reads its bytes but without
     /// building a `BigInt` on the way: the branch checker lifts every constant and bound this
     /// way.
@@ -208,6 +207,7 @@ impl Rat {
         }
     }
 
+    /// The unsigned big-endian integer in `bytes`.
     pub fn from_be_bytes(bytes: &[u8]) -> Rat {
         Rat::from(BigRational::from_integer(BigInt::from_bytes_be(
             Sign::Plus,

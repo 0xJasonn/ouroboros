@@ -1,7 +1,7 @@
 //! The `--target <addr>` run path over an offline fork: a contract's real deployed code at an
 //! address, its ABI supplied directly (as Etherscan would return it), and the profit search
 //! run against it with no project. Only the live Etherscan fetch is left out, unit-tested in
-//! `crate::etherscan`.
+//! `ouroboros_forge::etherscan`.
 
 use super::*;
 

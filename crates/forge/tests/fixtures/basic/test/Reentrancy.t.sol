@@ -102,7 +102,7 @@ contract Attack {
     }
 }
 
-/// Funds Attack's exploit, which invariant calls can't: they carry no ether.
+/// Funds Attack's exploit from its own balance, so attack() takes no ether from its caller.
 contract AttackHandler {
     Attack internal immutable attacker;
 

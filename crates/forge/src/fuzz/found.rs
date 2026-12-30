@@ -1,6 +1,8 @@
 //! The coverage the kept calls found, by where each call came from: the fuzzer's own draws
-//! (`call`, `mutated`, `repeat`, `transplant`, a chain's `tail` property), the
-//! input domains or the symbolic worker (`worker`, `gap`). The run reports it at its end,
+//! (`call`, `mutated`, `repeat`, `transplant`, a chain's `tail` property, and
+//! `value-argument`, `value-dictionary` and `delay-dictionary` for a value or delay taken from
+//! there), `unblock`, an objective's `climb`, the input domains (`domain`) or the symbolic
+//! worker (`symbolic`, `gap`). The run reports it at its end,
 //! so a helper's share of the coverage shows beside the fuzzer's, as Echidna labels each
 //! worker's finds.
 
@@ -49,7 +51,7 @@ impl Found {
     }
 }
 
-/// `call 120 (98 paths, 20 slots); worker 3 (2 paths, 1 slot)`, the
+/// `call 120 (98 paths, 20 slots); symbolic 3 (2 paths, 1 slot)`, the
 /// sources by name; `none` when no call found anything.
 impl fmt::Display for Found {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

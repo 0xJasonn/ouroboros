@@ -1,5 +1,5 @@
-//! The runner on a forge project of our own, built with forge's defaults: each test's
-//! verdict is the one its comment in `fixtures/basic/test/Counter.t.sol` gives.
+//! The runner on forge projects of our own, those under `fixtures/`, most of them built with
+//! forge's defaults: each test's verdict is the one its comment in the fixture gives.
 //! Needs `forge` and `bitwuzla` on PATH, for the racing test `cvc5` and `yices-smt2`, and for
 //! the Solar build `solar`.
 
@@ -270,7 +270,7 @@ fn forking() -> Options {
     options
 }
 
-/// Builds into `dir`, which no other test may share.
+/// Builds into `dir`, as [`build`] does.
 fn run_fixture_with(name: &str, contract: &str, dir: &str, options: &Options) -> Vec<TestResult> {
     let index = build(name, dir);
     let artifact = index
@@ -1146,7 +1146,7 @@ fn the_block_is_forges_default_in_the_engine_and_the_replay() {
         verdict(&results, "check_gas_limit()"),
         Verdict::Pass { .. }
     ));
-    // FAIL, not REPLAY_MISMATCH: evm2's block has the same gas limit.
+    // FAIL, not MISMATCH: evm2's block has the same gas limit.
     assert_eq!(
         verdict(&results, "check_gas_limit_differs(uint256)"),
         &Verdict::Fail {
@@ -4374,8 +4374,6 @@ fn create2_deploys_at_symbolic_addresses() {
     );
 }
 
-/// Options whose solver has `workers`, and a time limit far above any fixture's queries,
-/// so that no answer depends on how busy the machine is.
 /// Aborts the test binary if the test that holds it runs past `seconds`: a waiting loop
 /// that never ends then fails the run at once instead of hanging it.
 struct Watchdog(Option<std::sync::mpsc::Sender<()>>);
@@ -4405,6 +4403,8 @@ impl Drop for Watchdog {
     }
 }
 
+/// Options whose solver has `threads` workers, and a time limit far above any fixture's queries,
+/// so that no answer depends on how busy the machine is.
 fn with_threads(threads: usize) -> Options {
     Options {
         solver: ouroboros_smt::Solver::default()

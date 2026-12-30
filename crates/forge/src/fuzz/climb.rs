@@ -49,14 +49,14 @@ pub(super) const LONGEST: usize = 200;
 /// The most calls in a block that repeats, unless it is the whole sequence.
 const BLOCK: usize = 3;
 
-/// How many blocks a climb repeats before anything else, once the sequence is tuned.
+/// How many blocks a climb repeats before it draws its moves, once the sequence is tuned.
 const REPEATS: usize = 4;
 
 /// The most times a call that reverts is mended.
 const MENDS: usize = 4;
 
 /// How many steps in a row may fail to gain before a search along one direction ends: with
-/// a quarter of the step after each, the last is 1/4096 of the first that failed.
+/// a quarter of the step after each, the last is 1/1024 of the first that failed.
 const MISSES: u32 = 6;
 
 /// The time the engine may take before it is held to half of the campaign's: a campaign of
@@ -71,8 +71,8 @@ const QUERY_TIME: Duration = Duration::from_millis(500);
 /// paths, and its conditions the queries.
 const SOLVE_REST: usize = 8;
 
-/// The first step of a search is at least this power of two smaller than the amount: the
-/// value is worth no more calls for less.
+/// The first step of a search is the amount over a power of two below this one: the value is
+/// worth no more calls for less.
 const FINEST: usize = 24;
 
 /// What a climb takes from the campaign.
@@ -312,8 +312,8 @@ pub(crate) fn ascend(
     }
 }
 
-/// A step to start a search of an amount of `word` with: a part of it, as small as
-/// `2^-finest`, large ones more often, or, of a zero, any power of two.
+/// A step to start a search of an amount of `word` with: a part of it, larger than
+/// `2^-finest`, large ones more often, or, of a zero, a power of two below `2^90`.
 pub(crate) fn first_size(rng: &mut Rng, word: U256, finest: usize) -> Size {
     if word.is_zero() {
         return Size::Units(U256::from(1u8) << rng.below(90));
@@ -323,8 +323,7 @@ pub(crate) fn first_size(rng: &mut Rng, word: U256, finest: usize) -> Size {
 }
 
 /// The amounts in range that `word` clamps to, given the words a call compared it with
-/// (`compared`) and the moduli it was reduced by (`moduli`): what forge-std's `bound` and
-/// Recon's `between` give for each pair of bounds, and `word % n`.
+/// (`compared`): what forge-std's `bound` and Recon's `between` give for each pair of bounds.
 fn unclamped(word: U256, compared: &[U256]) -> Vec<U256> {
     let one = U256::from(1u8);
     let mut out = Vec::new();
@@ -1319,7 +1318,7 @@ mod tests {
     }
 
     /// Whatever an argument is clamped to is among the words tried in its place, for
-    /// `bound`, `between` and `x % n`; a word in range has none.
+    /// `bound` and `between`; a word in range has none.
     #[test]
     fn a_clamped_argument_is_replaced_by_what_it_clamps_to() {
         let mut rng = Rng::new(1);

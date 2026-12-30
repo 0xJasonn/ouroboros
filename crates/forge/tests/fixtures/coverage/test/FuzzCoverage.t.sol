@@ -4,10 +4,10 @@ pragma solidity ^0.8.20;
 import {Ledger, Registry} from "../src/Ledger.sol";
 
 /// With `ouroboros fuzz --coverage`: `Registry.register`, which only setUp calls, is covered,
-/// as are `deposit`, the `fee` it calls and the `Book` library it
-/// calls are covered, `drain`'s
-/// check only by calls that revert, and `balance`, an external view, is outside standardized
-/// scope, as this file is. invariant_total_is_finite never fails.
+/// as are `deposit`, the `fee` it calls and the `Book` library it calls. `drain`'s check is
+/// covered only by calls that revert, and `balance`, an external view, is outside
+/// standardized scope, as this file is.
+/// invariant_total_is_finite never fails.
 contract FuzzCoverageTest {
     Ledger internal ledger;
 

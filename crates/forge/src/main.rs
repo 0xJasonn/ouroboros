@@ -25,8 +25,8 @@
 //! deep at most and 10 s a descent, each request within 2 s. It also asks, from the state of
 //! the closest call, for the inputs that take each branch side no call took.
 //! `--domains` has the engine explore a state-changing handler that takes arguments, with
-//! only its inputs symbolic, once the handler has stalled (30 of its last 32 undirected calls
-//! reverted) and is called from state its guards haven't read before; half its fresh calls
+//! only its inputs symbolic, once the handler has stalled (at least 16 of its last 32 undirected
+//! calls reverted) and is called from state its guards haven't read before; half its fresh calls
 //! then draw each argument inside the range a path of it allows, while it stays stalled. The engine runs on a helper thread, one request at a time, each within 2 s and
 //! each solver query within 1 s; the campaign holds the asked state and takes the answer at
 //! the first chain start once the answer is in, never waiting for it, so runs with
@@ -265,7 +265,8 @@
 //! Unsat answer decides; then to the external solvers with every product and quotient of
 //! two unknowns uninterpreted, where Unsat decides, as does a model the real query holds
 //! under; and only then to them on the real query. On 92 of Morpho's reachability
-//! queries the external solvers took 211.9 s on the real query alone and 8.5 s this way.
+//! queries the external solvers took 211.9 s on the real query alone, 44.5 s with the
+//! uninterpreted one first, and 8.5 s with the in-house solver before both.
 //! `--no-branch-solver` turns the in-house solver off, for branches and final queries.
 //!
 //! Up to `--solver-threads` solver processes run at once (default: one fewer than the
@@ -280,7 +281,7 @@
 //! cvc5 sits out queries with arrays, where it was far slower than Bitwuzla, and Yices
 //! those with a constant array, which Yices 2.7 can't parse. The solver that has done
 //! best on a test's queries of the same kind starts first, and the others join if it
-//! hasn't answered within a delay learned from its answer times.
+//! hasn't answered within 0.25 s, or at once on a query with such arithmetic.
 //! The first `sat` or `unsat` decides, whichever solver answers it, so a disagreement
 //! between solvers goes unseen, and a FAIL's line says that its counterexample may differ
 //! between runs. Every counterexample is replayed on the concrete interpreter, so a wrong model can't
@@ -329,7 +330,7 @@ struct Args {
     contract: Option<String>,
     match_test: Option<Regex>,
     build: bool,
-    /// `--loop` and `--solver-timeout`, when given.
+    /// The options `@custom:halmos` tags can set too, when given, and those set the same way.
     options: Overrides,
     /// `--hunt`.
     hunt: Option<Duration>,
@@ -358,10 +359,10 @@ struct Args {
     /// `--allow-chosen-preimages`.
     chosen_preimages: bool,
     /// After a leading `fuzz`, the campaign each invariant contract gets in place of the
-    /// symbolic search, with `--calls`, `--seed`, `--max-states`, `--max-tree-mb` and
-    /// `--shrink-limit`.
+    /// symbolic search, with the fuzzer's own flags but `--repro`.
     fuzz: Option<fuzz::Settings>,
-    /// Which of those flags were given, which Echidna's or Medusa's settings don't override.
+    /// Which of `--calls`, `--seed`, `--jobs`, `--timeout`, `--shrink-limit`, `--max-states`
+    /// and `--max-tree-mb` were given, which Echidna's or Medusa's settings don't override.
     fuzz_flags: BTreeSet<String>,
     /// Where `--repro` writes each fuzzer FAIL as a forge test.
     repro: Option<PathBuf>,
@@ -490,7 +491,7 @@ struct RunArgs {
     /// Longest call sequence explored [default: 2].
     #[arg(long, value_name = "N", value_parser = |value: &str| natspec_option("invariant-depth", value), help_heading = "Invariants")]
     invariant_depth: Option<Overrides>,
-    /// States kept per depth; past it the test is STUCK [default: 4096].
+    /// States a search keeps, over all depths; past it the test is STUCK [default: 4096].
     #[arg(long, value_name = "N", value_parser = |value: &str| natspec_option("invariant-max-states", value), help_heading = "Invariants")]
     invariant_max_states: Option<Overrides>,
     /// Stop at the first confirmed failure.
@@ -499,7 +500,7 @@ struct RunArgs {
     /// Take whichever failure the solvers confirm first; it may differ between runs.
     #[arg(long, help_heading = "Invariants")]
     early_exit_fastest: bool,
-    /// Search for a failure this many seconds, leaving paths out: proves nothing [default: 600].
+    /// Hunt failures S seconds a check test or invariant contract; proves nothing [default: 600].
     #[arg(long, value_name = "S", num_args = 0..=1, default_missing_value = "600", value_parser = clap::value_parser!(u64).range(1..), help_heading = "Invariants")]
     hunt: Option<u64>,
     /// Keep apart the states one call leaves that hold the same expressions.

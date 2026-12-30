@@ -1,12 +1,13 @@
 //! The concrete interpreter against revm and evm2 on the same calls (a copy of
 //! `crates/concrete/benches/fuzz_exec.rs` with an `evm2` column), plain and recording what a
-//! fuzzer records (branches, storage keys, Keccak inputs; revm through an inspector).
+//! fuzzer records (frames, branches, jumps, storage keys and writes, Keccak inputs; revm
+//! through an inspector, which records only branches, storage keys and Keccak inputs).
 //!
 //! Contracts are the symbolic interpreter's benchmark contracts (`crates/evm/benches/
-//! contracts`). Creates aren't run yet, so they are deployed on revm and its accounts copied
-//! into the world. Each benchmark runs one batch of calls from the deployed state; the
-//! throughput is the batch's instruction count (by revm), so `elem/s` reads as instructions
-//! per second. Every batch must give revm's outputs before it is timed.
+//! contracts`), deployed on revm and its accounts copied into the world. Each benchmark runs
+//! one batch of calls from the deployed state; the throughput is the batch's instruction count
+//! (by revm), so `elem/s` reads as instructions per second. Every batch must give revm's
+//! outputs before it is timed.
 
 #![allow(
     clippy::unwrap_used,
@@ -209,7 +210,8 @@ impl Inspector<Ctx> for Count {
     }
 }
 
-/// What the concrete interpreter's `Record` records, through revm's inspector.
+/// The branches, storage keys and hash inputs that the concrete interpreter's `Record` records
+/// among the rest, through revm's inspector.
 #[derive(Default)]
 struct RevmRecord {
     branches: Vec<(Address, usize, bool)>,

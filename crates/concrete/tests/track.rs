@@ -1257,8 +1257,6 @@ fn a_trace_keeps_the_operands_of_the_first_comparisons() {
     assert_eq!(kept.last(), Some(&(word(1), word(63))));
 }
 
-/// A trace keeps the comparisons of the transaction's own frame apart, up to
-/// `MAX_OWN_COMPARES`: not those of a frame it calls, before or after that call.
 /// A comparison of `a` and `b` at `pc` of `address`'s code.
 fn condition(address: Address, pc: u32, kind: Cmp, (a, b): (u64, u64)) -> Condition {
     Condition {

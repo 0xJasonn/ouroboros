@@ -5,8 +5,8 @@
 //!
 //! There are two instruction streams. `insts` is the code as it is, one instruction per
 //! EVM instruction; `fast` is it translated by [`crate::fast`], with the stack shuffles of
-//! each section resolved. The loop runs `fast`, and `insts` where a block would under- or
-//! overflow, checking every instruction.
+//! each section resolved. The loop runs `fast` once the code is translated, and `insts`,
+//! checking every instruction, until then and where a block would under- or overflow.
 //!
 //! Decoding matches `ouroboros_evm::Program`'s, so both interpreters run the same instruction
 //! stream: instruction `i` of `insts` is instruction `i` there, and each block of
@@ -513,7 +513,7 @@ impl Heights {
 }
 
 /// Whether `run` stops after `op` and may start again at the next instruction: a call (the
-/// frame resumes there), or an instruction that isn't run yet or a fork lacks.
+/// frame resumes there), or `INVALID`, an unknown byte or an instruction the fork lacks.
 pub(crate) fn leaves_run(op: Op) -> bool {
     matches!(
         op,
@@ -586,8 +586,8 @@ pub(crate) fn heights(op: Op, arg: u32) -> (usize, usize) {
     (pops, STACK_LIMIT - pushes.saturating_sub(pops))
 }
 
-/// How many items `op` pops, then pushes. Instructions that stop as unsupported pop nothing
-/// here, so they report that rather than an underflow.
+/// How many items `op` pops, then pushes. Invalid instructions pop nothing here, so
+/// they report that rather than an underflow.
 fn effect(op: Op, arg: u32) -> (usize, usize) {
     match op {
         Op::Stop
@@ -703,7 +703,8 @@ fn effect(op: Op, arg: u32) -> (usize, usize) {
 #[derive(Debug)]
 pub struct Code {
     bytes: Vec<u8>,
-    /// Read only for an account's code: never for initcode, nor for code that never runs.
+    /// Read for an account's code (`EXTCODEHASH`, coverage) and for what a stepping recorder
+    /// follows, so for most initcode and most code that never runs it isn't worked out.
     hash: OnceCell<B256>,
     fork: Hardfork,
     /// Whether the analysis translates it for the `fast` loop.
@@ -958,7 +959,7 @@ fn lower(op: &Opcode, fork: Hardfork) -> (Op, u32) {
         Opcode::TLoad => plain(Op::TLoad),
         Opcode::TStore => plain(Op::TStore),
         Opcode::MCopy => plain(Op::MCopy),
-        // Lowered by `Code::new`, which owns the constant pool.
+        // Lowered by `Analysis::build`, which owns the constant pool.
         Opcode::Push { size: _, value: _ } => plain(Op::PushWide),
         Opcode::Dup(depth) => (Op::Dup, index(depth.get())),
         Opcode::Swap(depth) => (Op::Swap, index(depth.get())),

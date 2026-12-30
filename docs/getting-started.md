@@ -258,7 +258,7 @@ fuzz: 0:00:00 every check failed: stopping
 ```
 
 `--repro DIR` writes each failure as an ordinary forge test,
-`test/repro/Repro_TokenInvariants_invariant_holders_within_supply.t.sol`, which inherits
+`test/repro/Repro_TokenInvariants_invariant_holders_within_supply.t.sol`, which deploys
 the invariant contract, makes the calls, and checks the invariant. `forge test` fails it
 the same way:
 
@@ -266,9 +266,6 @@ the same way:
 $ forge test --match-path 'test/repro/*'
 [FAIL: assertion failed: 3000000000000000000001 > 3000000000000000000000] test_invariant_holders_within_supply() (gas: 83427)
 ```
-
-The generated contract also inherits the invariant itself, so forge's own invariant fuzzer
-runs it too and reports a second failure.
 
 ## 9. Coming from halmos or `forge test --symbolic`
 

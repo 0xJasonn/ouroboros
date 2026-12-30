@@ -8,12 +8,12 @@
 //!   starts first. The others are due once it has run for [`DELAY`], or at once on a
 //!   nonlinear query: see [`delay`].
 //! - **Main** runs are the leader and Bitwuzla, which every race runs. Main runs are never
-//!   stopped before the race is decided. **Rivals** are the others: they take only idle
+//!   stopped to free a slot. **Rivals** are the others: they take only idle
 //!   slots, and a main run of a race asked for that finds none stops the newest rival,
 //!   which waits for a slot again. A rival still waiting [`ESCALATION`] after it was due
 //!   starts as a main run.
-//! - A free slot goes to a race that has started before a new one, so a race's solvers
-//!   are all running by the time its delay is up, unless main runs hold every slot.
+//! - A free slot goes to a race that has started before a new prefetched one, so a race's
+//!   solvers are all running by the time its delay is up, unless main runs hold every slot.
 //! - A speculative race, prefetched but not yet asked for, leaves one slot for main runs of
 //!   the race asked for, and its main runs stop no rival.
 //! - The first `unsat` decides, as does Bitwuzla's `sat`, and stops the other runs. A
@@ -21,10 +21,9 @@
 //!   makes the answer unknown, and `unknown` there makes the rival's model the answer.
 //!   Under `fastest`, any `sat` decides.
 //! - A rival still going [`OVERRUN`] past its own time limit, counted from when its query
-//!   was written, is stopped, and answered unknown. Bitwuzla's limit has held, and its
-//!   answer must not depend on how many threads there are, so its runs are never stopped
-//!   for this, with workers or without, unless the limit is strict
-//!   ([`crate::Solver::with_time_limit_at_most_ms`]).
+//!   was written, is stopped, and answered unknown. Bitwuzla's answer must not depend on
+//!   how many threads there are, so its runs are stopped for this only by workers under a
+//!   strict limit ([`crate::Solver::with_time_limit_at_most_ms`]).
 
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -67,7 +66,8 @@ const OVERRUN: Duration = Duration::from_secs(2);
 
 /// How the queries [`crate::Solver::check`] was asked about were found, with workers.
 /// A miss is a query nothing prefetched: with every consumer prefetching, only one asked
-/// again after its answer was taken, or after a discard.
+/// again after its answer was taken or after a discard, or the full-width text of one whose
+/// narrowed text's model failed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Lookups {
     /// Answered, or being solved, when asked for.
@@ -84,7 +84,7 @@ pub struct Activity {
     pub running: usize,
     /// Queries no solver has started on.
     pub queued: usize,
-    /// Queries decided so far.
+    /// Queries answered `sat` or `unsat` so far.
     pub decided: usize,
 }
 
@@ -162,8 +162,9 @@ enum Run {
         /// Stopped once past its time limit: it answered unknown.
         overdue: bool,
     },
-    /// Ended without deciding, after running this long: answered unknown, failed, or was
-    /// stopped once the race was decided. `note` says why, for an unknown answer.
+    /// Ended after running this long, zero if it never started: answered, failed, or was
+    /// stopped or no longer needed. `note` says why it gave no answer, if it answered
+    /// unknown or failed.
     Ended { ran: Duration, note: String },
 }
 
@@ -565,7 +566,6 @@ impl Drop for Workers {
     }
 }
 
-/// Queues a race for `query`, with the leader the scores pick.
 /// Drops one ticket of `query`'s race, and the race, stopping its runs, once no other
 /// prefetch holds it and no consumer waits on it. A race whose chained query went out
 /// releases one ticket of that too.
@@ -625,6 +625,7 @@ fn chain(queue: &mut Queue, query: &Arc<Query>) {
     }
 }
 
+/// Queues a race for `query`, with the leader the scores pick.
 fn add(queue: &mut Queue, query: &Arc<Query>, wanted: bool, then: Option<Arc<Query>>) {
     let id = queue.next_id;
     queue.next_id += 1;
@@ -1251,7 +1252,7 @@ fn settle(queue: &mut Queue, pick: &Pick, now: Instant) {
             fallback: true,
             ahead: Duration::ZERO,
         };
-        // The one race a rival wins outright: Bitwuzla gave up.
+        // A rival's `sat` that waited is credited only here: Bitwuzla gave up.
         conclude(queue, pick, Ok(decided), Some((index, took)), now);
         return;
     }

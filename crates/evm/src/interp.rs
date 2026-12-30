@@ -103,12 +103,12 @@ pub struct Config {
     pub loop_bound: Option<u32>,
     /// How many values a symbolic size that must be concrete (hashed, logged, returned or
     /// reverted, a call's output, its input where the callee isn't plain code, init code) is
-    /// split into. First, up to half of these, the value of the path's witness, or of a model the [`Host`] solves for when
-    /// the path has none; then as many of the smallest values from the path's lower bound
-    /// on it, multiples of the largest power of two up to 32 its known zero bits allow. The
-    /// path's branch checks drop the values it can't take. A witness's value past 64 KiB waits
-    /// until the smallest are used up. A path whose size is none of these ends stuck, for the
-    /// opcode's reason.
+    /// split into. First, up to half of these, the value of the path's witness, or of a model
+    /// the [`Host`] solves for when the path has none; then as many of the smallest values from
+    /// the path's lower bound on it, multiples of the largest power of two up to 32 its known
+    /// zero bits allow. The path's branch checks drop the values it can't take. A witness's
+    /// value past 64 KiB waits until the smallest are used up. A path whose size is none of
+    /// these ends stuck, for the opcode's reason.
     pub size_values: u32,
     /// How many models of a path one exploration may ask the [`Host`] for, to split a
     /// size on. Each is a full solver query, but only a guess at the value to try first:
@@ -223,7 +223,8 @@ pub enum Halt {
     StackUnderflow,
     StackOverflow,
     MemoryLimit,
-    /// `SSTORE`, `TSTORE`, a `LOG`, a `CREATE` or a call with value inside a `STATICCALL`.
+    /// `SSTORE`, `TSTORE`, a `LOG`, a create, `SELFDESTRUCT` or a call with value inside a
+    /// `STATICCALL`.
     StateChangeInStaticCall,
     /// A `RETURNDATACOPY` past the end of the return data.
     ReturnDataOutOfBounds,
@@ -267,8 +268,8 @@ pub enum StuckReason {
     ReservedAddress,
     /// Initcode that returned symbolic bytes as the code to deploy.
     SymbolicDeployedCode,
-    /// A call to a precompile whose outcome the path doesn't decide: never, as the call
-    /// splits on it first.
+    /// A call to a precompile whose outcome the engine can't compute: `modexp` before Osaka
+    /// with a length past EIP-7823's limit.
     UnsupportedCallee(Address),
     /// A cheat at Foundry's cheatcode address or halmos's svm that the engine doesn't run.
     UnsupportedCheatcode {
@@ -282,8 +283,9 @@ pub enum StuckReason {
     SymbolicCheatArgument,
     /// A call to a symbolic address that may be the test contract, on the side where it is
     /// and its selector is one of the test's own tests or setup hooks ([`Host::harness`]):
-    /// the test re-entering itself, which no deployed protocol does. The path is cut there,
-    /// as at a loop bound, and the verdict is bounded by it.
+    /// the test re-entering itself, which no deployed protocol does. A call to such a function
+    /// at the test's concrete address counts too when another contract makes it. The path is
+    /// cut there, as at a loop bound, and the verdict is bounded by it.
     HarnessReentry,
     /// A cheat argument out of the range the cheat takes, or arguments that aren't valid
     /// ABI encoding.
@@ -335,8 +337,8 @@ pub enum Outcome {
     AssertionFailed {
         pc: Pc,
     },
-    /// The transaction reverted with `FOUNDRY::ASSUME`, as a call `assumeNoRevert` assumed
-    /// away does, which rejects these inputs.
+    /// A `vm.assume` on the path fails for these inputs, or the transaction reverted with
+    /// `FOUNDRY::ASSUME`, as a call `assumeNoRevert` assumed away does, which rejects them.
     AssumedAway,
 }
 
@@ -619,7 +621,8 @@ impl State {
     }
 
     /// Bool expressions every input reaching this state satisfies: the calldata size bound
-    /// of each transaction, and the side taken at each fork.
+    /// of each transaction, the side taken at each fork, and what cheats and the runner
+    /// ([`State::assume`]) assumed.
     pub fn constraints(&self) -> &[ExprId] {
         &self.constraints
     }
@@ -641,7 +644,7 @@ impl State {
     /// fails a failed `assert` even when a caller catches it. Whether the data is a panic,
     /// one that fails, and whether this path's ending counts it, is the host's to decide.
     /// Each transaction starts with none; a state kept after one still holds its, which
-    /// comparing states ignores.
+    /// [`State::same_as`] ignores.
     pub fn nested_panics(&self) -> &[Vec<Byte>] {
         &self.nested_panics
     }
@@ -1183,9 +1186,9 @@ enum Pause {
         taken: ExprId,
         target: Word,
     },
-    /// The next instruction depends on `cond`, which the path doesn't decide: whether
-    /// memory it accesses at a symbolic offset or size stays within the limit, or whether
-    /// an account can pay the value it sends.
+    /// The next instruction depends on `cond`, which the path doesn't decide, such as whether
+    /// memory it accesses at a symbolic offset or size stays within the limit, whether an
+    /// account can pay the value it sends, or which account a symbolic address is.
     Split {
         cond: ExprId,
     },
@@ -1231,7 +1234,8 @@ enum Pause {
 }
 
 /// What the engine asks of whoever runs it: compiled contracts, for the cheats that deploy
-/// them, and their ABIs, for `createCalldata`.
+/// them, their ABIs, for `createCalldata`, the cheats it doesn't run itself, the chain it forks
+/// from, the test's own functions, and models of a path's constraints.
 pub trait Host {
     /// The creation code of `id`, a Foundry artifact name such as `"src/Token.sol:Token"`.
     fn artifact(&self, id: &str) -> Option<Vec<u8>>;
@@ -2284,7 +2288,6 @@ impl World {
         self.created = OrdSet::new();
     }
 
-    /// Makes the account at `address` exist, without code if it had none.
     /// Copies the account at `address` from `fork` into this world, if the world doesn't
     /// have it and the fork has one.
     fn load_remote(&mut self, fork: &ouroboros_fork::Fork, address: Address) -> Result<(), Exit> {
@@ -2310,6 +2313,7 @@ impl World {
         Ok(())
     }
 
+    /// Makes the account at `address` exist, without code if it had none.
     fn exist(&mut self, address: Address) {
         self.code
             .entry(address)
@@ -2373,7 +2377,8 @@ struct Call {
 /// or the initcode, whose contract `world` then holds. If the transaction can't start, the
 /// outcome it ends with instead: a creating transaction with too much initcode, or at an
 /// address already in use, fails, and one from a symbolic caller is stuck, because the
-/// address it creates is symbolic.
+/// address it creates is symbolic. One whose target `fork` can't give, or whose new contract's
+/// balance has too many writes to read, is stuck too.
 fn inputs(
     pool: &mut ExprPool,
     config: &Config,
@@ -2491,11 +2496,10 @@ fn inputs(
     (tx, call, program)
 }
 
-/// Sets a symbolic calldata size in `witness` to its maximum. The size is fresh, so this
-/// keeps the witness a model of the state's constraints, and with the calldata bound it is
-/// the only constraint the transaction starts with. At the maximum every calldata byte
-/// reads the array, so repair can change bytes to reach a branch.
-/// Gives the witness the calldata size, and says whether that changed a value it had.
+/// Sets a symbolic calldata size in `witness` to its maximum, and says whether the witness had
+/// a value for it. If it had none, it is still a model of the state's constraints, and of the
+/// bound on the size, the only constraint the transaction adds at its start. At the maximum
+/// every calldata byte reads the array, so repair can change bytes to reach a branch.
 fn starting_witness(pool: &ExprPool, tx: &TxInput, call: &Call, witness: &mut Model) -> bool {
     if let (
         To::Call {
@@ -2563,7 +2567,6 @@ fn is_gas_left(pool: &ExprPool, gas: Word) -> bool {
     }
 }
 
-/// The precompiles: calls the engine can't run.
 /// `word` as an address, if it fits in one; if not, a cheat or prank gave one that doesn't.
 fn word_address(word: U256) -> Result<Address, Exit> {
     if word >> 160 != U256::ZERO {
@@ -2576,7 +2579,6 @@ fn word_address(word: U256) -> Result<Address, Exit> {
     Ok(address)
 }
 
-/// The bytes initcode returned, or the bytes of initcode, if they are all concrete.
 /// The program a create that returned `data` deploys, whose symbolic bytes, such as
 /// immutables set from symbolic values, are push data or code it can't run. `None` if the
 /// first byte, which EIP-3541 checks, is symbolic.
@@ -2772,10 +2774,10 @@ enum Extent {
 
 /// The memory regions `op` accesses, each as the stack depth of its offset and where its
 /// size is, whether the opcode needs the sizes concrete (copies take symbolic ones), and how
-/// many stack items it takes. `None` for an opcode that doesn't touch memory, so the
-/// interpreter skips the check.
+/// many stack items it takes.
 type MemoryOperands = ([Option<(usize, Extent)>; 2], Fixed, usize);
 
+/// `None` for an opcode that doesn't touch memory, so the interpreter skips the check.
 fn memory_operands(op: &Opcode) -> Option<MemoryOperands> {
     Some(match op {
         Opcode::MLoad => ([Some((0, Extent::Bytes(32))), None], Fixed::None, 1),
@@ -3090,7 +3092,9 @@ fn merged_word(pool: &mut ExprPool, taken: ExprId, then: Word, otherwise: Word) 
 
 /// Whether a fork on `taken` whose sides leave `word` and `other` in a slot is a step of binary
 /// exponentiation: a test of one bit of an exponent, one side's word the other's scaled by
-/// constants (`(w * c) >> 128`), and fewer than [`EXPONENT_STEPS`] such steps in it already.
+/// constants (`(w * c) >> 128`), and fewer than [`EXPONENT_STEPS`] such steps in it already; or,
+/// for the first steps, both words fixed-point constants or choices among them
+/// ([`constant_leaves`]).
 /// Such a merge is admitted whatever sinks the word reaches, as TickMath's `ratio` reaches the
 /// next step's product and at last a division: the steps multiply by constants only, so the
 /// merge adds no product of unknowns, and each bit's fork would double the paths. Joins of
@@ -3392,12 +3396,12 @@ impl Group {
     }
 }
 
-/// The groups of one [`Lane`] waiting, by cost and then by when they came. Where a write at a symbolic offset
-/// may have landed splits a path into many ([`Memory::landing`]), and each starts a group of
-/// its own. The group that has cost the least runs, so one place that leads somewhere isn't
-/// left behind a path whose memory stays symbolic, which costs many times more a step. The
-/// aimed groups, which can change what the test asserts, take turns with the plain ones by
-/// what each kind has cost: half the search for them, however many the others are.
+/// The groups of one [`Lane`] waiting, by cost and then by when they came. Where a write at a
+/// symbolic offset may have landed splits a path into many ([`Memory::landing`]), and each
+/// starts a group of its own. The group that has cost the least runs, so one place that leads
+/// somewhere isn't left behind a path whose memory stays symbolic, which costs many times more a
+/// step. The aimed groups, which can change what the test asserts, take turns with the plain
+/// ones by what each kind has cost: half the search for them, however many the others are.
 ///
 /// The late ones come after every other group, but for one turn in [`LATE_SHARE`] once the
 /// others have cost [`LATE_AFTER`]: a search that never runs out of paths would otherwise
@@ -4080,8 +4084,8 @@ struct Machine {
     verified: usize,
     /// The last witness, once `witness` is gone (see `State::hint`'s field).
     hint: Option<Model>,
-    /// Whether the side the path last took awaits stage 2B: the cheap stages left it
-    /// open, and the in-house solver runs once the path comes off the parked list
+    /// Where the path last forked, if the side it took there awaits a check: the cheap stages
+    /// left it open or none has run, and the rest run once the path is taken up
     /// ([`Machine::settle`]).
     unchecked: Option<Pc>,
     /// How many times the path has split each size that must be concrete, on its witness's
@@ -4132,10 +4136,11 @@ impl Machine {
     /// used, so the entries fetched are those of the ids the run has hashed: a test names the
     /// ones in scope by reading them in `setUp`. Their values can be anything.
     ///
-    /// Where some of those flags are set, or the key is an id, returns what holds of nearly every other key, unless
-    /// the path decides it: that the read gives zero or `key` is one of the set ones. The
-    /// other side, a whitelisted contract or a pool nobody named, waits until every other path has run
-    /// ([`Next::Likely`]): the final query would guess one such address after another.
+    /// Where some of those flags are set, or the key is an id, returns what holds of nearly every
+    /// other key, unless the path decides it: that the read gives zero or `key` is one of the
+    /// set ones. The other side, a whitelisted contract or a pool nobody named, waits until every
+    /// other path has run ([`Next::Likely`]): the final query would guess one such address after
+    /// another.
     fn fetch_flags(&mut self, pool: &mut ExprPool, key: Word) -> Option<ExprId> {
         let Word::Symbolic(key) = key else {
             return None;
@@ -4460,14 +4465,14 @@ impl Machine {
     /// path the fork would have followed. A fork inside a side that the conditions of the
     /// sides it is in decide, `assumed`, follows its one way, as checked arithmetic's
     /// overflow check does in `a > b ? a - b : b - a`; any other merges the same way, at
-    /// most [`DIAMOND_DEPTH`] deep. A helper both sides call is two nodes of the graph, each returning to
-    /// its own side, so the sides still meet past it. Sides whose differing words may reach
-    /// a sink from the join fork instead ([`Flow`](crate::flow)), two different constants
-    /// as much as computed words: a constant there is often a return address or a size
-    /// that later code needs concrete, which Foundry's merge refuses every constant pair
-    /// for. Elsewhere the pair merges into an `ite`. An `ite` inside a
-    /// product or a memory offset puts both sides' terms into every query after it, and
-    /// costs more than the paths it saves.
+    /// most [`DIAMOND_DEPTH`] deep. A helper both sides call is two nodes of the graph, each
+    /// returning to its own side, so the sides still meet past it. Sides whose differing words
+    /// may reach a sink from the join fork instead ([`Flow`](crate::flow)), unless they are a
+    /// step of an exponentiation ([`exponent_step`]), two different constants as much as
+    /// computed words: a constant there is often a return address or a size that later code
+    /// needs concrete, which Foundry's merge refuses every constant pair for. Elsewhere the pair
+    /// merges into an `ite`. An `ite` inside a product or a memory offset puts both sides' terms
+    /// into every query after it, and costs more than the paths it saves.
     #[expect(
         clippy::too_many_arguments,
         reason = "the step loop's context, passed on to the sides' steps"
@@ -4503,8 +4508,8 @@ impl Machine {
         ) else {
             return false;
         };
-        // Stack-only steps change nothing else but the step count and the assumptions
-        // recorded, so the sides run on the machine itself and a failed attempt puts back
+        // Stack-only steps change nothing else but the step count, the values created and the
+        // wraps recorded, so the sides run on the machine itself and a failed attempt puts back
         // just these.
         let (index, steps, created) = (self.frame.index, self.steps, self.created.clone());
         let (stack, wraps) = (self.frame.stack.clone(), self.wraps.clone());
@@ -5636,7 +5641,8 @@ impl Machine {
         Ok(Next::Continue)
     }
 
-    /// Halts a frame inside a `STATICCALL`, where `SSTORE`, `TSTORE` and `LOG` may not run.
+    /// Halts a frame inside a `STATICCALL`, where `SSTORE`, `TSTORE`, `LOG`, creates and
+    /// `SELFDESTRUCT` may not run.
     fn writable(&self) -> Result<(), Exit> {
         if self.frame.call.is_static {
             return Err(Exit::Halt(Halt::StateChangeInStaticCall));
@@ -5759,7 +5765,7 @@ impl Machine {
     }
 
     /// `ADD`, `SUB` or `MUL` at `pc`, recording when it may wrap as `wraps` reads wrapping
-    /// ([`Access::wraps`]).
+    /// ([`Path::wraps`]).
     fn arithmetic(
         &mut self,
         pool: &mut ExprPool,
@@ -7288,8 +7294,8 @@ impl Machine {
     /// solc's loop that copies `bytes` a word at a time, before `MCOPY`, run as the one copy
     /// it is where the length is symbolic: followed as a loop, each length is a path and
     /// the loop bound cuts the longer ones. `None` if the `JUMPI` at `pc`, whose operands
-    /// are popped, isn't that loop's test before its first word, or the copy would read
-    /// what it wrote.
+    /// are popped, isn't that loop's test before its first word, the length is concrete and
+    /// within the memory limit, or the copy would read what it wrote.
     fn copy_loop(
         &mut self,
         pool: &mut ExprPool,

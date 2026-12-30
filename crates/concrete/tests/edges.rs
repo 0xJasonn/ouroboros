@@ -979,7 +979,7 @@ fn a_cheatcode_not_answered_stops_the_transaction_at_the_call() {
         (what, address),
         (Unsupported::Cheatcode(hex!("89160467")), TARGET)
     );
-    // A cheat the table holds that this interpreter doesn't run: `randomUint()`.
+    // A cheat this interpreter runs only with a path's values or in a campaign: `randomUint()`.
     let mut interp = cheating();
     let Outcome::Unsupported { what, .. } = interp.transact(&cheat_call(hex!("25124730"), &[]))
     else {
@@ -1335,7 +1335,6 @@ fn word_of(value: U256) -> Vec<u8> {
     value.to_be_bytes::<32>().to_vec()
 }
 
-/// `data` ABI-encoded as `bytes`.
 /// A byte array holding `bytes` from index 0, as the path's `createBytes` values are.
 fn byte_array(bytes: &[u8]) -> ouroboros_expr::ArrayValue {
     let mut array = ouroboros_expr::ArrayValue::constant(
@@ -1349,6 +1348,7 @@ fn byte_array(bytes: &[u8]) -> ouroboros_expr::ArrayValue {
     array
 }
 
+/// `data` ABI-encoded as `bytes`.
 fn bytes_of(data: &[u8]) -> Vec<u8> {
     let mut encoded = word_of(U256::from(32u8));
     encoded.extend(word_of(U256::from(data.len())));
@@ -1759,9 +1759,9 @@ const HOOK_HANDLER: Address = address!("0x11000000000000000000000000000000000000
 const MAPPING: Address = address!("0x1200000000000000000000000000000000000012");
 
 /// From the cheat address, a storage hook's callback: loads its slot 7 and clears it, logs
-/// its calldata with the gas it has as the topic,
-/// and reverts with it if the selector is `0x22222222`. From any other caller, a relay to
-/// the cheats, so the hooks it registers call it back.
+/// its calldata with the gas it has as the topic, and reverts with it if the selector is
+/// `0x22222222`. From any other caller, a relay to the cheats, so the hooks it registers call
+/// it back.
 fn hook_handler() -> Vec<u8> {
     let relay = relay(CHEATS);
     // CALLER PUSH20 CHEATS EQ PUSH1 callback JUMPI

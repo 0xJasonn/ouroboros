@@ -2,7 +2,8 @@
 //!
 //!     cargo run --release --example keccak_repeats -- /path/to/solsmith-corpus
 //!
-//! Runs the same workloads as `pairs`: the benchmark contracts, then every `SolSmith` program
+//! Runs the workloads of `pairs`, but 16 ERC-20 transfers for its one: the benchmark contracts,
+//! then every `SolSmith` program
 //! (all three solc modes) through setup, run and observe, under revm, and collects each
 //! `KECCAK256` input before the instruction runs. Repeats are counted within a transaction
 //! and over the whole run (what a cache kept across transactions would see).

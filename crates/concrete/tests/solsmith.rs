@@ -6,7 +6,8 @@
 //! mapping slots, events, memory arrays with bounds checks.
 //!
 //! The corpus isn't in the repository. With one in a directory, run
-//! `SOLSMITH_CORPUS=<dir> cargo nextest run -p ouroboros-concrete --run-ignored only`.
+//! `SOLSMITH_CORPUS=<dir> cargo nextest run -p ouroboros-concrete --test solsmith
+//! --run-ignored only`.
 
 #![allow(
     clippy::unwrap_used,

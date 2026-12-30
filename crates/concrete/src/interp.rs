@@ -76,7 +76,7 @@ const COPY_WORD: u64 = 3;
 const KECCAK_WORD: u64 = 6;
 const LOG_TOPIC: u64 = 375;
 const LOG_BYTE: u64 = 8;
-/// `CREATE`'s cost, and what a create transaction adds to its intrinsic gas.
+/// `CREATE`'s cost.
 const CREATE: u64 = 32_000;
 /// EIP-3860 (Shanghai): gas per word of initcode, for `CREATE`, `CREATE2` and create
 /// transactions.
@@ -656,8 +656,6 @@ fn stack_halt(op: Op, height: usize, need: usize, is_static: bool) -> Halt {
 /// The address a create that reverts as expected returns, as forge gives it.
 const EXPECTED_REVERT_ADDRESS: U256 = U256::from_limbs([1, 0, 0, 0]);
 
-/// Gives `caller` the end of a call that ran no frame of its own, with `left` gas back: its
-/// output, copied to `out` in memory, and its flag.
 /// `data` ABI-encoded as `bytes`.
 fn abi_bytes(data: &[u8]) -> Vec<u8> {
     let mut encoded = U256::from(32u8).to_be_bytes::<32>().to_vec();
@@ -667,6 +665,8 @@ fn abi_bytes(data: &[u8]) -> Vec<u8> {
     encoded
 }
 
+/// Gives `caller` the end of a call that ran no frame of its own, with `left` gas back: its
+/// output, copied to `out` in memory, and its flag.
 fn write_back(caller: &mut Frame, out: (usize, usize), end: End, left: u64) {
     let n = end.output.len().min(out.1);
     slice_mut(&mut caller.memory, (out.0, n))
@@ -1369,8 +1369,6 @@ impl<R: Recorder> Interp<'_, R> {
                 self.world.set_code_at(id, code);
                 done
             }
-            // forge 1.9 reverts a failing one with its message, `assertions_revert` being on
-            // by default.
             Cheat::GetCode => {
                 let code = self.artifact(args).ok_or_else(unsupported)?;
                 Ok((true, abi_bytes(&code)))
@@ -1405,6 +1403,8 @@ impl<R: Recorder> Interp<'_, R> {
                 });
                 done
             }
+            // forge 1.9 reverts a failing one with its message, `assertions_revert` being on
+            // by default.
             Cheat::Assert(assertion) => {
                 let (a, b) = (word(0), word(1));
                 // forge-std's `assert*` compare in the cheat, not with an opcode of the
@@ -1764,8 +1764,6 @@ impl<R: Recorder> Interp<'_, R> {
         true
     }
 
-    /// Loads `address` as forge's journal does, which warms it, without making an account
-    /// where there is none: its index, if it has one.
     /// The prank in force at `depth`: as forge's `get_prank`, the one made at the deepest
     /// depth not below it.
     fn prank_at(&self, depth: usize) -> Option<Prank> {
@@ -1835,6 +1833,8 @@ impl<R: Recorder> Interp<'_, R> {
         }
     }
 
+    /// Loads `address` as forge's journal does, which warms it, without making an account
+    /// where there is none: its index, if it has one.
     fn load_account(&mut self, address: Address) -> Option<usize> {
         let id = self.world.find(address);
         if let Some(id) = id {
@@ -1845,10 +1845,6 @@ impl<R: Recorder> Interp<'_, R> {
         id
     }
 
-    /// `cloneAccount(source, target)`, as forge 1.9 runs it: both accounts are loaded, and
-    /// `target` gets `source`'s code, balance and nonce, and its value at each slot this
-    /// transaction has loaded of it, with the slot's value in `target` until now as its
-    /// original (zero if `target` hadn't loaded it). `target`'s other slots stay.
     /// The chain ID a delegation signs: 0 for every chain.
     fn delegation_chain(&self, cross_chain: bool) -> U256 {
         if cross_chain {
@@ -1898,6 +1894,10 @@ impl<R: Recorder> Interp<'_, R> {
         Ok(())
     }
 
+    /// `cloneAccount(source, target)`, as forge 1.9 runs it: both accounts are loaded, and
+    /// `target` gets `source`'s code, balance and nonce, and its value at each slot this
+    /// transaction has loaded of it, with the slot's value in `target` until now as its
+    /// original (zero if `target` hadn't loaded it). `target`'s other slots stay.
     fn clone_account(&mut self, source: Address, target: Address) {
         let from = self.load_account(source);
         let (code, balance, nonce) = from
@@ -2797,8 +2797,9 @@ impl<R: Recorder> Interp<'_, R> {
         }
     }
 
-    /// Ends a transaction that halted with `left` gas: the refund (only after a success, and
-    /// capped by EIP-3529), the calldata floor (EIP-7623), then the sender gets back what it
+    /// Ends a transaction that halted with `left` gas: the refund (the code's only after a
+    /// success, the authorizations' always, capped at a half of the gas spent before EIP-3529
+    /// and a fifth since), the calldata floor (EIP-7623), then the sender gets back what it
     /// didn't use and the coinbase the tip, as evm2's `default_settle_gas` does.
     fn pay(&mut self, tx: &Tx, sender: usize, left: u64, success: bool, floor: u64) {
         let fork = self.config.hardfork;
@@ -3057,7 +3058,6 @@ impl<R: Recorder> Interp<'_, R> {
             // Frontier: the account stays, with no code.
             return (Halt::Return(Vec::new()), true, left);
         };
-        // Analysed here, each time: measure before caching it (step 3 of the plan).
         self.world
             .set_code_at(frame.account, Rc::new(Code::new(&code, fork)));
         (Halt::Return(code), true, left)
@@ -3233,9 +3233,6 @@ impl<R: Recorder> Interp<'_, R> {
         (halt, success, created)
     }
 
-    /// Gives `caller` the end of a create that failed before its initcode ran, `status` by
-    /// evm2's account, with `left` gas back, as forge's `create_end` judges it: 0, or address
-    /// 1 if it met an expected revert.
     /// The creation code of the artifact the string at the head of `args` names.
     fn artifact(&self, args: &[u8]) -> Option<Vec<u8>> {
         let name = std::str::from_utf8(dynamic(args, 0)).ok()?;
@@ -3316,6 +3313,9 @@ impl<R: Recorder> Interp<'_, R> {
         write_back(caller, out, end, left);
     }
 
+    /// Gives `caller` the end of a create that failed before its initcode ran, `status` by
+    /// evm2's account, with `left` gas back, as forge's `create_end` judges it: 0, or address
+    /// 1 if it met an expected revert.
     fn create_failed(
         &mut self,
         caller: &mut Frame,
@@ -3668,10 +3668,11 @@ impl<R: Recorder> Interp<'_, R> {
 
     // Kept apart from `transact`, whose state would otherwise crowd the loop's out of
     // registers: inlined, the instruction index and the code went to memory.
-    /// Runs `frame` until it halts or calls, on the code's `fast` stream. Stack heights are
-    /// checked where a section is entered; when one would under- or overflow somewhere, the
-    /// frame goes on in the `CAREFUL` copy, which runs `insts` and checks every instruction,
-    /// and so halts where evm2 does. `frame.index` is always an index into `insts`.
+    /// Runs `frame` until it halts or calls, on the code's `fast` stream, or in the
+    /// `CAREFUL` copy while the code has none. In `fast`, stack heights are checked where a
+    /// section is entered; when one would under- or overflow somewhere, the frame goes on in
+    /// the `CAREFUL` copy, which runs `insts` and checks every instruction, and so halts
+    /// where evm2 does. `frame.index` is always an index into `insts`.
     #[expect(clippy::too_many_lines, reason = "the dispatch loop")]
     #[inline(never)]
     fn run<const CAREFUL: bool>(&mut self, frame: &mut Frame) -> Exit {
@@ -4096,7 +4097,6 @@ impl<R: Recorder> Interp<'_, R> {
                 }
             };
         }
-        // A jump to `$to` that stands for `$jumps` jumps.
         // A jump to `$target`, past the part of initcode analysed first (`Code::past`): the
         // frame goes on at the target in the code analysed whole, after the accounting `jump!`
         // does. Only where `jump!` finds no target, so the loop pays nothing for it otherwise.
@@ -4115,6 +4115,7 @@ impl<R: Recorder> Interp<'_, R> {
                 }
             }};
         }
+        // A jump to `$to` that stands for `$jumps` jumps.
         macro_rules! jump {
             ($to:expr, $jumps:expr) => {
                 jump!($to, $jumps, ())

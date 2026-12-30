@@ -239,7 +239,7 @@ fn word_bytes(pool: &mut ExprPool, word: ExprId) -> Vec<ExprId> {
         .collect()
 }
 
-/// Repair alone, without stage 2B, which finds some of the same models.
+/// Without stage 2B, which finds some of the models repair does.
 const REPAIR_ONLY: Budget = Budget {
     repairs: 64,
     exact: false,
@@ -750,7 +750,7 @@ fn known_low_bits_rule_out_odd_values() {
 
 #[test]
 fn known_bools_decide_an_equality_inside_a_disjunction() {
-    // Facts don't split an Or that holds, so only evaluation sees that p == q is false.
+    // With r false the Or needs p == q, which p and not q refute.
     let mut pool = ExprPool::new();
     let p = pool.var("p", Sort::Bool).unwrap();
     let q = pool.var("q", Sort::Bool).unwrap();
@@ -1578,7 +1578,7 @@ fn stage_2b_decides_at_least_what_stage_1_does() {
     assert!(with.repaired >= without.repaired, "{without:?} {with:?}");
 }
 
-/// Stage 1 and enumeration alone.
+/// Everything but stage 2B: stage 1, enumeration and the sweep.
 const STAGE_1: Budget = Budget {
     repairs: 64,
     exact: false,
@@ -1724,9 +1724,8 @@ fn repair_sets_a_variable_read_twice_to_one_value() {
 }
 
 /// `x * 6 = target` with `x` and `y` in `(1, 2^32)`, so the product can't wrap, as a path's
-/// bounds and a condition, and a witness that satisfies the bounds. The factor is a constant
-/// because Z3 is given a product of two unknowns as an uninterpreted function, and even
-/// because repair divides by an odd one.
+/// bounds and a condition, and a witness that satisfies the bounds. The factor is even because
+/// repair divides by an odd one.
 fn sixes(pool: &mut ExprPool, target: u64) -> (Vec<ExprId>, ExprId, Model) {
     let x = pool.var("x", WORD).unwrap();
     let y = pool.var("y", WORD).unwrap();
@@ -1983,7 +1982,7 @@ fn with_a_broken_witness_stage_2b_solves_the_whole_path() {
     assert_eq!(stage2.exact_sat, 1, "{stage2:?}");
 }
 
-/// Feasible by witness repair alone, from the all-zero witness: stage 2B is off.
+/// Feasible from the all-zero witness with stage 2B off.
 fn repaired(pool: &ExprPool, path: &[ExprId], cond: ExprId) {
     match check(pool, path, &Model::new(), cond, STAGE_1) {
         Feasibility::Feasible(model) => assert!(satisfies(pool, &model, path, cond)),
@@ -2097,7 +2096,7 @@ fn a_read_at_a_hashed_small_key_is_decided_without_stage_2b() {
     assert!(matches!(result, Feasibility::Infeasible), "{result:?}");
 }
 
-/// Feasible by witness repair alone, from `witness`: stage 2B is off.
+/// Feasible from `witness` with stage 2B off.
 fn repaired_from(pool: &ExprPool, path: &[ExprId], witness: &Model, cond: ExprId) -> Model {
     match check(pool, path, witness, cond, STAGE_1) {
         Feasibility::Feasible(model) => {
@@ -2726,10 +2725,10 @@ fn a_bound_with_a_long_run_of_low_bits_is_split_on_ranges_first() {
     );
 }
 
-/// `x + 1e12 >= 8e18`, `x <= 8e18 + 1e12` and `x * x == 8e18 * 8e18`: the square has no inverse to repair
-/// through, the window is too wide to enumerate, and only `x = 8e18` in it satisfies both,
-/// a constant of the window's bounds that the witness, at the window's low end, already
-/// meets.
+/// `x + 1e12 >= 8e18`, `x <= 8e18 + 1e12` and `x * x == 8e18 * 8e18`: the square has no
+/// inverse to repair through, the window is too wide to enumerate, and only `x = 8e18` in it
+/// satisfies both, a constant of the window's bounds that the witness, at the window's low
+/// end, already meets.
 fn square_hits_a_window_constant(pool: &mut ExprPool) -> (ExprId, Vec<ExprId>, ExprId) {
     let center = U256::from(8_000_000_000_000_000_000u64);
     let width = w(1_000_000_000_000);
@@ -2764,7 +2763,7 @@ fn a_variable_set_to_a_constant_of_the_path_satisfies_what_repair_cannot() {
 
 #[test]
 fn the_sweep_bisects_to_where_a_square_crosses_its_bound() {
-    // 10^6 <= x * x <= 10^6 + 2000 holds only at x = 1000 and 1001: no constant or its
+    // 10^6 <= x * x <= 10^6 + 2000 holds, short of a wrap, only at x = 1000: no constant or its
     // neighbour, but the edge where `10^6 <= x * x` flips, between 0 and 10^6 - 1.
     let mut pool = ExprPool::new();
     let x = pool.var("x", WORD).unwrap();
@@ -2975,8 +2974,6 @@ fn bisection_splits_on_tested_bits_below_untested_ones() {
     );
 }
 
-/// `t` in `lo..hi`, `x = signextend(2, t)`, Solidity's `int24(t)`, and `sar(255, x)`, its
-/// sign as 0 or all ones.
 #[test]
 fn bisection_offers_no_value_from_a_piece_its_tested_bits_have_decided() {
     // y > 3 holds for every t: once bits 0 and 1 are fixed, a piece is still 2^18 values that
@@ -3016,6 +3013,8 @@ fn bisection_offers_nothing_when_every_value_is_ruled_out() {
     assert_eq!(bisection_candidate(&pool, &path), None);
 }
 
+/// `t` in `lo..hi`, `x = signextend(2, t)`, Solidity's `int24(t)`, and `sar(255, x)`, its
+/// sign as 0 or all ones.
 fn int24_sign(pool: &mut ExprPool, lo: u64, hi: u64) -> (ExprId, Vec<ExprId>, ExprId, ExprId) {
     let t = pool.var("t", WORD).unwrap();
     let two = pool.word(w(2));

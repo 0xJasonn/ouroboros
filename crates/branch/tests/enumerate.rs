@@ -60,8 +60,7 @@ fn no_satisfying_assignment_is_unsat() {
     assert_eq!(decide(&pool, &[query]), Some(Enumerated::Unsat));
 }
 
-/// The conjuncts hold together only at x = 3 with b true; the highest values of x come
-/// last, so the search must go through every combination of the two variables.
+/// The conjuncts hold together only at x = 3 with b true, and nowhere once `!b` joins them.
 #[test]
 fn booleans_and_bitvectors_are_enumerated_together() {
     let mut pool = ExprPool::new();

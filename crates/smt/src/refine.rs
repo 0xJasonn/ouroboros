@@ -1,10 +1,10 @@
 //! Refining a model that the replay rejected. A final query leaves Keccak-256, `vm.addr`,
-//! `vm.sign`, `ecrecover` and the other precompiles uninterpreted, so a model may give an application any value,
-//! and its counterexample then fails only under that value. Pinning each application the
-//! model got wrong to the real function's value at the model's arguments, and solving
-//! again, steers the solver to inputs that fail with the real functions. The real
-//! functions satisfy every pin, so a query that is unsat once pinned has no real
-//! counterexample either. An unknown function can have real values too, such as a fork's
+//! `vm.sign`, `ecrecover` and the other precompiles uninterpreted, so a model may give an
+//! application any value, and its counterexample then fails only under that value. Pinning
+//! each application the model got wrong to the real function's value at the model's
+//! arguments, and solving again, steers the solver to inputs that fail with the real
+//! functions. The real functions satisfy every pin, so a query that is unsat once pinned has
+//! no real counterexample either. An unknown function can have real values too, such as a fork's
 //! unfetched storage: an [`Unknown`] gives them.
 
 use alloy_primitives::U256;
@@ -81,8 +81,9 @@ pub fn held(
 /// `model` with every application of an unknown function that `unknown` knows given its
 /// real value at the arguments there, such as a fork's slot at the key the model reads.
 /// A real value can move a later read's key, so this repeats until no application is
-/// wrong, at most `rounds` times; `None` if one still is after that. With every function real where it is
-/// read, a model that satisfies `query` is a counterexample whatever the solver assumes.
+/// wrong, at most `rounds` times; `None` if one still is after that. With every function
+/// real where it is read, a model that satisfies `query` is a counterexample whatever the
+/// solver assumes.
 pub fn realized(
     pool: &mut ExprPool,
     query: ExprId,

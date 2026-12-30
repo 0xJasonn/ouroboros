@@ -25,14 +25,14 @@ pub struct Deployment<'a, 'h> {
     /// The creation code of each library, in the order forge deploys them, outside Chimera
     /// mode.
     pub libraries: &'a [Vec<u8>],
-    /// Echidna's and Medusa's environment instead of forge's: only the history contract
-    /// among the system accounts, no forge libraries, and [`Deployment::installs`].
+    /// Echidna's and Medusa's environment instead of forge's: no system accounts, no forge
+    /// libraries, and [`Deployment::installs`].
     pub chimera: bool,
     /// The block the deployment starts in.
     pub start: StartBlock,
-    /// In Chimera mode, what Echidna's `deployContracts` runs before the test contract, in
-    /// order: each address with its initcode (the runner's `chimera_installs`), which a
-    /// call from [`Deployment::deployer`] runs there.
+    /// In Chimera mode, what Echidna deploys before the test contract, in order: its
+    /// libraries, then `deployContracts`, each address with its initcode (the runner's
+    /// `chimera_installs`), which a call from [`Deployment::deployer`] runs there.
     pub installs: &'a [(Address, Vec<u8>)],
     /// Who makes [`Deployment::installs`]' calls: Echidna's `deployer`.
     pub deployer: Address,

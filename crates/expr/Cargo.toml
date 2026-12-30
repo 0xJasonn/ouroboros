@@ -8,8 +8,8 @@ publish.workspace = true
 
 [dependencies]
 alloy-primitives = { version = "1.8.1", default-features = false, features = ["asm-keccak", "keccak-cache-global"] }
-# Already in the build through indexmap and alloy-primitives; HashTable stores only IDs and hashes through the
-# pool's own arrays, which a HashMap keyed by node can't.
+# Already in the build through indexmap and alloy-primitives; HashTable stores only IDs and
+# hashes through the pool's own arrays, which a HashMap keyed by node can't.
 hashbrown = { version = "0.17.2", default-features = false }
 imbl = "7.1.0"
 # The version forge 1.8.5 signs with.

@@ -1,5 +1,6 @@
 //! Small domains: a query whose free variables have few bits between them is decided by
-//! evaluating it at every assignment, with Keccak and secp256k1 as the real functions.
+//! evaluating it at every assignment, with Keccak, secp256k1 and the precompiles as the real
+//! functions.
 //! Bit-blasting solvers can't decide such a query when its arithmetic is wide: Solady's
 //! `powWad` on a `uint8` and an `int8` is 32 multiplications and 11 signed divisions of
 //! 256-bit words, which Bitwuzla, cvc5 and Yices each left `unknown` after 60 s, where
@@ -111,7 +112,7 @@ pub(crate) fn decide_bounded(
 const CUT_VALUES: u64 = 1 << 16;
 
 /// Whether `conjuncts` can't all hold, found by enumerating their small terms: each lowest
-/// term above a variable whose `bounds` leave it at most `CUT_VALUES` values is an input,
+/// term, from a variable up, whose `bounds` leave it at most `CUT_VALUES` values is an input,
 /// tried at each of them, and each conjunct that reads a variable outside every such term is
 /// left out. Leaving conjuncts out and taking the small terms apart from each other only
 /// admits more assignments, so `true` holds for the real query, and `false` says nothing. A
@@ -273,8 +274,8 @@ fn readers_of(
     readers
 }
 
-/// The values `bounds` leave `id`, a variable's term, as `low..=high`, if at most
-/// [`CUT_VALUES`]: a Boolean variable takes two.
+/// The values `bounds` leave `id` as `low..=high`, if at most [`CUT_VALUES`]: a Boolean
+/// variable takes two, and any other Boolean term gives `None`.
 fn small(pool: &ExprPool, bounds: &mut Bounds, id: ExprId) -> Option<(u64, u64)> {
     match pool.sort(id) {
         Sort::Bool => matches!(pool.node(id), Node::Var(_)).then_some((0, 1)),

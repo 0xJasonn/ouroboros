@@ -50,17 +50,19 @@ reason in its commit.
   dynamic the free memory pointer is symbolic, so concretizing (halmos) would lose every later
   path. A copy with a symbolic size stays one chain node, expanded per read as
   `ite(dst <= i < dst + size, src[i - dst + src_off], old[i])` (Falke et al., VSTTE 2014): arrays
-  and bitvectors only, so every solver takes it. Where a size must still be bounded (KECCAK
-  input, CALL return size, CODECOPY), use a fixed bound reported as a caveat on that path, or
-  mark the path stuck. Never pad dynamic inputs to a maximum layout (hevm #1200: a false proof
-  for short inputs).
+  and bitvectors only, so every solver takes it. Where a size must be a value (KECCAK, LOG and
+  initcode sizes, CALL output), split on values for it (`Config::size_values`) and mark the path
+  with any other size stuck. Never pad dynamic inputs to a maximum layout (hevm #1200: a false
+  proof for short inputs).
 - **A load splits on where symbolic writes landed, and no side is dropped.** At a concrete offset
   that chained writes may cover, the path splits once (`Memory::landing`): every write missed; one
-  landed exactly on the word, by write and place; or neither, which keeps the exact `ite` and runs
-  after every other path. A landing pins the pointer, and `Memory::collapse` turns the chain back
-  into bytes. Each landing is a `Group` of paths, and the group that has cost the least runs, by a
-  count weighed by chain length, never by time. Any new way to pick places must leave the rest to
-  the last side, or a PASS stops being a proof.
+  landed exactly on the word, by write and place; or neither, which keeps the exact `ite` and is a
+  late group. A landing pins the pointer, and `Memory::collapse` turns the chain back into bytes.
+  Each landing is a `Group` of paths, and the group that has cost the least runs, by a count weighed
+  by chain length, never by time. Paths that made a call they don't control to a contract the test
+  reads are in groups of their own (`Kind::Aimed`), which share the search equally with the plain
+  ones. Any new way to pick places must leave the rest to the last side, or a PASS stops being a
+  proof.
 - **A likely pointer goes first, the rest last.** `Next::Likely` splits on a condition nearly every
   real input meets: an ABI offset's tail starts right after the offset's own word
   (`Machine::tail_split`), and, where writes at symbolic offsets are chained, an access ends well
@@ -101,9 +103,10 @@ reason in its commit.
   `create*` cheats make is shared the same way (`Tx::inputs`).
 - **On a fork, a flag at a symbolic key is fetched for what the path knows.** A read of a mapping
   whose one unknown key is an address or a `bytes4` seeds the chain's values for the path's
-  accounts, or the selectors the program names (`Machine::fetch_flags`), when all are 0 or 1. Every
-  other key still reads `fork_slots`, so nothing real is lost. A test names the contracts in scope
-  by touching them in `setUp` (`addr.code.length`).
+  accounts, or the selectors the program names (`Machine::fetch_flags`), when all are 0 or 1. A key
+  that is itself a hash, such as a pool's ID, is tried as the IDs the run has hashed, whatever their
+  values. Every other key still reads `fork_slots`, so nothing real is lost. A test names the
+  contracts in scope by touching them in `setUp` (`addr.code.length`).
 - **A call back into the test contract is cut.** Code under test that calls one of the test
   contract's own functions (its tests, `setUp`, `target*`) from another contract's frame ends as
   `StuckReason::HarnessReentry`: a finding there would be the harness attacking itself.
@@ -122,7 +125,12 @@ The known exceptions, each of which can change which failure is reported, its co
 the counts beside it, but never turn PASS into FAIL, since every failure is replayed:
 
 - `--hunt` (opt-in) runs rounds that wall-clock time and memory end, on several threads, and says
-  NOT_FOUND where a proof would say PASS.
+  NOT_FOUND where a proof would say PASS, BOUNDED, STUCK, REVERT_ALL or VACUOUS. A check test's
+  hunt has one round, on one thread, that only time ends.
+- A check test ends at the first failure confirmed, whichever path's query is answered first.
+  `--deterministic` judges them in search order, and implies `--solver-race-deterministic`.
+- `fuzz --domains`, `fuzz --jobs` above 1, `--optimize-time`, and the 10 s `--unchecked-wraps`
+  waits for a guard's query depend on timing too.
 - `--early-exit-fastest` (opt-in) reports whichever confirmed failure the parallel solvers finish
   first.
 - The solver race takes the first `sat` any racing solver gives, because waiting for Bitwuzla's
@@ -153,9 +161,10 @@ Accepted for a local tool; revisit if ouroboros ever runs as a service on untrus
 
 - **Check cheaply first.** A condition that folds to a constant, or that is on the path already
   (or whose negation is), needs no query.
-- **Slice, then cache.** Send only the constraints that share variables with the query,
-  transitively. Cache on a canonical form of the slice (sorted, simplified); keyed on the whole
-  path, almost nothing would match.
+- **Branch checks see a slice.** Only the constraints that share variables with the condition,
+  transitively. A final query sends the whole path. No answer is cached: a cache would need a
+  canonical form of the slice (sorted, simplified) as its key, as keyed on the whole path almost
+  nothing would match.
 - **Branch checks are in-house.** At a symbolic `JUMPI` the engine asks its own checker in place
   of halmos's 1 ms Z3 check (`ouroboros-branch`; no branch check calls Z3). It answers
   `Infeasible` (proved), `Feasible` (with a model it has evaluated) or `Inconclusive`, which means

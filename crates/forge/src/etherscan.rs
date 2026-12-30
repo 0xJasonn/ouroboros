@@ -1,5 +1,6 @@
 //! The verified ABI of a deployed contract, from Etherscan's v2 multichain API, for the
-//! `--target <addr>` run path: with it the engine makes typed per-selector calldata, as it
+//! `--target <addr>` run path and, on a fork, the contracts a test names as targets that no
+//! artifact matches: with it the engine makes typed per-selector calldata, as it
 //! does from a project's artifacts. The key comes from `ETHERSCAN_API_KEY` (the env or a
 //! `.env`), never logged; the chain id is the fork's. A contract whose source Etherscan
 //! doesn't have is an error here; recovering an ABI from the bytecode is the caller's

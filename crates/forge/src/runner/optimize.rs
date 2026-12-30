@@ -44,7 +44,7 @@ fn returns_value(function: &alloy_json_abi::Function) -> bool {
     matches!(&function.outputs[..], [output] if output.ty == "int256")
 }
 
-/// When the symbolic search started and how long it may run.
+/// When the search started, its draws included, and how long it may run.
 #[derive(Clone, Copy)]
 struct Clock {
     started: Instant,

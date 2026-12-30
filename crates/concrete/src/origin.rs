@@ -256,7 +256,7 @@ impl Origins {
             .find(|cond| cond.pc == pc && code(cond.code))
     }
 
-    /// `tag` as text, such as `not(load(0x…, hash(calldata[4], 0x2)))`.
+    /// `tag` as text, such as `not(load(0x…, hash(calldata[4], const)))`.
     pub fn describe(&self, tag: Tag) -> String {
         // Deep enough for a nested mapping's entry under a comparison.
         self.text(tag, 8)

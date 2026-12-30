@@ -1344,7 +1344,7 @@ fn a_call_after_a_reverted_transaction_is_offered_anew() {
 
 #[test]
 fn paths_share_the_inputs_they_make_and_one_paths_inputs_differ() {
-    // Two paths make the same two values, the split before them.
+    // Two paths make the same three values, the split before them.
     let mut asm = Asm(splits_around_create_calldata(0));
     asm.0.truncate(asm.0.len() - Asm::default().ret(1).len());
     for _ in 0..2 {

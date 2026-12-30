@@ -51,7 +51,7 @@ fn fork_project(
         gas_limit: U256::from(30_000_000u32),
         base_fee: U256::ZERO,
     };
-    // Returns slot `calldata[0..32]`.
+    // Returns slot `calldata[0..32]`, or with 64 bytes of calldata sets it to the rest.
     let vault = Remote {
         code: Bytes::from_static(&hex!(
             "366040146013576000355460005260206000f35b6020356000355500"

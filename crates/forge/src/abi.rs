@@ -567,10 +567,9 @@ fn chunked(pool: &mut ExprPool, bytes: &[Byte]) -> Vec<(ExprId, usize)> {
 }
 
 /// The real 4-byte selector of `function`: the one the bytecode's dispatcher checks. For a
-/// function whose ABI was recovered from bytecode (`--target` against an unverified contract,
-/// see [`crate::bytecode`]) the name is `fn@<selector>` and its canonical signature does not
-/// hash to that selector, so the selector is read back from the name. For every other
-/// function this is just [`Function::selector`].
+/// function whose ABI was recovered from bytecode (see [`crate::bytecode`]) the name is
+/// `fn@<selector>` and its canonical signature does not hash to that selector, so the selector is
+/// read back from the name. For every other function this is just [`Function::selector`].
 pub fn real_selector(function: &Function) -> [u8; 4] {
     if let Some(hex) = function.name.strip_prefix(crate::bytecode::RECOVERED)
         && let Ok(bytes) = <[u8; 4] as alloy_primitives::hex::FromHex>::from_hex(hex)

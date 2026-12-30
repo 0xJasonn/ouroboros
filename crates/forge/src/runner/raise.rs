@@ -38,8 +38,9 @@ const SIGN: U256 = U256::from_limbs([0, 0, 0, 1 << 63]);
 /// found the largest value; after each raise, for m halfway to the most not yet ruled out,
 /// so a value far above `best` takes a bisection, not a query for each step. A model raises
 /// `best` to what `replayed` says its inputs return; `unsat` lowers the bound. `Some` with why
-/// when the path's bound is left open: a query the solvers couldn't decide, a replay that
-/// returned less than its model, or the reason `stopped` gives before a query.
+/// when the path's bound is left open: return data that isn't 32 bytes, a query the solvers
+/// couldn't decide, a replay that didn't return as much as its model, or the reason `stopped`
+/// gives before a query.
 pub(super) fn raise(
     pool: &mut ExprPool,
     path: &Path,
@@ -57,8 +58,7 @@ pub(super) fn raise(
         )));
     }
     let returns = word(pool, &bytes);
-    // In the order-preserving unsigned form: the least value not yet ruled out above what
-    // is known, and the most the path may still return.
+    // The most the path may still return, in the order-preserving unsigned form.
     let mut high = U256::MAX;
     // Whether the next query is the halfway one, after a raise.
     let mut halfway = false;
@@ -146,13 +146,13 @@ pub(crate) struct Inputs {
 }
 
 /// Searches the paths of `ask`'s sequence for inputs of its unknown call that end above
-/// [`Ask::above`], each tried on `replayed`, which says what they end at. Its integer arguments and the
-/// value sent are unknown; the others stay as they are, as an address picks whose state the
-/// calls touch. The paths are followed depth first, the one the sequence runs now first, and
-/// one that reverts is dropped.
+/// [`Ask::above`], each tried on `replayed`, which says what they end at. Its integer, tuple
+/// and fixed-length array arguments and the value sent are unknown; the others stay as they
+/// are, as an address picks whose state the calls touch. The paths are followed depth first, the
+/// one the sequence runs now first, and one that reverts is dropped.
 ///
-/// Nothing is proven: the calls stay the ones they are, and paths past [`PATHS`] and the time
-/// are left out.
+/// Nothing is proven: the calls stay the ones they are, and paths past [`PATHS`],
+/// [`MACHINES`] and the time are left out.
 pub(crate) fn raise_call(
     (index, artifact, options): (&Index, &Artifact, &Options),
     ask: &Ask<'_>,

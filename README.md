@@ -88,8 +88,8 @@ limitation, is in [`crates/forge/README.md`](crates/forge/README.md).
 - **The symbolic engine as a helper.** `--symbolic-worker` asks the engine for calls that
   take branch sides no call has taken, and follows them up to 8 calls deep. `--domains`
   asks it for the argument ranges that a stalled handler's paths allow.
-- **Parallel campaigns.** One campaign per CPU, each with its own interpreter and state
-  tree, sharing the call budget and the failures.
+- **Parallel campaigns.** One campaign per CPU but one, each with its own interpreter
+  and state tree, sharing the call budget and the failures.
 - **Fits existing setups.** Chimera projects for Echidna or Medusa run as they are.
   `--corpus` writes each kept state's call sequence in Medusa's format, and `--coverage`
   writes each function's path funnel and each target's reverts.
@@ -276,6 +276,7 @@ ouroboros -vv                             # trace each counterexample's calls
 | `VACUOUS` | No input reaches the end of any path. `vm.assume` ruled them all out, so the test checked nothing. It names its limits as `REVERT_ALL` does. |
 | `ERROR` | The test couldn't run: its arguments, the deployment or `setUp` failed. |
 | `NO_FAILURE` | `fuzz` only: the fuzzer made its calls and none failed the invariant. Nothing is proven. |
+| `NOT_FOUND` | `--hunt` only: the hunt found no failure. Nothing is proven. |
 
 ## Fuzzing
 
@@ -283,8 +284,9 @@ ouroboros -vv                             # trace each counterexample's calls
 same harness. It is a snapshot fuzzer: every state worth keeping is stored in a tree as
 the change its call made, and each new call sequence starts from one of those states
 rather than from `setUp`. A state is worth keeping when its call covered something new:
-a path, a storage slot, a combination of mapping entries, or a step closer to an unseen comparison
-outcome. The run takes 50,000 calls by default, across one campaign per CPU. See
+a path, a storage slot, a combination of mapping entries, or a step closer to an unseen
+comparison outcome. The run takes 50,000 calls by default, across one campaign per CPU
+but one, or a single one with `--seed`. See
 [What makes it different](#the-snapshot-fuzzer) and the
 [manual](crates/forge/README.md#fuzzing).
 

@@ -15,7 +15,7 @@ with [Getting started](getting-started.md).
 ### Can a `FAIL` be wrong?
 
 Not in the sense of a made-up counterexample. Before a `FAIL` is printed, its inputs or
-call sequence are replayed on ouroboros's concrete interpreter, which runs evm2 (the EVM
+call sequence are replayed on ouroboros's concrete interpreter, which follows evm2 (the EVM
 forge runs) with exact gas, and the replay must fail the same way. If it doesn't, the
 verdict is `MISMATCH`: the replay ran out of gas, which the symbolic run doesn't model, or
 ouroboros has a modelling bug. A `FAIL` from `ouroboros fuzz` is
@@ -52,8 +52,9 @@ timeout, and an invariant search deciding whether a passing state is reachable. 
 turn a `PASS` into a false `FAIL`. The counterexample printed can differ between runs
 because several solvers race and the first answer wins; `--solver-race-deterministic`
 always takes Bitwuzla's. `--early-exit-fastest`, `fuzz --symbolic-worker` and
-`fuzz --domains` depend on timing by design. A `fuzz` run with a fixed `--seed` and neither
-of those repeats exactly.
+`fuzz --domains` depend on timing by design, and so does `--hunt`: it ends by the clock, so
+whether it finds a failure can differ. A `fuzz` run with a fixed `--seed` repeats exactly,
+without those two `fuzz` flags and with one campaign, which `--seed` alone gives it.
 
 ## Writing tests
 

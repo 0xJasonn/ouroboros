@@ -232,8 +232,8 @@ proptest! {
     }
 }
 
-/// `x = 2y + 1` and `x = 2z` over integers in a box: the reals allow it, so only branch and
-/// bound refutes it.
+/// `x = 2y + 1` and `x = 2z` over integers in a box: the reals allow it, so only divisibility
+/// or branch and bound refutes it.
 fn parity(limits: Limits, top: i64) -> Solver {
     let mut s = Solver::new(limits);
     let (x, y, z) = (s.new_var(true), s.new_var(true), s.new_var(true));
@@ -337,8 +337,8 @@ fn word_sized_bounds_and_sums_stay_exact() {
     };
     assert!(&values[x] + &values[y] > max);
     assert!(values[x] >= Rat::pow2(255));
-    // And both above 2^256 − 1 together is impossible with one more bound: y ≤ 2^255 − 1 and
-    // x ≤ 2^255 force x + y ≤ 2^256 − 1.
+    // A sum above 2^256 − 1 is impossible with two more bounds: y ≤ 2^255 − 1 and x ≤ 2^255
+    // force x + y ≤ 2^256 − 1.
     let y_small = s.atom(&Constraint {
         terms: vec![(y, Rat::ONE)],
         rel: Rel::Lt,

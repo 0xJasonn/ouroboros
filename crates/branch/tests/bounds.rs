@@ -163,7 +163,6 @@ fn build_term(pool: &mut ExprPool, vars: &[ExprId], (var, op, k): (usize, u8, u6
     }
 }
 
-/// A comparison between two of three 4-bit variables or a constant, maybe negated.
 /// A comparison (`Ult`, `Slt` or `Eq`) of two sides, each a constant or a term of a variable,
 /// that holds or is negated.
 type Comparison = (

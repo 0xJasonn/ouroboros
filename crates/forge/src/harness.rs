@@ -63,8 +63,8 @@ pub(crate) fn chimera_objectives<'a>(
         .collect()
 }
 
-/// A Chimera tester's target functions: its own functions but for `setup`, those with a
-/// prefix the settings exclude, those their function filter leaves out and, unless they say
+/// A Chimera tester's target functions: its own functions but for `setup` and `IS_TEST`, those with
+/// a prefix the settings exclude, those their function filter leaves out and, unless they say
 /// otherwise, view and pure ones, as Echidna and Medusa call them in assertion mode. Its
 /// `invariant_` and `property_` functions are targets too, as Recon writes them: assertions
 /// the fuzzer calls between other calls, not checks after every call.

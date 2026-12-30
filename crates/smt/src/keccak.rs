@@ -22,9 +22,10 @@
 //! model could put the new account where the engine saw an empty one.
 //!
 //! Constants that are hashes of inputs the pool never saw, such as literals solc folded
-//! from slots of 256 and above or EIP-1967 and EIP-7201 slots, get no axioms; the pool
-//! knows the hashes of the slot numbers below 256. A symbolic hash may equal one, which can
-//! give a mismatch but never a false PASS.
+//! from slots of 256 and above or EIP-7201 roots, get no axioms; the pool knows the hashes
+//! of the slot numbers below 256, those behind the usual proxies' slots, EIP-1967's among
+//! them, and the folded slots `ouroboros_expr::slot_inputs` finds. A symbolic hash may equal
+//! another, which can give a mismatch but never a false PASS.
 
 use std::collections::BTreeSet;
 

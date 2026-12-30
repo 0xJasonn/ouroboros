@@ -1,8 +1,7 @@
-//! The options halmos reads from `@custom:halmos` tags, for one contract or test: the
-//! loop bound, which panic codes fail a test, the solver's time limit and the lengths
-//! of dynamic arguments. A function's
-//! tags override its contract's. Options for features the runner doesn't have are
-//! ignored.
+//! The options `@custom:halmos` tags set for one contract or test: halmos's, such as the
+//! loop bound, which panic codes fail a test, the solver's time limit and the lengths of
+//! dynamic arguments, and the runner's own ([`Overrides`]). A function's tags override its
+//! contract's. Options for features the runner doesn't have are ignored.
 //!
 //! Also forge's inline `forge-config:` lines, of which only `isolate` and
 //! `symbolic.array_lengths` change what the runner does; the other `symbolic.*` settings
@@ -72,7 +71,8 @@ impl Dataflow {
     }
 }
 
-/// What a contract's or a function's tags set; `None` leaves an option as it was.
+/// What a contract's or a function's tags, or the command line, set; `None` leaves an option as it
+/// was.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Overrides {
     pub loop_bound: Option<Option<u32>>,
@@ -146,10 +146,9 @@ pub struct Overrides {
 }
 
 impl Overrides {
-    /// Parses tag text such as `--loop 3 --panic-error-codes 0x01,0x11`. Each option we
-    /// read takes a value, given as the next word or after `=`. Options we don't read are
-    /// skipped, with their value if they have one: some of halmos's, like `--early-exit`,
-    /// are flags.
+    /// Parses tag text such as `--loop 3 --panic-error-codes 0x01,0x11`. An option's value is
+    /// the next word or comes after `=`; flags like `--early-exit` take none. Options we don't
+    /// read are skipped, with their value if they have one.
     pub fn parse(text: &str) -> Result<Self, String> {
         Self::parse_reporting(text).map(|(overrides, _)| overrides)
     }

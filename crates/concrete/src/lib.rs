@@ -127,9 +127,9 @@ pub struct Config {
     pub hardfork: Hardfork,
     /// The most code a create may deploy (EIP-170); initcode may be twice as long (EIP-3860).
     pub code_size_limit: usize,
-    /// Answers calls to hevm's cheatcode address that Recon harnesses make (see
-    /// `Interp::cheat`); without it, or for any other cheatcode, a call there is
-    /// [`Unsupported::Cheatcode`].
+    /// Answers calls to forge's cheatcode address and halmos's svm address (see
+    /// `Interp::cheat`); without it, or for a cheat the interpreter doesn't run, a call there
+    /// is [`Unsupported::Cheatcode`] or [`Unsupported::Svm`].
     pub cheatcodes: bool,
     /// Whether Osaka's cap of 2^24 gas per transaction (EIP-7825) applies. forge's tests
     /// run without it.
@@ -253,8 +253,8 @@ pub(crate) fn selector(input: &[u8]) -> [u8; 4] {
     selector
 }
 
-/// How a transaction ended. Only [`Outcome::Halted`] changes the world, and then only when
-/// the halt is a success.
+/// How a transaction ended. Only [`Outcome::Halted`] changes the world; a halt that isn't a
+/// success keeps the gas payment and the sender's nonce, and undoes what the code did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Halted(Halt),
@@ -472,7 +472,7 @@ pub struct Write {
     pub new: U256,
 }
 
-/// Records everything, in order.
+/// Records everything but comparisons and the operands of `MOD`s and `DIV`s, in order.
 #[derive(Clone, Debug, Default)]
 pub struct Record {
     pub storage: Vec<(Address, U256, bool)>,

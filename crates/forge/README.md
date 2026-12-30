@@ -149,7 +149,7 @@ function check_withdraw_never_exceeds_balance(address user, uint256 amount) exte
     the background, judged once answered, so a hard query holds up no other path. A path
     with eight wraps or fewer left asks about each alone, as one query over all of them
     can be what times out. As with any failure, the replay must return having wrapped
-    there, or the verdict is a `REPLAY MISMATCH`.
+    there, or the verdict is `MISMATCH`.
 
   Other reverts only end the path, checked-arithmetic panics too unless their code is named.
   Vyper's checked arithmetic (0.3.10) reverts with no data, so no code makes it fail.
@@ -202,8 +202,9 @@ function check_withdraw_never_exceeds_balance(address user, uint256 amount) exte
 
 Invariants use forge's harness:
 
-- `targetContract`, `targetSelector`, `targetSender`, `targetInterface`, `targetArtifact`
-  and their `exclude*` forms;
+- `targetContract`, `targetSelector`, `targetSender` and their `exclude*` forms
+  (`targetInterface`, `targetArtifact`, `targetArtifactSelector` and `excludeArtifact` aren't
+  supported: a test contract that uses one is an `ERROR`);
 - `setUp()` runs once.
 
 The search is breadth-first. From each kept state it explores one symbolic call of every
@@ -212,10 +213,10 @@ target, with symbolic arguments and sender, and checks the invariant on each new
 | Setting | Default | Effect |
 | --- | --- | --- |
 | `--invariant-depth N` | 2 (halmos's) | Longest call sequence explored. A pass at the limit is `BOUNDED (… only sequences of up to N calls)`. |
-| `--invariant-max-states N` | 4096 | States kept per depth. Past it the test is `STUCK`. |
+| `--invariant-max-states N` | 4096 | States the search keeps, over all depths. Past it the test is `STUCK`. |
 | `--early-exit` | off | Stop at the first confirmed failure. The last depth's count is marked partial. |
 | `--early-exit-fastest` | off | Take whichever failure the solvers confirm first, as halmos does. Which one may differ between runs. |
-| `--hunt [S]` | off | Search for a failure for this many seconds (600 without a number) instead of a proof. See below. |
+| `--hunt [S]` | off | Search for a failure instead of a proof, for this many seconds (600 without a number) for each `check_` test and for each contract's invariants together. See below. |
 | `--no-merge-siblings` | merged | By default, states one call leaves that hold the same expressions are merged into one state whose condition is the disjunction. This keeps them apart. |
 | `--concrete-first` | off | Experimental. Extend the most concrete state first, instead of a whole depth at a time. Reaches the same states. |
 | `--dataflow value,novelty,distance,raw` | off | Experimental. Choose the next state by what its call did (moved a token balance, took a new branch side, came closer to a comparison, wrote widely read storage). |
@@ -229,7 +230,13 @@ run at once, and the first failure confirmed by a replay ends them all. A hunt o
 paths, so one part with endless paths can't keep it from the others. The lengths of a
 dynamic argument are searched one after another in the same time, though, so endless paths
 at one length do keep it from the next. A hunt proves
-nothing: without a failure the verdict is `NOT_FOUND`.
+nothing: where a proof would say `PASS`, `BOUNDED`, `STUCK`, `REVERT_ALL` or `VACUOUS`, it
+says `NOT_FOUND`, names what it left out, and exits 0. `UNKNOWN`, `MISMATCH` and `ERROR`
+stay as they are, but for an `UNKNOWN` because the time ran out.
+
+Invariant rounds run on half the CPUs, at most four, and share half the machine's memory. A
+`check_` test's hunt runs on one thread and has no memory limit. `optimize…` tests,
+`rounding…` tests and `fuzz` ignore the flag.
 
 **Senders.** Without `targetSender`, calls come from the default senders `0x10000`,
 `0x20000` and `0x30000`, the test contract, and the addresses `setUp` labelled. The
@@ -343,7 +350,7 @@ How a campaign works:
 | `--unblock P` | 20 | Percent of the calls spent getting reverted calls past what stops them. 0 turns it off. |
 | `--repro DIR` | off | Write each failure as a forge test in `DIR`, and run it with `forge test`. |
 | `--symbolic-worker` | off | A depth-first symbolic descent beside the campaign. It asks the engine for calls that take branch sides no kept call took, then runs them first. For an objective it also asks for amounts that raise it. |
-| `--domains` | off | When a handler has stalled (30 of its last 32 undirected calls reverted), the engine explores it from the current state, and half its fresh calls then draw arguments from the ranges a path allows. |
+| `--domains` | off | When a handler has stalled (16 of its last 32 undirected calls reverted), the engine explores it from the current state, and half its fresh calls then draw arguments from the ranges a path allows. |
 | `--domains-branch-only` | off | `--domains` without the SMT solver: only the in-house branch checker. |
 
 An invariant fails on an assertion, as in the invariant search: one that reverts with a
@@ -358,8 +365,8 @@ warning names the function, how many of its calls stopped, and the cheatcode.
 
 A failure is reported only once a replay from a fresh deployment fails the same way. In
 Chimera mode, the settings file's `testLimit`, `shrinkLimit` and `seed` stand in for flags
-not given. With `--symbolic-worker` or `--domains`, a run doesn't repeat exactly from its
-seed.
+not given. With `--symbolic-worker`, `--domains` or `--jobs` above 1, a run doesn't repeat
+exactly from its seed.
 
 A `--repro` file's test creates the test contract in its own place, so the contract has the
 address, bytecode, deployer and first block it had in the run, and calls its `setUp()`. Where
@@ -455,12 +462,15 @@ Most branch decisions never reach an external solver:
 
 Final queries, the ones that decide a verdict, follow these steps:
 
-1. The in-house solver is asked first; only an `unsat` answer decides.
+1. The path's own witness, enumeration and XOR elimination are tried first. Then the
+   in-house solver, where the query has products or quotients of unknowns; only its `unsat`
+   decides.
 2. Then the external solvers get the query with each product and quotient of two unknowns
    uninterpreted. `unsat` decides, and so does a model that the real query also holds
    under.
 3. Only then do they get the real query.
-4. If the external solvers haven't answered within a second, two Z3 jobs join them: see
+4. If the external solvers haven't answered within a second, two Z3 jobs join them, one of
+   them after 0.1 s on a query with products or quotients of unknowns: see
    [Nonlinear arithmetic and Z3](#nonlinear-arithmetic-and-z3).
 
 The external solvers race each other. Bitwuzla always takes part; `--solver-race`
@@ -468,7 +478,7 @@ The external solvers race each other. Bitwuzla always takes part; `--solver-race
 
 - cvc5 sits out queries with arrays, and Yices those with constant arrays.
 - The solver that has done best on a test's similar queries starts first, and the others
-  join after a delay learned from its answer times.
+  join after 0.25 s, or at once on a query with products or quotients of unknowns.
 - The first `sat` or `unsat` decides. A rival that can't run is left out with a warning.
 
 Every `FAIL` is replayed concretely, so a wrong model can't give a false `FAIL`. With
@@ -497,7 +507,7 @@ ouroboros tries four things, and each keeps `unsat` sound for the real query:
    the query with every product, quotient and remainder of two unknowns replaced by an
    uninterpreted function. Its `unsat` holds for the real query, and a model counts only
    if the real query holds under it. On 92 of Morpho's nonlinear reachability queries,
-   this cut the race from 211.9 s to 44.5 s.
+   this cut the race from 211.9 s to 44.5 s, and the in-house solver before it to 8.5 s.
 3. **A race of three Z3 configurations** ([`crates/branch/src/nia.rs`](../branch/src/nia.rs)).
    Z3 is linked into the binary as a library. The query's integer translation, with every
    product exact, goes to three racers at once, each in its own thread and Z3 context:
@@ -519,7 +529,8 @@ ouroboros tries four things, and each keeps `unsat` sound for the real query:
    bits, where Bitwuzla and cvc5 can't prove one step in two minutes, nor Z3 the whole
    chain at once. Only `unsat` counts here.
 
-The two Z3 jobs start once the external solvers have run for a second without an answer,
+The cut proofs start once the external solvers have run for a second without an answer, and
+the race after 0.1 s on a query with products or quotients of unknowns (a second on others),
 and the first decisive answer stops the rest. They run on Z3's work budget (`rlimit`)
 with fixed seeds rather than its wall-clock limits, so whether a check answers doesn't
 depend on how busy the machine is. Z3 spends work it doesn't count on many products, so
@@ -585,14 +596,14 @@ It covers forge's `Vm`, halmos's `svm`, and Kontrol's `kevm` symbolic helpers.
 
 | Area | Cheatcodes |
 | --- | --- |
-| Inputs | `assume`, `assumeNoRevert`, `createUint`, `createInt`, `createBytes`, `createBytes4`, `createBytes32`, `createString`, `createBool`, `createAddress`, `createCalldata`, `random*`, `enableSymbolicStorage`, `setArbitraryStorage`, `symbolicStorage` |
+| Inputs | `assume`, `assumeNoRevert`, `createUint`, `createInt`, `createBytes`, `createBytes4`, `createBytes32`, `createString`, `createBool`, `createAddress`, `createCalldata`, `random*`, `unixTime`, `enableSymbolicStorage`, `setArbitraryStorage`, `symbolicStorage` |
 | Accounts and storage | `deal`, `etch`, `store`, `load`, `copyStorage`, `cloneAccount`, `setNonce`, `setNonceUnsafe`, `resetNonce`, `getNonce`, `getCode`, `deployCode`, `label`, `computeCreateAddress`, `computeCreate2Address` |
 | Callers | `prank`, `startPrank`, `stopPrank`, `readCallers`, `isIsolateMode` |
-| Block | `warp`, `roll`, `fee`, `chainId`, `coinbase`, `difficulty`, `prevrandao`, `setBlockhash`, `blobhashes`, `getBlobhashes`, `getBlockNumber`, `getBlockTimestamp` |
+| Block | `warp`, `roll`, `fee`, `chainId`, `coinbase`, `difficulty`, `prevrandao`, `setBlockhash`, `blobhashes`, `getBlobhashes`, `getBlockNumber`, `getBlockTimestamp`, `accessList`, `noAccessList` |
 | Expectations | `expectRevert`, `expectPartialRevert`, `expectEmit`, `expectCall`, `expectCreate`, `expectCreate2`, `expectDelegateCall` |
 | Mocks | `mockCall`, `mockCalls`, `mockCallRevert`, `mockFunction`, `clearMockedCalls` |
 | Recording | `record`, `accesses`, `stopRecord`, `recordLogs`, `getRecordedLogs`, `getRecordedLogsJson`, `registerSloadHook`, `registerSstoreHook`, `registerMappingSstoreHook` |
-| Snapshots | `snapshotState`, `revertToState`, `revertToStateAndDelete`, `deleteStateSnapshot(s)`, and the older `snapshot`/`revertTo` names |
+| Snapshots | `snapshotStorage`, `snapshotState`, `revertToState`, `revertToStateAndDelete`, `deleteStateSnapshot(s)`, and the older `snapshot`/`revertTo` names |
 | Keys | `addr`, `sign`, `signCompact`, `attachDelegation` |
 | Assertions | forge-std and `vm.assert*`, including `assertApproxEqAbs` and `assertApproxEqAbsDecimal` |
 | Re-entry | `svm.executeFromHere` (ouroboros's own) |
@@ -634,10 +645,10 @@ assumption, and nothing checks it.
 | Gas | Not modelled. There is no out-of-gas halt, and `GAS` / `gasleft()` gives a fresh symbolic value each time it runs. A call that names how much gas its callee gets runs the callee as if that were enough, and the test is `BOUNDED` (call gas). A precompile given a named amount of gas can still run out. The replay counts gas exactly, so a counterexample that runs out of gas there is a `MISMATCH`, not a `FAIL`. |
 | Non-terminating code | `--step-limit` (500 million instructions per path per transaction) ends it, and the test is `STUCK`. |
 | Loops | Unrolled `--loop` times (default 2). Inputs that need more iterations are left out, and the test is `BOUNDED` with the loop's pc. |
-| Paths and states | Past `--width` paths in one transaction, or `--invariant-max-states` states at one depth, the rest is unexplored and the test is `STUCK`. |
+| Paths and states | Past `--width` paths in one transaction, or `--invariant-max-states` states in one invariant search, the rest is unexplored and the test is `STUCK`. |
 | Invariant depth | Sequences up to `--invariant-depth` calls (default 2). A pass is `BOUNDED` at that depth. |
-| Jumps | A `JUMP`/`JUMPI` whose destination is symbolic is `STUCK`. |
-| Memory | Symbolic offsets and sizes are encoded, never fixed to one value, so code that allocates dynamic memory keeps all its paths. Each frame's memory is capped at about 23.7 MB, where forge's gas would run out; past it the frame halts. `KECCAK256`, `LOG`, a call's input or output, and `CREATE`'s initcode need a concrete size; a symbolic one is `STUCK`. |
+| Jumps | A symbolic destination is split over every `JUMPDEST` it may be, and any other value is an invalid jump. It is `STUCK` only in initcode whose instructions depend on symbolic bytes. |
+| Memory | Symbolic offsets and sizes are encoded, never fixed to one value, so code that allocates dynamic memory keeps all its paths. Each frame's memory is capped at about 23.7 MB, where forge's gas would run out; past it the frame halts. `KECCAK256`, `LOG`, a call's output, `CREATE`'s initcode, and the input of a cheat or precompile need a concrete size. A symbolic one is split over values its path allows, up to 16 from models and up to 32 of the smallest; a path with any other size is `STUCK`. |
 | Storage | Exact. Concrete slots are a map; writes at symbolic keys form a chain that every read checks. A read at a symbolic key over initial storage is compared with each slot that holds a value, up to 4,096 slots; past that it is `STUCK`. |
 | Hashes | Keccak-256, SHA-256 and RIPEMD-160 of symbolic input are uninterpreted functions. Assumed: a hash of symbolic input equals a constant only if the run saw an input of that length hash to it, or the code names it; otherwise the test is `BOUNDED` (preimage). `--allow-chosen-preimages` lets the solver pick preimages instead. |
 | Signatures | `vm.addr`, `vm.sign` and `ecrecover` are uninterpreted, with exact ranges, rejection rules and high-`s` twins. Assumed: distinct private keys have distinct addresses; a signature's `r` fixes its key and digest; no signature recovers to the zero address; and none recovers to an address that signed nothing in the run, which makes the test `BOUNDED` (signatures) if a query relied on it. The replay uses real secp256k1. |
@@ -651,7 +662,7 @@ assumption, and nothing checks it.
 | `assert` before solc 0.8.0 | It compiles to `INVALID`, which counts as a revert (as in halmos), so it never fails a test. |
 | Fork mode | Storage is fetched on demand. A fetch that fails makes the path `STUCK`. In an invariant search, states that only storage the fork doesn't hold could reach are dropped, and the test is `BOUNDED` (fork storage). |
 | Solver time | A final query past `--solver-timeout` gives `UNKNOWN`, never `PASS`. Near the limit, which tests get `UNKNOWN` depends on the machine's load. |
-| Run-to-run differences | Verdicts are reproducible with these exceptions. With racing solvers, and with check tests ending at the first failure confirmed, the counterexample printed can differ between runs (`--deterministic` fixes both). The invariant search asks the time-limited solvers whether a passing state is reachable, so on a loaded machine `PASS` vs `BOUNDED`, or hitting the state cap, can change. `--early-exit-fastest` and `fuzz --symbolic-worker`/`--domains` depend on timing by design. None of these can turn a `PASS` into a false `FAIL`. |
+| Run-to-run differences | Verdicts are reproducible with these exceptions. A `--hunt` ends by the clock, so whether it finds a failure, and which, can differ. With racing solvers, and with check tests ending at the first failure confirmed, the counterexample printed can differ between runs (`--deterministic` fixes these two). The invariant search asks the time-limited solvers whether a passing state is reachable, so on a loaded machine `PASS` vs `BOUNDED`, or hitting the state cap, can change. `--early-exit-fastest` and `fuzz --symbolic-worker`/`--domains` depend on timing by design. None of these can turn a `PASS` into a false `FAIL`. |
 
 ## Troubleshooting
 

@@ -178,7 +178,7 @@ fn account(
     ours
 }
 
-/// The RLP of a list of logs, as the receipt's logs hash covers it.
+/// The Keccak hash of a list of logs' RLP: the receipt's logs hash.
 fn logs_hash(logs: &[ouroboros_concrete::Log]) -> B256 {
     let logs: Vec<alloy_primitives::Log> = logs
         .iter()

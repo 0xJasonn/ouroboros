@@ -3,11 +3,13 @@
 //! [`check`] answers `Infeasible` only with a proof, `Feasible` only with a model it has
 //! evaluated, and `Inconclusive` otherwise, which means the engine explores that side.
 //! Stage 1 needs no solver: constant folding, equality and congruence closure, ranges and
-//! known bits, and repairing the path's witness. A query whose variables have few values
-//! left within its bounds is then decided by evaluating it at each ([`enumerate`]). Stage 2
-//! (stage 2B in [`Stage2`] and the corpus), for a side still `Inconclusive`, asks the
-//! in-house solver on the integer lifting of [`lift`] ([`Budget::exact`]): Unsat drops the side, a model that holds becomes its
-//! witness, and anything else leaves the side `Inconclusive`. No branch check calls Z3.
+//! known bits, repairing the path's witness, and splitting one term's range into pieces. A
+//! query whose variables have few values left within its bounds is then decided by evaluating
+//! it at each ([`enumerate`]). Stage 2 (stage 2B in [`Stage2`] and the corpus), for a side
+//! still `Inconclusive`, asks the in-house solver on the integer lifting of [`lift`]
+//! ([`Budget::exact`]): Unsat drops the side, and a model that holds becomes its witness. A
+//! side nothing decided is swept last for a model at its constants ([`Budget::sweeps`]), and
+//! stays `Inconclusive` without one. No branch check calls Z3.
 //! In stage 1, after the closure and before repair, [`xor`] eliminates the slice's XOR
 //! relations: a checked contradiction drops the side, and a model that holds on the whole
 //! path becomes its witness.
@@ -633,7 +635,7 @@ fn exact(
     }
 }
 
-/// Unsigned upper bounds on terms wherever a path's constraints hold, from their ranges
+/// Unsigned bounds on terms wherever a path's constraints hold, from their ranges
 /// and known bits.
 ///
 /// ```
@@ -996,8 +998,8 @@ fn consistent(pool: &ExprPool, knowledge: Option<&Knowledge>) -> bool {
     knowledge.is_some_and(|knowledge| forward(pool, knowledge).is_some())
 }
 
-/// Each node's abstract value from its children's and the facts, with the node at position
-/// `narrow.0` also within `narrow.1`; `None` if some node can take no value.
+/// Each node's abstract value from its children's and the facts; `None` if some node can take
+/// no value.
 fn forward(pool: &ExprPool, knowledge: &Knowledge) -> Option<Vec<AbsValue>> {
     let ids = knowledge.nodes();
     let positions = Positions::new(pool, ids);
@@ -1108,7 +1110,7 @@ enum Bisection {
 }
 
 /// A value for one term at which stage 1 can't rule `conjuncts` out, when bisection gets
-/// down to one: the term most tested bit by bit, at the first such value from below. A hint
+/// down to one: the term most tested bit by bit, at the first such value the search meets. A hint
 /// for a solver, not a model: pinning the term to it may leave a query the solver finds
 /// easy where the facts alone allowed too many values, but the pinned query may be unsat.
 pub fn bisection_candidate(pool: &ExprPool, conjuncts: &[ExprId]) -> Option<(ExprId, U256)> {

@@ -893,7 +893,7 @@ impl Flow {
 /// words the sides left.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Sinks {
-    /// Those that reach any sink.
+    /// Those that reach a sink whatever the other slots hold.
     pub(crate) any: Slots,
     /// Those that reach an operation the engine takes symbolically, whose other operands
     /// aren't all constant on the stack the sides left: a merged word there would make
@@ -1452,11 +1452,11 @@ impl State {
 
     /// Whether the sides of a branch, entering places `sides`, may merge at place `join`,
     /// and if so the slots that may reach a sink from it: the places between are at most
-    /// [`REGION`], with no loop; they leave the same number of words; and no slot the sides
-    /// may leave different, two different constants included, reaches a sink from the
-    /// join, over its nodes, unless a side computes it: then the last part of the answer
-    /// says so, and only a branch testing one bit merges there, as an exponent step may.
-    /// The engine then runs both sides ahead only where a merge can pay.
+    /// [`REGION`], with no loop, and they leave the same number of words. The last part of
+    /// the answer is whether a slot a side computes reaches a sink from the join, over its
+    /// nodes: only a branch testing one bit merges there, as an exponent step may. The
+    /// engine then runs both sides ahead only where a merge can pay. A slot the sides only
+    /// moved or pushed is left to it, two different constants included.
     fn mergeable(
         &self,
         places: &[Place],
@@ -1575,7 +1575,7 @@ impl State {
 mod tests {
     use super::*;
 
-    /// The slots below the top `height` that may reach a sink from instruction `at`, the
+    /// The slots among the top `height` that may reach a sink from instruction `at`, the
     /// first of its block, where no slot is known to hold a constant, with `addresses` as the
     /// words from the top down and zeros below them; `None` past the caps.
     fn sinks(code: &[u8], at: usize, addresses: &[u64], height: usize) -> Option<Vec<usize>> {
@@ -1632,7 +1632,7 @@ mod tests {
         Some(program.instrs()[join.index].pc.get())
     }
 
-    /// `PUSH1 8 JUMPI`, then `fell` and a jump to the join, then `JUMPDEST` and `jumped`
+    /// `PUSH1 jump JUMPI`, then `fell` and a jump to the join, then `JUMPDEST` and `jumped`
     /// falling into the join, `JUMPDEST` and `after`.
     fn diamond(fell: &[u8], jumped: &[u8], after: &[u8]) -> (Vec<u8>, usize) {
         let jump = u8::try_from(3 + fell.len() + 3).unwrap();

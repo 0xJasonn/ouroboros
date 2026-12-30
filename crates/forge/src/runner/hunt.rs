@@ -13,16 +13,17 @@
 //!   one chance in six, however many functions there are. Only the step gone on from is asked
 //!   about, as most paths of a long call are ones no input reaches;
 //! - the long ones, a fifth, search the first call for as long as an attack inside one
-//!   transaction may take, then every state it left briefly: Climber's takes the vault in one
-//!   call, after 107,000 steps, and what the vault holds in a second, after a few hundred. One
-//!   runs at a time, beside at least two workers on the other series;
+//!   transaction may take, then up to 64 of the states it left, briefly: Climber's takes the
+//!   vault in one call, after 107,000 steps, and what the vault holds in a second, after a few
+//!   hundred. One runs at a time, beside at least two workers on the other series, and with fewer
+//!   than three workers none does, which leaves its part to the others;
 //! - the deep ones, a fifth, try every short sequence they have room for, one call deeper each
 //!   and with twice the work, so nobody has to know how many calls a bug takes.
 //!
 //! Each round but the long ones also has its own time, or a single one whose queries are all hard
 //! would take the others' share before it can be weighed against them. It doubles with the series'
-//! rounds, but for the growing ones, which are samples: many orders of short calls find more than a few of
-//! long ones.
+//! rounds, but for the growing ones, where it doubles every eighth, as they are samples: many
+//! orders of short calls find more than a few of long ones.
 //!
 //! Workers, each on a thread with expressions and solvers of its own, take rounds from one
 //! schedule ([`Hunt`]) and count the steps they follow together, so two growing rounds at once go
@@ -69,11 +70,11 @@ const LONG_MEMORY: u64 = 2;
 /// from half their time or all of it.
 const LONG_WORKERS: usize = 3;
 
-/// How many states a depth extends in a series' first round. Each round after extends twice
+/// How many states a depth extends in the first heavy or deep round. Each round after extends twice
 /// as many, and starts choosing from others than the last.
 const FIRST_STATES: usize = 8;
 
-/// How long a series' first round may take.
+/// How long the first heavy or deep round may take.
 const FIRST_TIME: Duration = Duration::from_secs(15);
 
 /// How many growing rounds do the same work, each in another order, before it doubles.
@@ -139,7 +140,7 @@ impl Offered {
 /// What a round of a hunt may do.
 #[derive(Clone, Debug)]
 pub struct Round {
-    /// When it ends, checked between paths: at the hunt's end at the latest.
+    /// When it ends, checked each time a path is taken up: at the hunt's end at the latest.
     ends: Instant,
     /// When the hunt does.
     deadline: Instant,
@@ -591,7 +592,8 @@ fn seriousness(verdict: &Verdict) -> u8 {
     }
 }
 
-/// What a hunt says where a proof would say PASS, BOUNDED or STUCK.
+/// What a hunt says where a proof would say PASS, BOUNDED, STUCK, REVERT_ALL or VACUOUS, or
+/// UNKNOWN because the time was up.
 pub(super) fn not_found(verdict: Verdict, rounds: u32) -> Verdict {
     let left = match &verdict {
         Verdict::Pass { .. } => String::from("it left nothing out that it knows of"),

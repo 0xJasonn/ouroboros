@@ -668,8 +668,8 @@ fn bitwuzla(pool: &mut ExprPool, conjuncts: &[ExprId]) -> Verdict {
         .unwrap()
 }
 
-/// Relations over 256-bit words, half of them with constants taken from a hidden
-/// solution, so both verdicts are common; one relation then gets a different constant.
+/// Relations over 256-bit words and a hidden solution for the test to take their constants
+/// from; in some systems one relation gets a different constant, so both verdicts are common.
 fn wide_system() -> impl Strategy<Value = (usize, Vec<Rel>, Vec<[u64; 4]>, Option<usize>)> {
     (2usize..=6).prop_flat_map(|vars| {
         (

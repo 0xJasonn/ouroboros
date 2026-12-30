@@ -60,6 +60,9 @@ enum Undo {
     Upper(Var, Option<Bound>),
 }
 
+/// A variable's bound and the tag that asserted it, if it has one.
+pub type Asserted<'a> = Option<(&'a Delta, Tag)>;
+
 /// A bound that one row implies for one of its variables from the bounds of the others,
 /// rounded to an integer: `var ≤ value` when `upper`, else `var ≥ value`.
 ///
@@ -67,9 +70,6 @@ enum Undo {
 /// the negation of the new bound: together they are infeasible over the reals, since the
 /// rounding only moved the new bound past the real one, so the implication is certified by
 /// the same check as any conflict.
-/// A variable's bound and the tag that asserted it, if it has one.
-pub type Asserted<'a> = Option<(&'a Delta, Tag)>;
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Implied {
     pub var: Var,
@@ -82,7 +82,7 @@ pub struct Implied {
 /// The general simplex of Dutertre and de Moura (CAV 2006), as in Yices: rows define slack
 /// variables, bounds are asserted and retracted on a stack, and `check` repairs the assignment
 /// by pivoting. It picks the entering variable as Yices and Z3 do, and falls back to Bland's
-/// rule, which guarantees termination, once leaving variables start to repeat.
+/// rule, which guarantees termination, once leaving variables have repeated 1000 times.
 ///
 /// Retracting bounds keeps the tableau and the assignment: both stay valid for the weaker bounds,
 /// so a later `check` starts from where the last one ended.
@@ -381,8 +381,8 @@ impl Simplex {
     /// Bounds the rows imply for their variables (bound propagation with integer rounding, as
     /// Yices strengthens bounds before branching), in row order. Only rows whose variables are
     /// all `integer`, with exact bounds, count. A bound is kept only when it at least halves the
-    /// variable's range, fixes it, or bounds a side that had no bound, so propagation can't
-    /// creep by one unit at a time across a 256-bit range.
+    /// variable's range, fixes it, bounds a side that had no bound, or tightens the variable's
+    /// only bound, so propagation can't creep by one unit at a time across a 256-bit range.
     pub fn implied(&mut self, integer: impl Fn(Var) -> bool) -> Vec<Implied> {
         let minus_one = -&Rat::ONE;
         let mut found = Vec::new();
@@ -564,11 +564,6 @@ impl Simplex {
         None
     }
 
-    /// Among `candidates`, the non-basic variables that can repair a violated row, sorted: the one
-    /// whose column holds the fewest bounded basic variables (plus one if it is bounded itself),
-    /// then the one in the fewest rows, then the smallest. This is the entering rule of Yices and
-    /// Z3: each bounded variable the pivot moves may leave its bounds and need a repair of its
-    /// own, and every row holding the entering variable is rewritten by the pivot.
     /// The tag of the bound that keeps non-basic `x`, with coefficient `a` in a row whose basic
     /// variable must rise (`below`) or fall, from moving the way that would help, when `x` sits
     /// on it. Raising the basic variable needs `x` up when `a > 0` and down when `a < 0`;
@@ -586,6 +581,11 @@ impl Simplex {
             .map(|b| b.tag)
     }
 
+    /// Among `candidates`, the non-basic variables that can repair a violated row, sorted: the one
+    /// whose column holds the fewest bounded basic variables (plus one if it is bounded itself),
+    /// then the one in the fewest rows, then the smallest. This is the entering rule of Yices and
+    /// Z3: each bounded variable the pivot moves may leave its bounds and need a repair of its
+    /// own, and every row holding the entering variable is rewritten by the pivot.
     fn entering(&self, candidates: &[Var]) -> Option<Var> {
         let [first, rest @ ..] = candidates else {
             return None;

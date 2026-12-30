@@ -289,8 +289,8 @@ fn starts(log: &Path) -> usize {
 fn a_query_asked_for_with_a_slot_free_stops_no_rival() {
     // Alpha's Bitwuzla and rival take two of four slots; beta's Bitwuzla takes a third. A
     // stopped rival would start again once beta's slot freed. Beta's rival gets the fourth:
-    // with three slots, a Bitwuzla slowed past the race delay and `ESCALATION` by load left
-    // that rival a main run, which stops alpha's rival, as it should.
+    // with three slots, a Bitwuzla slowed past `ESCALATION` by load left that rival a main
+    // run, which stops alpha's rival, as it should.
     let started = fresh("free-slot-started");
     let bitwuzla = fake(
         "free-slot-bitwuzla",
@@ -354,8 +354,8 @@ fn a_query_asked_for_stops_a_rival_of_another_one_asked_for() {
 
 #[test]
 fn a_race_that_ends_leaves_the_others_rivals_due() {
-    // Slow's Bitwuzla holds for 8 s, and its rival decides once it starts after the 250 ms
-    // delay. Quick, asked for 50 ms in, is decided at once, before that rival is due.
+    // Slow's Bitwuzla holds for 8 s, and its rival decides once it starts: at once, as a
+    // product of unknowns has no race delay. Quick, asked for 50 ms in, is decided at once.
     let bitwuzla = fake(
         "ends-others-bitwuzla",
         &format!(
@@ -486,10 +486,10 @@ fn where_bitwuzla_won_eight_races_a_rival_with_no_slot_still_escalates() {
 
 #[test]
 fn a_freed_slot_goes_to_a_started_races_rival_before_a_new_race() {
-    // Three slots, all Bitwuzla: alpha, asked for, and beta and gamma, prefetched; delta
-    // waits for a slot. Alpha's rival is due but finds none. Beta's Bitwuzla answers after
-    // 0.6 s, and its slot goes to alpha's rival, which decides at once, rather than to
-    // delta's Bitwuzla, which would hold it for 30 s.
+    // Three slots. On a product of unknowns a rival is due as soon as the leader has
+    // started, so the slot free after alpha's Bitwuzla goes to alpha's rival, which decides
+    // at once, rather than to the Bitwuzla of beta, gamma or delta, the last two of which
+    // would hold it for 30 s.
     let bitwuzla = fake(
         "freed-bitwuzla",
         &format!(
@@ -640,7 +640,7 @@ fn a_rivals_sat_frees_the_other_rivals_slots_before_bitwuzla_answers() {
     let checked = solver.check_by(&pool, &script).unwrap();
     assert!(matches!(checked.verdict, Verdict::Sat(_)), "{checked:?}");
     assert_eq!(checked.by, SolverKind::Bitwuzla);
-    // About 17 ticks if Yices ran until Bitwuzla answered.
+    // About 20 ticks a race if Yices ran until Bitwuzla answered.
     let ticked = starts(&ticks);
     assert!(ticked <= 8, "{ticked} ticks");
 }
@@ -740,7 +740,7 @@ fn once_the_leader_gives_up_the_others_start_at_once() {
     let start = Instant::now();
     let checked = solver.check_by(&pool, &script).unwrap();
     assert_eq!(checked.by, SolverKind::Cvc5);
-    // Not after the 250 ms race delay.
+    // Not after the 250 ms race delay, though a product of unknowns has none anyway.
     assert!(
         start.elapsed() < Duration::from_millis(200),
         "{:?}",
@@ -783,7 +783,8 @@ fn a_rival_that_wins_where_bitwuzla_gave_up_leads_next_time() {
 #[test]
 fn a_rival_leaders_sat_starts_bitwuzla_at_once() {
     // cvc5 wins `train` and leads. Its sat at once on `delta` needs Bitwuzla's model, so
-    // Bitwuzla starts then rather than once the delay is up.
+    // Bitwuzla starts then at the latest: `delta` is a product of unknowns, with no race
+    // delay to wait out.
     let started = fresh("rival-sat-started");
     let bitwuzla = fake(
         "rival-sat-bitwuzla",
@@ -836,7 +837,7 @@ fn a_rival_that_could_not_start_is_left_out_of_later_races() {
         solver.check_by(&pool, &first).unwrap().by,
         SolverKind::Bitwuzla
     );
-    // There now, it would start once the delay is up and Bitwuzla still at work.
+    // There now, it would start at once, with Bitwuzla still at work.
     write_executable(
         &rival,
         &format!(

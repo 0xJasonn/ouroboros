@@ -49,8 +49,8 @@ struct Spelling {
     swapped: bool,
 }
 
-/// `coefficient * atom`, a coefficient above `2^255` written as a subtraction by `negate`'s
-/// caller.
+/// `coefficient * atom`. [`sum`], its caller, negates a coefficient from `2^255` up and subtracts
+/// the term.
 fn term(pool: &mut ExprPool, atom: ExprId, coefficient: U256, swapped: bool) -> ExprId {
     if coefficient == U256::from(1u8) {
         return atom;

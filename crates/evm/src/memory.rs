@@ -1,8 +1,9 @@
 //! Memory as a plain byte vector, with an overlay of symbolic bytes at concrete offsets.
 //! While nothing symbolic is stored the overlay is empty, and forking a path clones the
-//! vector and an empty map. Once an access has a symbolic offset or size, every later
+//! vector and an empty map. From the first write with a symbolic offset or size, every
 //! write goes in a chain over the vector and overlay, which then stay as they are, and a
-//! read becomes an expression over the chain.
+//! read becomes an expression over the chain. Once the path fixes where the chain's oldest
+//! writes went, they become bytes again.
 
 use std::rc::Rc;
 
@@ -221,7 +222,7 @@ pub(crate) struct Memory {
     bytes: Vec<u8>,
     /// The bytes that are symbolic, by offset. Their entries in `bytes` are stale.
     symbolic: OrdMap<usize, ExprId>,
-    /// Writes since the first access with a symbolic offset or size, oldest first.
+    /// Writes from the first with a symbolic offset or size on, oldest first.
     chain: Vector<Write>,
     /// For each write in the chain, the bytes it covers if its offset and size are
     /// concrete.
@@ -350,7 +351,8 @@ impl Memory {
     /// The word at `offset`, which an expansion must already cover. At an offset with a
     /// few values this is a choice between whole words, which the branch checker decides
     /// as it does any other `ite`, where bytes chosen one at a time would each need it.
-    /// At any other symbolic offset it is one walk of the chain for the whole word.
+    /// At any other symbolic offset, and at a concrete one a symbolic write may touch, it is
+    /// one walk of the chain for the whole word.
     pub(crate) fn read_word(
         &mut self,
         pool: &mut ExprPool,
@@ -1025,7 +1027,7 @@ impl Memory {
         byte
     }
 
-    /// The word at the symbolic `offset`, in one walk of the chain from the newest write
+    /// The word at `offset`, in one walk of the chain from the newest write
     /// where a read of 32 bytes would walk it 32 times. A write the path keeps clear of
     /// the word is passed; one it places exactly over the word ends the walk; any other
     /// becomes one word-level merge over what lies below it. Only a copy that may cover

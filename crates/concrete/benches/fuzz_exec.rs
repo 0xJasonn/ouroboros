@@ -3,10 +3,10 @@
 //! through an inspector, which records every jump).
 //!
 //! Contracts are the symbolic interpreter's benchmark contracts (`crates/evm/benches/
-//! contracts`). Creates aren't run yet, so they are deployed on revm and its accounts copied
-//! into the world. Each benchmark runs one batch of calls from the deployed state; the
-//! throughput is the batch's instruction count (by revm), so `elem/s` reads as instructions
-//! per second. Every batch must give revm's outputs before it is timed.
+//! contracts`), deployed on revm and its accounts copied into the world. Each
+//! benchmark runs one batch of calls from the deployed state; the throughput is the batch's
+//! instruction count (by revm), so `elem/s` reads as instructions per second. Every batch must
+//! give revm's outputs before it is timed.
 
 #![allow(
     clippy::unwrap_used,
@@ -205,7 +205,8 @@ impl Inspector<Ctx> for Count {
     }
 }
 
-/// What the concrete interpreter's `Record` records, through revm's inspector.
+/// What the concrete interpreter's `Record` records, through revm's inspector, but for where
+/// each write ran and the value before it.
 #[derive(Default)]
 struct RevmRecord {
     trace: Vec<Event>,

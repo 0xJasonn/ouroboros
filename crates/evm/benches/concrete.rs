@@ -1,8 +1,8 @@
 //! The interpreter on concrete transactions, against revm on the same bytecode.
 //!
 //! Every input is concrete, so this times the concrete fast path alone: no expressions are
-//! built and no solver runs. It is the executor a concolic fuzzer would run its inputs on,
-//! so revm's time is the target. Contracts are `benches/contracts/Bench.sol`, built with
+//! built and no solver runs. A concolic fuzzer could run its inputs on it (ouroboros's fuzzer
+//! runs `ouroboros_concrete` instead), so revm's time is the target. Contracts are `benches/contracts/Bench.sol`, built with
 //! `solc 0.8.29 --optimize`; the loops follow the `interp` workloads of Foundry's evm2
 //! benchmark (an unchecked arithmetic loop, and Keccak over rewritten memory).
 //!

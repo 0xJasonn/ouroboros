@@ -280,9 +280,10 @@ pub fn in_block_hash_window(current: U256, number: U256) -> bool {
 }
 
 /// `BLOCKHASH(number)` in block `current`: zero unless `number` is one of the 256 blocks
-/// before it (as hevm does). Within them, a concrete number gets [`known_block_hash`], and a
-/// symbolic one `blockhash(number)`, a function nothing interprets: any hash at all, so a
-/// counterexample that relies on one fails to replay rather than passing for real.
+/// before it (as hevm does). Within them, a concrete number in a concrete block gets
+/// [`known_block_hash`], and otherwise the hash is `blockhash(number)`, a function nothing
+/// interprets: any hash at all, so a counterexample that relies on one fails to replay
+/// rather than passing for real.
 pub(crate) fn block_hash(pool: &mut ExprPool, current: Word, number: Word) -> Word {
     if let (Word::Concrete(current), Word::Concrete(number)) = (current, number) {
         if in_block_hash_window(current, number) {

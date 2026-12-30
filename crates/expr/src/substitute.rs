@@ -15,9 +15,9 @@ impl ExprPool {
     /// Every expression reachable from `roots` with each variable in `vars` replaced by its
     /// image, rebuilt through the folding constructors: the map from each reachable
     /// expression with a variable of `vars` below it to its image. Any other expression is
-    /// its own image and may be missing from the map. Variables not in `vars` stay. Children have smaller IDs
-    /// than their parents, so one pass in ascending ID order rebuilds each node after its
-    /// children, without recursion.
+    /// its own image and may be missing from the map. Variables not in `vars` stay. Children
+    /// have smaller IDs than their parents, so one pass in ascending ID order rebuilds each
+    /// node after its children, without recursion.
     ///
     /// ```
     /// use alloy_primitives::U256;

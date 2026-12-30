@@ -1,6 +1,6 @@
 //! What stage 1 knows about a term without solving: an unsigned range plus known bits for
 //! bitvectors, and three-valued truth for Bools. Every operation over-approximates, so a
-//! `False` or an empty range is a proof, and anything else proves nothing.
+//! decided truth or an empty range is a proof, and `Unknown` proves nothing.
 
 use alloy_primitives::{I256, U256};
 use ouroboros_expr::{BinOp, Width};
@@ -689,7 +689,7 @@ mod tests {
         assert_eq!((field.lo, field.hi), (w(0x1e), w(0x20)));
     }
 
-    /// The two places a range would be wrong if it ignored wrapping or truncation.
+    /// Places where a range would be wrong if it ignored wrapping or truncation.
     #[test]
     fn wrapping_and_truncation_drop_the_range() {
         let word = Width::WORD;
@@ -752,7 +752,7 @@ mod tests {
         ]
     }
 
-    /// A quarter of samples are exact, so constant shifts and masks get exercised.
+    /// At least half the samples are exact, so constant shifts and masks get exercised.
     fn sample() -> impl Strategy<Value = Sample> {
         let spread = || prop_oneof![1 => Just(U256::ZERO), 3 => word()];
         (word(), spread(), spread(), word(), any::<bool>()).prop_map(

@@ -45,7 +45,7 @@ use crate::flow::Join;
 use crate::hardfork::Hardfork;
 use crate::memory::{self, Byte, Landing, MemSize, Memory, OverLimit, ReturnData, Source};
 use crate::opcode::Opcode;
-use crate::program::{Instr, Pc, Program};
+use crate::program::{Instr, NonceUses, Pc, Program};
 use crate::quotient;
 use crate::storage::{SlotLimit, Storage};
 use crate::trail::Trail;
@@ -2177,20 +2177,29 @@ impl World {
     /// The nonces that can change what code does. Only a create, as its sender's, and some
     /// cheats (`cheat::nonce_use`) read a nonce's value, so an account's counts if its own code can
     /// create, or can delegate where any code can create, as a proxy's. Every account's counts
-    /// if some code can both prank and create, which picks any account as the sender, or can
-    /// call one of those cheats. An `EXTCODEHASH` reads whether an account without code has a
+    /// if some code can both prank and create, itself or by delegating, which picks any account
+    /// as the sender, or can call one of those cheats. An EIP-7702 account's code is the one it
+    /// delegates to. Code that isn't in the world yet, as what `deployCode` will deploy, isn't
+    /// seen: two states that only it can tell apart count as one. An `EXTCODEHASH` reads whether an account without code has a
     /// nonce at all, and so does a create at its address, which fails if it has one: where some
     /// code can do either, such an account's counts as 1.
     fn usable_nonces(&self) -> OrdMap<Address, u64> {
-        let uses = |program: &Program| program.nonce_uses(cheat::nonce_use);
+        let uses = |program: &Program| match cheats::delegated_to(program.code()) {
+            Some(implementation) => (self.code.get(&implementation))
+                .map_or(NonceUses::ALL, |program| {
+                    program.nonce_uses(cheat::nonce_use)
+                }),
+            None => program.nonce_uses(cheat::nonce_use),
+        };
+        let any_creates = self.code.values().any(|program| uses(program).creates);
         let any_sender = self.code.values().any(|program| {
             let uses = uses(program);
-            (uses.creates && uses.pranks) || uses.reads
+            let creates = uses.creates || (uses.delegates && any_creates);
+            (creates && uses.pranks) || uses.reads
         });
         if any_sender {
             return self.nonces.clone();
         }
-        let any_creates = self.code.values().any(|program| uses(program).creates);
         let any_hashes = self.code.values().any(|program| uses(program).hashes);
         let any_sees = any_creates || any_hashes;
         self.nonces

@@ -248,6 +248,52 @@ fn a_delegating_accounts_nonce_counts_where_code_can_create() {
     assert!(!same(CREATES, &metadata));
 }
 
+/// Every account's nonce counts where code can prank and have a create run in its own account,
+/// or can call a cheat that reads a nonce, however its selector is pushed.
+#[test]
+fn any_accounts_nonce_counts_where_code_can_pick_it() {
+    const SOMEONE: Address = address!("0x00000000000000000000000000000000000000dd");
+    const DELEGATED: Address = address!("0x00000000000000000000000000000000000000ee");
+    // PUSH0 PUSH0 PUSH0 CREATE STOP
+    const CREATES: &[u8] = &[0x5f, 0x5f, 0x5f, 0xf0, 0x00];
+    // PUSH4 prank(address,bool), DELEGATECALL
+    const PRANKS: &[u8] = &[0x63, 0xa7, 0xf8, 0xbf, 0x5c];
+    const PRANKS_AND_DELEGATES: &[u8] = &[0x63, 0xa7, 0xf8, 0xbf, 0x5c, 0xf4];
+    let pushed = |selector: [u8; 4], last: u8| {
+        let mut code = vec![0x7f];
+        code.extend(selector);
+        code.extend([0; 27]);
+        code.push(last);
+        code
+    };
+    let same = |account: Address, target: &[u8], other: &[u8]| {
+        let mut pool = ExprPool::new();
+        let mut before = start(&mut pool, target);
+        before.set_code(DELEGATED, other);
+        let [first, second] = [1, 2].map(|nonce| {
+            let mut state = before.clone();
+            state.set_nonce(account, nonce);
+            state.identity(&mut pool, true).unwrap()
+        });
+        first.same_as(&second)
+    };
+    assert!(!same(SOMEONE, PRANKS_AND_DELEGATES, CREATES));
+    assert!(
+        same(SOMEONE, PRANKS_AND_DELEGATES, GUARD),
+        "no code can create"
+    );
+    assert!(same(SOMEONE, PRANKS, CREATES), "what pranks can't delegate");
+    // setNonce(address,uint64), then a word that only starts with it, then transfer's selector.
+    assert!(!same(SOMEONE, &pushed([0xf8, 0xe1, 0x8b, 0x57], 0), GUARD));
+    assert!(same(SOMEONE, &pushed([0xf8, 0xe1, 0x8b, 0x57], 1), GUARD));
+    assert!(same(SOMEONE, &pushed([0xa9, 0x05, 0x9c, 0xbb], 0), GUARD));
+    // An EIP-7702 account runs its implementation's code: TARGET's, or one that isn't there.
+    let delegation = |to: Address| [&[0xef, 0x01, 0x00], to.as_slice()].concat();
+    assert!(!same(DELEGATED, CREATES, &delegation(TARGET)));
+    assert!(same(DELEGATED, GUARD, &delegation(TARGET)));
+    assert!(!same(DELEGATED, GUARD, &delegation(SOMEONE)));
+}
+
 /// An `EXTCODEHASH`, or a create there, tells an account without code that has a nonce from one
 /// that has none, but not one nonce from another.
 #[test]

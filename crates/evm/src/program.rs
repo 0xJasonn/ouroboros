@@ -82,7 +82,7 @@ pub fn without_metadata(code: &[u8]) -> &[u8] {
 
 impl NonceUses {
     /// Code that isn't known may do all of it.
-    const ALL: Self = Self {
+    pub(crate) const ALL: Self = Self {
         creates: true,
         pranks: true,
         delegates: true,
@@ -206,6 +206,13 @@ impl Program {
                         NonceUses::ALL
                     } else {
                         cheat(u32::try_from(value).unwrap_or(0).to_be_bytes())
+                    }
+                } else if let Opcode::Push { size: 32, value } = instr.op {
+                    // `abi.encodeWithSignature` has its selector at the top of a whole word.
+                    let word: [u8; 32] = value.to_be_bytes();
+                    match word {
+                        [a, b, c, d, rest @ ..] if rest == [0; 28] => cheat([a, b, c, d]),
+                        _ => NonceUses::default(),
                     }
                 } else {
                     NonceUses::default()

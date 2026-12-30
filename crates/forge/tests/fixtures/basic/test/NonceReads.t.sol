@@ -4,6 +4,7 @@ pragma solidity ^0.8.20;
 /// The cheats these tests use, declared here as the shared `Vm` in `Cheats.sol` lacks `setNonce`.
 interface NonceVm {
     function setNonce(address account, uint64 newNonce) external;
+    function setNonceUnsafe(address account, uint64 newNonce) external;
     function etch(address target, bytes calldata newRuntimeBytecode) external;
     function computeCreateAddress(address deployer, uint256 nonce) external pure returns (address);
     function deal(address account, uint256 newBalance) external;
@@ -20,7 +21,7 @@ contract Factory {
 }
 
 /// `a` and `b` leave states that differ in the nonce of `who` alone, and `c` breaks the
-/// invariant only after `b`.
+/// invariant only after `b`. `setNonceUnsafe` reads no nonce, so only what `isHigh` does may.
 abstract contract NonceHandler {
     bool public called;
     bool public broken;
@@ -28,17 +29,17 @@ abstract contract NonceHandler {
 
     constructor() {
         vm.deal(who, 1 ether);
-        vm.setNonce(who, 1);
+        vm.setNonceUnsafe(who, 1);
     }
 
     function a() external {
         called = true;
-        vm.setNonce(who, 2);
+        vm.setNonceUnsafe(who, 2);
     }
 
     function b() external {
         called = true;
-        vm.setNonce(who, 5);
+        vm.setNonceUnsafe(who, 5);
     }
 
     function c() external {
@@ -55,6 +56,14 @@ contract SetNonceReads is NonceHandler {
         } catch {
             return true;
         }
+    }
+}
+
+/// `encodeWithSignature` pushes the selector at the top of a whole word.
+contract EncodedSetNonceReads is NonceHandler {
+    function isHigh() internal override returns (bool) {
+        (bool set,) = address(vm).call(abi.encodeWithSignature("setNonce(address,uint64)", who, uint64(3)));
+        return !set;
     }
 }
 
@@ -84,6 +93,12 @@ abstract contract NonceReads {
 contract InvSetNonceReadsTest is NonceReads {
     function setUp() public {
         handler = new SetNonceReads();
+    }
+}
+
+contract InvEncodedSetNonceReadsTest is NonceReads {
+    function setUp() public {
+        handler = new EncodedSetNonceReads();
     }
 }
 

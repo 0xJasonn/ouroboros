@@ -7309,6 +7309,7 @@ fn a_nonce_a_cheat_reads_tells_states_apart() {
         assert!(calls.iter().any(|call| call.contains(".b()")), "{calls:?}");
     };
     after_b(&run_fixture("basic", "InvSetNonceReadsTest"));
+    after_b(&run_fixture("basic", "InvEncodedSetNonceReadsTest"));
     after_b(&run_fixture("basic", "InvEtchedCodeCreatesTest"));
     // The evm2 replay has no `signDelegation`.
     let index = build("cheats", "delegation_nonce");

@@ -60,14 +60,14 @@ fn entry(account: Address) -> U256 {
     U256::from_be_bytes(keccak256(input).0)
 }
 
-/// A fork with the vault, its slots 0 (7), 1 (9) and 2 (0), and the whale; slot 3 isn't on
-/// it, so fetching it fails.
+/// A fork with the vault, its slots 0 (7), 1 (9) and 2 (0), the whale, and the gate; the
+/// vault's slot 3 and the gate's whitelist aren't on it, so fetching them fails.
 fn fork() -> Arc<Fork> {
     fork_with(None)
 }
 
-/// [`fork`] with the gate too, whose whitelist holds `listed` for the vault and 0 for the
-/// other accounts.
+/// [`fork`] with, if `listed` is given, the gate's whitelist, which holds it for the vault
+/// and 0 for the local contract and the gate.
 fn fork_with(listed: Option<u8>) -> Arc<Fork> {
     let block = BlockEnv {
         chain_id: 1,

@@ -1,5 +1,5 @@
-//! The runner on a forge project of our own, built with forge's defaults: each test's
-//! verdict is the one its comment in `fixtures/basic/test/Counter.t.sol` gives.
+//! The runner on forge projects of our own, those under `fixtures/`, most of them built with
+//! forge's defaults: each test's verdict is the one its comment in the fixture gives.
 //! Needs `forge` and `bitwuzla` on PATH, for the racing test `cvc5` and `yices-smt2`, and for
 //! the Solar build `solar`.
 
@@ -270,7 +270,7 @@ fn forking() -> Options {
     options
 }
 
-/// Builds into `dir`, which no other test may share.
+/// Builds into `dir`, as [`build`] does.
 fn run_fixture_with(name: &str, contract: &str, dir: &str, options: &Options) -> Vec<TestResult> {
     let index = build(name, dir);
     let artifact = index
@@ -1146,7 +1146,7 @@ fn the_block_is_forges_default_in_the_engine_and_the_replay() {
         verdict(&results, "check_gas_limit()"),
         Verdict::Pass { .. }
     ));
-    // FAIL, not REPLAY_MISMATCH: evm2's block has the same gas limit.
+    // FAIL, not MISMATCH: evm2's block has the same gas limit.
     assert_eq!(
         verdict(&results, "check_gas_limit_differs(uint256)"),
         &Verdict::Fail {
@@ -1471,7 +1471,7 @@ fn the_unchecked_wraps_flag_fails_a_test_where_arithmetic_wraps() {
         expected.sort();
         assert_eq!(verdicts(&stdout), expected, "{kind}: {stdout}");
         assert!(stdout.contains("wraps = Mul at pc "), "{kind}: {stdout}");
-        assert!(!stdout.contains("REPLAY MISMATCH"), "{kind}: {stdout}");
+        assert!(!stdout.contains("MISMATCH"), "{kind}: {stdout}");
     }
     let args = [&test[..], &["--unchecked-wraps", "both"]].concat();
     let (code, stdout, stderr) = ouroboros("unchecked_wraps", &args);
@@ -4374,8 +4374,6 @@ fn create2_deploys_at_symbolic_addresses() {
     );
 }
 
-/// Options whose solver has `workers`, and a time limit far above any fixture's queries,
-/// so that no answer depends on how busy the machine is.
 /// Aborts the test binary if the test that holds it runs past `seconds`: a waiting loop
 /// that never ends then fails the run at once instead of hanging it.
 struct Watchdog(Option<std::sync::mpsc::Sender<()>>);
@@ -4405,6 +4403,8 @@ impl Drop for Watchdog {
     }
 }
 
+/// Options whose solver has `threads` workers, and a time limit far above any fixture's queries,
+/// so that no answer depends on how busy the machine is.
 fn with_threads(threads: usize) -> Options {
     Options {
         solver: ouroboros_smt::Solver::default()
@@ -5941,8 +5941,8 @@ fn diagnose_writes_no_query_files_once_a_test_reads_the_environment() {
     assert_eq!(code, Some(0), "{stdout}{stderr}");
     assert!(
         stderr.contains(
-            "--diagnose wrote no state or branch files once the tests read the environment \
-             variables OUROBOROS_TEST_FAKE_KEY"
+            "--diagnose wrote no state, branch or query files, and no events that name slots or \
+             values, once the tests read the environment variables OUROBOROS_TEST_FAKE_KEY"
         ),
         "{stderr}"
     );
@@ -5958,15 +5958,43 @@ fn diagnose_writes_no_query_files_once_a_test_reads_the_environment() {
             }
         }
     }
-    // The search still left events, but no file the value could be in.
+    // The search still left events, but no file or event the value could be in.
     assert_eq!(files, [record.join("events.tsv")]);
     let events = std::fs::read_to_string(record.join("events.tsv")).unwrap();
-    for kind in ["\tstate\t", "\tbranch\t"] {
+    for kind in ["\tstate\t", "\tprefetch\t"] {
         assert!(events.lines().any(|line| line.contains(kind)), "{events}");
     }
     for shown in [value.to_string(), format!("{value:x}")] {
         assert!(!events.contains(&shown));
         assert!(!stdout.contains(&shown) && !stderr.contains(&shown));
+    }
+}
+
+/// A value can also name the artifact a path is stuck on, or be the address of code that forks,
+/// which `call` and `branch` events would show.
+#[test]
+fn diagnose_names_no_artifact_or_account_the_environment_gave() {
+    let value: u128 = 0x5eed_c0de_7a1e_5eed_c0de_7a1e_5eed_c0de;
+    let record = tmp_dir().join("diagnose_env_names_record");
+    if record.exists() {
+        std::fs::remove_dir_all(&record).unwrap();
+    }
+    let (code, stdout, stderr) = ouroboros_with_env(
+        "diagnose_env_names_cli",
+        &[
+            "--contract",
+            "DiagnoseEnvNamesTest",
+            "--diagnose",
+            record.to_str().unwrap(),
+        ],
+        &[("OUROBOROS_TEST_FAKE_KEY", &value.to_string())],
+    );
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(stdout.contains("MissingArtifact"), "{stdout}{stderr}");
+    let events = std::fs::read_to_string(record.join("events.tsv")).unwrap();
+    assert!(events.contains("\tstate\t"), "{events}");
+    for shown in [value.to_string(), format!("{value:x}")] {
+        assert!(!events.to_lowercase().contains(&shown), "{events}");
     }
 }
 
@@ -7280,7 +7308,7 @@ fn concrete_states_are_extended_first_to_every_depth() {
         "InvConcreteFirstTestFirst",
         &concrete_first,
     );
-    let step = "InvConcreteFirst.step()";
+    let (step, poke) = ("InvConcreteFirst.step()", "InvConcreteFirst.poke()");
     let then = "then invariant_countBelowFour()";
     assert_eq!(
         sequence(verdict(&wide, "invariant_countBelowFour()")),
@@ -7288,12 +7316,89 @@ fn concrete_states_are_extended_first_to_every_depth() {
     );
     assert_eq!(
         sequence(verdict(&narrow, "invariant_countBelowFour()")),
-        [step, step, step, step, then]
+        [poke, step, step, step, step, then]
     );
     // Concrete first, each depth past the first holds only the calls from one concrete
-    // state: a step, an add and a poke.
-    assert_eq!(narrow[0].states, [1, 3, 3, 3, 3], "{narrow:?}");
+    // state. The poke's ties with the first step's and goes before it by content hash, so the
+    // failure is a call deeper, and from there only a step and an add leave a new state.
+    assert_eq!(narrow[0].states, [1, 3, 2, 2, 2, 2], "{narrow:?}");
     assert!(wide[0].states.get(3) > Some(&3), "{wide:?}");
+}
+
+/// Two calls that leave the same storage, one of them with a prank still on, leave two states:
+/// whichever comes second, the prank must reach the next call. One contract has each order.
+#[test]
+fn a_state_with_a_prank_left_on_is_not_the_one_without() {
+    for (contract, pranks) in [
+        ("InvPrankLeftSecondTest", "PranksSecond.b()"),
+        ("InvPrankLeftFirstTest", "PranksFirst.a()"),
+    ] {
+        let results = run_fixture("basic", contract);
+        let calls = sequence(verdict(&results, "invariant_door_stays_shut()"));
+        assert!(
+            calls.iter().any(|call| call.contains(pranks)),
+            "{contract}: {calls:?}"
+        );
+    }
+}
+
+/// Two calls that differ only in the nonce they give an account leave two states where a cheat
+/// can tell: `setNonce` refuses to lower it, `signDelegation` signs it, and code `etch` puts
+/// there creates from it. Each contract has the nonce that breaks the invariant come second.
+#[test]
+fn a_nonce_a_cheat_reads_tells_states_apart() {
+    let after_b = |results: &[TestResult]| {
+        let calls = sequence(verdict(results, "invariant_ok()"));
+        assert!(calls.iter().any(|call| call.contains(".b()")), "{calls:?}");
+    };
+    after_b(&run_fixture("basic", "InvSetNonceReadsTest"));
+    after_b(&run_fixture("basic", "InvEncodedSetNonceReadsTest"));
+    after_b(&run_fixture("basic", "InvEtchedCodeCreatesTest"));
+    // The evm2 replay has no `signDelegation`.
+    let index = build("cheats", "delegation_nonce");
+    let artifact = index
+        .artifacts()
+        .iter()
+        .find(|artifact| artifact.name == "InvDelegationNonceTest")
+        .unwrap();
+    let (mut pool, options) = (ExprPool::new(), Options::default());
+    after_b(&runner::run_contract(&mut pool, &index, artifact, &options).unwrap());
+}
+
+/// Under `isolate` a pranked call bumps its sender's nonce, so a sender with no code or wei is
+/// no longer empty, and its code hash no longer zero.
+#[test]
+fn a_pranked_sender_has_a_code_hash() {
+    let results = run_fixture("basic", "SenderHashTest");
+    for (signature, passes) in [
+        ("check_a_pranked_sender_has_a_code_hash()", true),
+        (
+            "check_a_symbolic_pranked_sender_has_a_code_hash(address)",
+            true,
+        ),
+        ("check_no_codeless_account_has_a_code_hash(address)", false),
+        ("check_a_call_leaves_nonces_alone(address)", false),
+        ("check_a_pranked_senders_code_hash_is_zero()", false),
+        ("check_an_untouched_accounts_code_hash_is_zero()", true),
+    ] {
+        let verdict = verdict(&results, signature);
+        assert_eq!(
+            matches!(verdict, Verdict::Pass { .. }),
+            passes,
+            "{signature}: {verdict:?}"
+        );
+        assert_eq!(
+            matches!(verdict, Verdict::Fail { .. }),
+            !passes,
+            "{signature}: {verdict:?}"
+        );
+    }
+    // Two calls that leave the same storage, the second with a nonce where there was none.
+    for contract in ["InvSenderHashTest", "InvCollisionTest"] {
+        let results = run_fixture("basic", contract);
+        let calls = sequence(verdict(&results, "invariant_ok()"));
+        assert!(calls.iter().any(|call| call.contains(".b()")), "{calls:?}");
+    }
 }
 
 /// A state reached again at a shallower depth than where it was kept is still searched to
@@ -7412,7 +7517,7 @@ fn dataflow_follows_the_calls_that_open_branches() {
         assert_eq!(raw[0].states, [1, 3, 3, 3], "{parts}: {raw:?}");
     }
     // Past depth 1 no call takes a side first, so states tie, and which is extended next
-    // goes by their content hashes: here the failure is found at depth 4, after more of
+    // goes by their content hashes: here the failure is found at depth 5, after more of
     // each depth than with `--concrete-first`.
     let deepest = run_fixture_with(
         "basic",
@@ -7421,8 +7526,8 @@ fn dataflow_follows_the_calls_that_open_branches() {
         &dataflow_options("novelty"),
     );
     let calls = sequence(verdict(&deepest, "invariant_countBelowFour()"));
-    assert_eq!(calls.len(), 5, "{calls:?}");
-    assert_eq!(deepest[0].states, [1, 3, 5, 6, 8], "{deepest:?}");
+    assert_eq!(calls.len(), 6, "{calls:?}");
+    assert_eq!(deepest[0].states, [1, 3, 5, 5, 7, 9], "{deepest:?}");
 }
 
 #[test]
@@ -7456,7 +7561,7 @@ fn distance_follows_a_value_worn_down_call_by_call() {
     // Past depth 1 only the drips come closer to anything, so only their states are
     // extended, ties between them going by content hash: past depth 2, the calls from one
     // state per depth.
-    assert_eq!(search("distance"), [1, 7, 13, 7, 7]);
+    assert_eq!(search("distance"), [1, 7, 18, 7, 7]);
     // Every state at depth 1 is new, so each is extended first; then only the drips'.
     // Each tick comes closer to its cap too, but at 1 a call out of 2^200 it would never
     // get there, so it doesn't count.
@@ -7488,8 +7593,8 @@ fn value_follows_calls_that_drain_an_account_no_sender_holds() {
     // extended first, then those deeper alike, in the order of their content hashes. The
     // test contract, one of the default senders, adds the states its own calls leave. A
     // choice nested in an arm of a choice on the same condition folds, so states that
-    // differed only in that spelling are one: 174 at depth 3, not 178.
-    assert_eq!(search("novelty"), [1, 9, 48, 174]);
+    // differed only in that spelling are one.
+    assert_eq!(search("novelty"), [1, 9, 48, 200]);
 }
 
 /// Each state `--dataflow value` scores is one a skim left below the contract's start and

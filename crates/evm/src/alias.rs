@@ -1,6 +1,6 @@
 //! Comparing two storage keys under the assumptions final queries make about Keccak-256
 //! (`ouroboros_smt::keccak`): hashes of distinct inputs differ, lie in
-//! `[HASH_FLOOR, 2^256 - 2^64]` and are at least `2^64` apart.
+//! `[HASH_FLOOR, 2^256 - 2^192]` and are at least `2^64` apart.
 //!
 //! Solidity's slots are a hash plus an offset (a mapping value, an array element, a
 //! struct field), or a small constant. [`slot_eq`] turns `a = b` into a formula on the

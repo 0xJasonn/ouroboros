@@ -11,9 +11,9 @@ static ON: AtomicBool = AtomicBool::new(false);
 /// Where a [`Knowledge`](crate::knowledge::Knowledge) was built.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Site {
-    /// [`Bounds::new`](crate::Bounds::new): bounds for the engine's own questions.
+    /// [`Bounds::new`](crate::Bounds::new): mostly bounds for the engine's own questions.
     Bounds,
-    /// A branch check.
+    /// A branch check, or [`bisection_candidate`](crate::bisection_candidate).
     Check,
 }
 

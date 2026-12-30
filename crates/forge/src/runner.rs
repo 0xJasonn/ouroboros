@@ -1,6 +1,7 @@
-//! Runs a test contract's `check`/`prove` functions the way forge would set them up:
-//! deploy the contract from Foundry's sender, run `setUp()`, then call each test with
-//! symbolic arguments and ask the solver whether any path fails.
+//! Runs a test contract's tests the way forge would set them up: deploy the contract from
+//! Foundry's sender, run `setUp()`, then call each stateless test (`check…`, `prove…`) with
+//! symbolic arguments and ask the solver whether any path fails. `runner/invariant.rs`
+//! searches its invariants from the same states.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -128,10 +129,11 @@ pub struct Options {
     /// to sooner.
     pub concrete_first: bool,
     /// How many argument draws a check test runs on the concrete interpreter before its
-    /// symbolic run (`runner::sample`); 0 runs none. Experimental.
+    /// symbolic run (`runner::sample`); 0 runs none, except in an `optimize…` or `rounding…`
+    /// test, which then runs its own default. Experimental.
     pub sample: usize,
-    /// How long an `optimize…` test's symbolic search may run before the value found is
-    /// reported, not proven the largest. Experimental.
+    /// How long an `optimize…` test may search, its draws included, before the value found
+    /// is reported, not proven the largest. Experimental.
     pub optimize_time: Duration,
     /// Called after each replay of a counterexample with what it replayed and how it ended,
     /// so a test can replay the same inputs another way. `None` outside tests.
@@ -512,8 +514,9 @@ fn limits_text(limits: &[Limit]) -> String {
 /// How long the solver may work on each final query, in milliseconds.
 pub const SOLVER_TIME_LIMIT_MS: u64 = 60_000;
 
-/// How long a final query's solver runs before cuts start beside it. Most queries are
-/// answered sooner, and cuts cost a Z3 context per check.
+/// How long a final query's solver runs before cuts start beside it, and the integer race on a
+/// query with no nonlinear operation. Most queries are answered sooner, and cuts cost a Z3
+/// context per check.
 const CUTS_GRACE: Duration = Duration::from_secs(1);
 
 /// How long a query with a nonlinear operation has its solver alone before the integer race
@@ -605,14 +608,16 @@ pub enum Verdict {
     Fail {
         counterexample: Vec<(String, String)>,
     },
-    /// The engine found a failing path, but the replay doesn't fail with its inputs: an engine
-    /// modelling bug, or a cheat the replay doesn't run.
+    /// The engine found a failing path, but the replay doesn't fail with its inputs: it ran out
+    /// of gas, which the engine doesn't model, or met a cheat it doesn't run or a failed fork
+    /// fetch, or it is an engine modelling bug.
     ReplayMismatch {
         counterexample: Vec<(String, String)>,
         reason: String,
     },
-    /// A failing path the solver couldn't decide, with the query it was sent; or, without a
-    /// query, an `optimize…` or `rounding…` test whose search found no value and left inputs out.
+    /// A path the solver couldn't decide, with the query it was sent, empty if none was; or,
+    /// without a query, an `optimize…` or `rounding…` test whose search found no value and left
+    /// inputs out.
     Unknown { reason: String, query: String },
     /// Some path couldn't be followed to its end, so the test is incomplete.
     Stuck(Vec<Stuck>),
@@ -666,7 +671,7 @@ pub struct Rounded {
     pub inputs: Vec<(String, String)>,
 }
 
-/// A limit a test held only within, in the order verdicts list them.
+/// A limit a test held only within. `limits_text` has the order verdicts list them in.
 ///
 /// Every other bound either ends the test with a verdict of its own or leaves no behaviour
 /// out. The step, path and state caps, and sizes the engine can't bound, are STUCK. More
@@ -698,9 +703,8 @@ pub enum Limit {
     /// one published elsewhere, such as a permit on a forked chain, wasn't searched for.
     Forgery,
     /// The call here, to a symbolic address that may be the test contract or from another
-    /// contract to the test itself, was cut where it calls one of the test's own functions: its
-    /// calldata was taken as calling none of the test's tests and setup hooks: a deployed
-    /// protocol never calls them, and re-entering the test itself wasn't explored.
+    /// contract to the test itself, was cut where it calls one of the test's own tests or setup
+    /// hooks: a deployed protocol never calls them, so re-entering them wasn't explored.
     HarnessReentry(Pc),
     /// An invariant search over a fork dropped states that only storage the fork doesn't
     /// hold reaches: their inputs, run on the fork's real slots, don't satisfy their
@@ -711,9 +715,10 @@ pub enum Limit {
     Hunt,
 }
 
-/// The limits, as a verdict lists them: loops by pc, then calls given gas by pc, then
-/// comparisons assuming no preimage by pc, then lengths in the order the arguments came,
-/// each name once, then the depth.
+/// The limits, each once: loops by pc, then calls given gas, comparisons assuming no preimage
+/// and calls cut at the harness, each by pc, then forgeries, then lengths in the order the
+/// arguments came, each name once, then the reentry bound, the fork's storage, the hunt and
+/// the depth.
 pub(crate) fn ordered(limits: impl IntoIterator<Item = Limit>) -> Vec<Limit> {
     let (mut loops, mut gas, mut preimages, mut lengths, mut depth, mut reentry) = (
         BTreeSet::new(),
@@ -796,7 +801,7 @@ pub struct TestResult {
     /// counterexample and the counts may differ between runs; or, without
     /// `--solver-race-deterministic`, a failure whose counterexample may.
     pub first_to_finish: bool,
-    /// For a FAIL or REPLAY MISMATCH, the rival solver whose model it is: Bitwuzla reached
+    /// For a FAIL or MISMATCH, the rival solver whose model it is: Bitwuzla reached
     /// its limit on that query.
     pub model_from: Option<SolverKind>,
     /// For an invariant outside Chimera mode, whether its calls came from the default
@@ -851,7 +856,7 @@ impl<'a> Artifacts<'a> {
     }
 
     /// The test contract at `address`, whose reserved functions ([`harness::is_reserved`])
-    /// a call to a symbolic address is taken not to re-enter.
+    /// a call to a symbolic address, or by another contract, is taken not to re-enter.
     fn with_harness(self, address: Address, artifact: &Artifact) -> Self {
         let reserved = artifact
             .abi
@@ -1233,9 +1238,9 @@ pub(crate) fn reentry_bounded(path: &Path, from: usize) -> bool {
 }
 
 /// Whether `artifact` is a test contract: code to deploy, linked or not, and a check or
-/// invariant function. Abstract contracts and interfaces have none. One whose libraries
-/// can't be linked is a test contract all the same, whose tests are an ERROR. A repro isn't,
-/// though it can inherit one.
+/// invariant function, or a `setUp()` and a `--profit` tag on the contract. Abstract contracts and
+/// interfaces have none. One whose libraries can't be linked is a test contract all the same, whose
+/// tests are an ERROR. A repro isn't, though it can inherit one.
 pub fn is_test_contract(artifact: &Artifact) -> bool {
     !is_repro(artifact)
         && artifact
@@ -1258,8 +1263,8 @@ fn has_set_up(artifact: &Artifact) -> bool {
         .is_some_and(|overloads| overloads.iter().any(|f| f.inputs.is_empty()))
 }
 
-/// Whether `function` is a stateless test, by the names forge gives symbolic tests:
-/// `check…` or `prove…`, with or without an underscore.
+/// Whether `function` is a stateless test: by the names forge gives symbolic tests, `check…`
+/// or `prove…`, with or without an underscore, or an `optimize…` or `rounding…` test.
 fn is_check(function: &Function) -> bool {
     function.name.starts_with("check")
         || function.name.starts_with("prove")
@@ -1267,7 +1272,8 @@ fn is_check(function: &Function) -> bool {
         || rounding::is_rounding(function)
 }
 
-/// Whether `artifact` has stateless tests, `check…` or `prove…` functions.
+/// Whether `artifact` has stateless tests: `check…`, `prove…`, `optimize…` or `rounding…`
+/// functions.
 pub fn has_checks(artifact: &Artifact) -> bool {
     artifact.abi.functions().any(is_check)
 }
@@ -1971,7 +1977,7 @@ pub(crate) fn may_differ(verdict: &Verdict) -> bool {
     )
 }
 
-/// The `check_` tests of the contract, whether `options` selects them or not.
+/// The stateless tests ([`is_check`]) of the contract, whether the options select them or not.
 fn check_tests(artifact: &Artifact) -> impl Iterator<Item = &Function> {
     artifact
         .abi
@@ -1979,7 +1985,7 @@ fn check_tests(artifact: &Artifact) -> impl Iterator<Item = &Function> {
         .filter(|function| is_check(function))
 }
 
-/// The `check_` tests that `options` selects. A Chimera tester's excluded prefix is no test
+/// The stateless tests that `options` selects. A Chimera tester's excluded prefix is no test
 /// either: Echidna's optimization mode names its objectives `optimize_`, which would
 /// otherwise run as `optimize…` tests.
 fn tests<'a>(artifact: &'a Artifact, options: &Options) -> impl Iterator<Item = &'a Function> {
@@ -2003,8 +2009,8 @@ fn contract_overrides(artifact: &Artifact) -> Result<Overrides, String> {
 }
 
 /// The options for the function `signature`: `options`, then the contract's tags, the
-/// function's and the command line's. The lengths the function's own tag names must be
-/// its arguments.
+/// function's and the command line's, then what forge's inline config sets and what a hunt's
+/// round allows. The lengths the function's own tag names must be its arguments.
 pub(crate) fn test_options(
     artifact: &Artifact,
     options: &Options,
@@ -2073,9 +2079,9 @@ fn paths_of<'a>(
 }
 
 /// The balances accounts start with once the test contract is deployed, before
-/// `setUp()`: a Chimera tester's from the fuzzers' settings, and in a forge contract with
-/// invariants or `--profit`, the default senders the test contract's balance, as Echidna and
-/// Medusa fund theirs, so their calls can pay.
+/// `setUp()`: a Chimera tester's from the fuzzers' settings; in a forge contract, the library
+/// deployer the test contract's balance, and with invariants or `--profit` the default senders
+/// the same, as Echidna and Medusa fund theirs, so their calls can pay.
 pub fn balances(artifact: &Artifact, options: &Options) -> Vec<(Address, U256)> {
     if let Some(chimera) = &options.chimera {
         return chimera.balances();
@@ -2310,11 +2316,11 @@ enum Ending {
     Passes,
     Reverts,
     Stuck(Stuck),
-    /// A state an invariant's `vm.assume` excluded, which it never checks.
+    /// A `vm.assume` excluded these inputs: in an invariant, a state it never checks.
     AssumedAway,
 }
 
-/// A test's verdict; for a FAIL or REPLAY MISMATCH whose model a rival gave, that rival
+/// A test's verdict; for a FAIL or MISMATCH whose model a rival gave, that rival
 /// goes in `model_from`.
 fn run_test(
     pool: &mut ExprPool,
@@ -2656,7 +2662,7 @@ enum Judged {
     /// FAIL, confirmed by the replay, with the rival whose model it is when Bitwuzla
     /// reached its limit.
     Fail(Verdict, Option<SolverKind>),
-    /// REPLAY MISMATCH, with the rival whose model it is as for `Fail`.
+    /// MISMATCH, with the rival whose model it is as for `Fail`.
     Mismatch(Verdict, Option<SolverKind>),
     /// UNKNOWN.
     Unknown(Verdict),
@@ -2744,12 +2750,13 @@ fn judge(
 
 /// FAIL where an arithmetic instruction on `path`, which returns, can wrap
 /// ([`ouroboros_evm::Config::wraps`]), named with its inputs; UNKNOWN where the solver can't
-/// tell. One query asks whether any of the path's instructions wraps, and its model names
-/// one. Signed, an instruction whose unsigned wrap the path rules out is dropped, and the
-/// query asked again without it: a guard checked it as unsigned, so its words aren't
-/// signed. Unsigned words are often small enough not to wrap as signed ones, so a path
-/// that rules that out says nothing. The wrap is a FAIL only once the test's replay with
-/// the model's inputs returns having wrapped there; otherwise a REPLAY MISMATCH.
+/// tell; `None` while the workers' answers wait, unless `now`. One query asks whether any of
+/// the path's instructions wraps, and its model names one; up to [`SPLIT`] of them are asked
+/// about one by one instead. Signed, an instruction whose unsigned wrap the path rules out is
+/// dropped, and the query asked again without it: a guard checked it as unsigned, so its words
+/// aren't signed. Unsigned words are often small enough not to wrap as signed ones, so a path that
+/// rules that out says nothing. The wrap is a FAIL only once the test's replay with the model's
+/// inputs returns having wrapped there; otherwise a MISMATCH.
 fn wrapped(
     pool: &mut ExprPool,
     test: &Test<'_>,
@@ -3422,10 +3429,11 @@ pub(crate) fn bare_inputs<'a>(
 }
 
 /// The arguments' values, then the calls `createCalldata` picked on `path` and what each
-/// `executeFromHere` did, in the order the path made them, then what each `vm.random*`
-/// returned, then each `snapshotStorage`'s value. A random value in a
-/// counterexample is one forge's generator could draw, not necessarily the one `forge test`
-/// draws; a storage snapshot's is the model's, which the replay doesn't check.
+/// `executeFromHere` did, in the order the path made them, then the svm values, what each
+/// `vm.random*` returned, each `snapshotStorage`'s value and the slots `setArbitraryStorage`
+/// gave values ([`made`]). A random value in a counterexample is one forge's generator could draw,
+/// not necessarily the one `forge test` draws; a storage snapshot's is the model's, which the
+/// replay doesn't check.
 fn counterexample(
     pool: &ExprPool,
     model: &Model,
@@ -3871,7 +3879,7 @@ enum Decision {
     Fails {
         model: Model,
         abstracted: Option<String>,
-        /// The solver the model came from, when not Bitwuzla: one that reached its limit.
+        /// The rival the model came from, when it was taken because Bitwuzla reached its limit.
         rival: Option<SolverKind>,
     },
     /// No input reaches the path and fails.
@@ -4196,9 +4204,8 @@ fn core_script(pool: &mut ExprPool, side: &[ExprId]) -> Result<Script, PrintErro
     print_named(pool, side, &[keccak, crypto])
 }
 
-/// The query [`decide`] sends the solver for `path` and `condition`.
-/// The final query for `path` and `condition`, with `pinned`, if any, from [`judge`]'s
-/// refinements.
+/// The final query [`decide`] sends the solver for `path` and `condition`, with `pinned`, if
+/// any, from [`judge`]'s refinements or [`by_candidate`].
 fn script(
     pool: &mut ExprPool,
     path: &Path,
@@ -4368,8 +4375,8 @@ fn by_candidate(
     Ok(found.then_some(decision))
 }
 
-/// What a query asks, for `--diagnose`: whether the path is reached at all, or whether it
-/// fails.
+/// What a query asks, as `-v`, the dumps and `--diagnose` name it: whether the path is reached at
+/// all, or whether it fails.
 fn purpose(pool: &ExprPool, condition: ExprId) -> &'static str {
     if pool.bool_value(condition) == Some(true) {
         "reach"
@@ -4543,8 +4550,8 @@ fn decide(
             abstracted: Some(script.text().to_owned()),
             rival,
         },
-        // Cuts and the race aren't stopped on `unknown`, so they ran to the end, or to a strict
-        // limit's.
+        // Cuts aren't stopped on `unknown`, so they ran to the end, or to a strict limit's; nor
+        // is the race on a query solved ahead, up to [`RACE_AFTER_UNKNOWN`].
         SolverVerdict::Unknown { reason } => {
             if diagnose::enabled() {
                 let hash = query_hash(script.text());
@@ -4636,7 +4643,7 @@ fn query_line(
 }
 
 /// `script` checked by `asker`'s solver, with cuts proving `conjuncts` and Z3's integer race
-/// ([`nia`]) beside it if `asker` runs cuts, and what they made of it. Both run beside the
+/// ([`nia`]) beside it, and what they made of it. Both run beside the
 /// solver, as cuts once ran after it: on Test115 Bitwuzla gave up after 60 s and cuts then took
 /// 93 s more. Either's answer gives up the solver's check, which answers `unknown` then: on
 /// overflow-bench the race answered in under 0.2 s queries Bitwuzla ran 60 s on. Their answers

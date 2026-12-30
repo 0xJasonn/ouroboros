@@ -1,8 +1,8 @@
 //! Calls whose outcome depends on whether their arguments are valid: `ecrecover` and the
-//! other precompiles, the cheats taking a private key, `randomUint(min, max)`, `fee` and `chainId`, which take
-//! 64 bits, and `roll`, which fills the history contract only when it moves forward. When
-//! the path doesn't decide it, the call splits before it pops its operands, so each side
-//! runs it again with the outcome known.
+//! other precompiles, the cheats taking a private key, `randomUint(min, max)`, `fee` and
+//! `chainId`, which take 64 bits, and `roll`, which fills the history contract only when it
+//! moves forward. When the path doesn't decide it, the call splits before it pops its operands,
+//! so each side runs it again with the outcome known.
 
 use alloy_primitives::{Address, U256, keccak256};
 use ouroboros_expr::{ExprId, ExprPool};

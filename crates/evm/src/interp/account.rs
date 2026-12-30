@@ -2,13 +2,14 @@
 //! `BALANCE`, value transfers and `vm.deal` take any address. Code is kept by concrete
 //! address: a lookup at a symbolic one splits on each account it could be, in address
 //! order, and an address that is none of them is a fresh account, with no code, nonce
-//! zero and no storage, so it never runs code. `EXTCODESIZE` alone doesn't split: it is a choice
-//! between the accounts' sizes ([`Machine::size_choice`]). A call also splits on each precompile, which
-//! runs as the precompile, and assumes a symbolic callee is none of the cheat, svm and
-//! console addresses: they exist only in tests and run no code. It may be the test
-//! contract, which forge's tests can call too. A pranked symbolic sender that creates is
-//! resolved the same way, without the precompiles, and a fresh one becomes an account at its symbolic address, so its nonce counts from then on. Its contract's
-//! address is the hash of its address and nonce, assumed to differ from its own.
+//! zero and no storage, so it never runs code. `EXTCODESIZE` alone doesn't split: it is a
+//! choice between the accounts' sizes ([`Machine::size_choice`]). A call also splits on each
+//! precompile, which runs as the precompile, and assumes a symbolic callee is none of the
+//! cheat, svm and console addresses: they exist only in tests and run no code. It may be the
+//! test contract, which forge's tests can call too. A pranked symbolic sender that creates is
+//! resolved the same way, without the precompiles, and a fresh one becomes an account at its
+//! symbolic address, so its nonce counts from then on. Its contract's address is the hash of
+//! its address and nonce, assumed to differ from its own.
 
 use alloy_primitives::{Address, B256, U256};
 use ouroboros_expr::{BinOp, ExprId, ExprPool};
@@ -71,8 +72,8 @@ fn address_mask() -> U256 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Resolved {
     Account(Address),
-    /// None of the accounts with code or a nonce, nor a special address for a call: the
-    /// address as a key.
+    /// None of the accounts that exist, nor a special address for a call: the address as a
+    /// key.
     Fresh(Word),
 }
 
@@ -91,9 +92,14 @@ pub(super) enum CreateTarget {
 /// What an address is looked up for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Lookup {
-    /// `EXTCODESIZE` at a concrete address, `EXTCODEHASH` or `EXTCODECOPY`.
+    /// `EXTCODESIZE` at a concrete address, `EXTCODECOPY`, a create's target, or the account
+    /// most cheats name.
     Code,
-    /// A call, which can't reach a special address on a fresh account's side.
+    /// As `Code`, for what tells an account without code by its nonce, as a pranked sender's:
+    /// `EXTCODEHASH` and the cheats that read or change a nonce.
+    Nonce,
+    /// A call, which can't reach a special address on a fresh account's side, or `vm.store`
+    /// or `vm.etch`, which refuse a precompile.
     Call,
     /// A pranked sender that creates: never a special address, which has no code to run
     /// a create and no key to send one.
@@ -154,7 +160,13 @@ impl Machine {
             .code
             .keys()
             .copied()
-            .filter(|&account| lookup == Lookup::Code || !special(account, self.hardfork))
+            .chain(self.world.nonces.iter().filter_map(|(&account, &nonce)| {
+                let read = matches!(lookup, Lookup::Nonce | Lookup::Sender) && nonce != 0;
+                (read && !self.world.code.contains_key(&account)).then_some(account)
+            }))
+            .filter(|&account| {
+                matches!(lookup, Lookup::Code | Lookup::Nonce) || !special(account, self.hardfork)
+            })
             .collect();
         for account in accounts {
             let account_word = self.world.account_word(account).expr(pool);

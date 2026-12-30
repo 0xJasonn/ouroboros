@@ -22,7 +22,7 @@ pub enum Lifted {
     /// A limit ran out.
     Unknown,
     /// The solver's model of the lifting fails the query: an operation the lifting leaves free
-    /// (Keccak, a storage read, a signed division) takes a value the real one doesn't.
+    /// (Keccak, a storage read, an `EXP`) takes a value the real one doesn't.
     Spurious,
 }
 

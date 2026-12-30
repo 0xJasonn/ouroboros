@@ -2,7 +2,8 @@
 //! account's slot, by its own `SLOAD` or by `vm.load`, gives a generated value instead of
 //! the stored one when the slot isn't one `vm.store` set since the mark, and either it is
 //! cold in the transaction and holds zero, or the read is an `SLOAD`, the mark asked to
-//! overwrite and the slot has no value generated yet. The value is stored at the slot, so later reads agree.
+//! overwrite and the slot has no value generated yet. The value is stored at the slot, so later
+//! reads agree.
 //!
 //! The marks and the values generated live outside the world, as forge keeps them in its
 //! cheatcode inspector: a failed call doesn't undo them. Which slots are warm is part of

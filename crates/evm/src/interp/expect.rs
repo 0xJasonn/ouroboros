@@ -1,6 +1,7 @@
-//! forge's `expectRevert`, `expectEmit`, `expectCall` and `assumeNoRevert`, as forge 1.8
-//! runs them (read from its source, `crates/cheatcodes/src/test/expect.rs`, `assume.rs`,
-//! `revert_handlers.rs` and `expected_emit.rs`).
+//! forge's `expectRevert`, `expectEmit`, `expectCall`, `expectCreate` and `assumeNoRevert`, as
+//! forge 1.8 runs them (read from its source, `crates/cheatcodes/src/test/expect.rs`,
+//! `assume.rs`, `revert_handlers.rs` and `expected_emit.rs`), except where a comment names a
+//! later forge.
 //!
 //! `expectRevert` judges the next call or create the frame that set it makes, cheats aside:
 //! one that reverts as expected returns to its caller as a success, and one that doesn't

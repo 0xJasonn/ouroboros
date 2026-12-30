@@ -289,8 +289,8 @@ fn starts(log: &Path) -> usize {
 fn a_query_asked_for_with_a_slot_free_stops_no_rival() {
     // Alpha's Bitwuzla and rival take two of four slots; beta's Bitwuzla takes a third. A
     // stopped rival would start again once beta's slot freed. Beta's rival gets the fourth:
-    // with three slots, a Bitwuzla slowed past the race delay and `ESCALATION` by load left
-    // that rival a main run, which stops alpha's rival, as it should.
+    // with three slots, a Bitwuzla slowed past `ESCALATION` by load left that rival a main
+    // run, which stops alpha's rival, as it should.
     let started = fresh("free-slot-started");
     let bitwuzla = fake(
         "free-slot-bitwuzla",
@@ -372,8 +372,8 @@ fn a_race_that_ends_leaves_the_others_rivals_due() {
     );
     let solver = racing(&bitwuzla, vec![(SolverKind::Cvc5, rival)], 3);
     let mut pool = ExprPool::new();
-    let slow = unsat(&mut pool, "slow");
-    let quick = unsat(&mut pool, "quick");
+    let slow = doubling(&mut pool, "slow", 13);
+    let quick = doubling(&mut pool, "quick", 13);
     std::thread::scope(|scope| {
         let start = Instant::now();
         let holding = scope.spawn(|| solver.check_by(&pool, &slow).unwrap());
@@ -509,7 +509,7 @@ fn a_freed_slot_goes_to_a_started_races_rival_before_a_new_race() {
     let mut pool = ExprPool::new();
     let queries: Vec<Script> = ["alpha", "beta", "gamma", "delta"]
         .into_iter()
-        .map(|name| unsat(&mut pool, name))
+        .map(|name| doubling(&mut pool, name, 13))
         .collect();
     for query in &queries {
         solver.prefetch(&pool, query).unwrap();
@@ -640,7 +640,7 @@ fn a_rivals_sat_frees_the_other_rivals_slots_before_bitwuzla_answers() {
     let checked = solver.check_by(&pool, &script).unwrap();
     assert!(matches!(checked.verdict, Verdict::Sat(_)), "{checked:?}");
     assert_eq!(checked.by, SolverKind::Bitwuzla);
-    // About 17 ticks if Yices ran until Bitwuzla answered.
+    // About 20 ticks a race if Yices ran until Bitwuzla answered.
     let ticked = starts(&ticks);
     assert!(ticked <= 8, "{ticked} ticks");
 }
@@ -736,7 +736,7 @@ fn once_the_leader_gives_up_the_others_start_at_once() {
     let rival = fake("giving-up-rival", "echo unsat");
     let solver = racing(&bitwuzla, vec![(SolverKind::Cvc5, rival)], 2);
     let mut pool = ExprPool::new();
-    let script = unsat(&mut pool, "a");
+    let script = doubling(&mut pool, "a", 13);
     let start = Instant::now();
     let checked = solver.check_by(&pool, &script).unwrap();
     assert_eq!(checked.by, SolverKind::Cvc5);
@@ -799,9 +799,9 @@ fn a_rival_leaders_sat_starts_bitwuzla_at_once() {
     );
     let solver = racing(&bitwuzla, vec![(SolverKind::Cvc5, rival)], 2);
     let mut pool = ExprPool::new();
-    let train = unsat(&mut pool, "train");
+    let train = doubling(&mut pool, "train", 13);
     assert_eq!(solver.check_by(&pool, &train).unwrap().by, SolverKind::Cvc5);
-    let delta = sat(&mut pool, "delta");
+    let delta = doubling(&mut pool, "delta", 142);
     let asked = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap();
@@ -836,7 +836,7 @@ fn a_rival_that_could_not_start_is_left_out_of_later_races() {
         solver.check_by(&pool, &first).unwrap().by,
         SolverKind::Bitwuzla
     );
-    // There now, it would start once the delay is up and Bitwuzla still at work.
+    // There now, it would start at once, with Bitwuzla still at work.
     write_executable(
         &rival,
         &format!(

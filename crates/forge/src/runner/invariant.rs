@@ -4,16 +4,17 @@
 //! symbolic calldata from every state the depth before left, so a PASS covers every sequence
 //! up to the depth. Targets follow forge 1.8.5's rules. The sender is one of a few concrete
 //! actors, so a counterexample can be sent as shown: `targetSenders()` if the test names
-//! any, else Echidna's and Medusa's three, 0x10000, 0x20000 and 0x30000, less
-//! `excludeSenders()`. forge draws its senders at random instead, and a sender left fully
-//! symbolic could be an account the setup made privileged, such as the owner, which fails
-//! properties no outsider can. So a PASS covers only these senders: a target that only
-//! some other address can use isn't searched through. A payable target is sent from 0 to
-//! what its sender holds, which the sender pays; forge caps the value it draws at the
-//! sender's balance the same way, but its random senders hold nothing, while these are
-//! funded as Echidna and Medusa fund theirs. Other targets are sent none. A state that is one already seen, up to its variables' names and the
-//! constraints that don't concern it ([`State::identity`]), is dropped, and past
-//! `--invariant-max-states` the search stops with a stuck path.
+//! any, else Echidna's and Medusa's three, 0x10000, 0x20000 and 0x30000, with the test
+//! contract and the addresses `setUp` labelled, less `excludeSenders()`. forge draws its
+//! senders at random instead, and a sender left fully symbolic could be an account the setup
+//! made privileged without naming it, which fails properties no outsider can. So a PASS covers only
+//! these senders: a target that only some other address can use isn't searched through. A payable
+//! target is sent from 0 to what its sender holds, which the sender pays; forge caps the value it
+//! draws at the sender's balance the same way, but its random senders hold nothing, while the
+//! default three are funded as Echidna and Medusa fund theirs. Other targets are sent none. A state
+//! that is one already seen, up to its variables' names and the constraints that don't concern it
+//! ([`State::identity`]), is dropped, and so is every new one past `--invariant-max-states`, which
+//! leaves the invariant STUCK.
 //!
 //! So is a state no input reaches. The branch checker explores both sides of a branch it
 //! can't decide, so a call can pass on a path no input takes, and every state built on it
@@ -229,7 +230,8 @@ struct Step {
     sender: ExprId,
     /// The value, for a payable function; others are sent none, as forge sends them.
     value: Option<ExprId>,
-    /// The seconds and blocks the chain moves on by first, in Chimera mode.
+    /// The seconds and blocks the chain moves on by first, in Chimera mode or under
+    /// [`Options::delays`].
     delay: Option<(ExprId, ExprId)>,
     address: Address,
     contract: String,
@@ -420,8 +422,9 @@ struct Search {
     one_at_a_time: bool,
     /// The branch checker's budget for proving a state unchanged from its parent.
     branch_budget: Budget,
-    /// The lengths the calls at each depth left out: of the targets' dynamic parameters,
-    /// whether or not any path through them passed, and of `createCalldata`'s choices.
+    /// What the calls at each depth left out or assumed: lengths of the targets' dynamic
+    /// parameters, whether or not any path through them passed, and of `createCalldata`'s
+    /// choices, what their paths assumed, and what a hunt or a fork's storage dropped.
     limits: Vec<(usize, Limit)>,
     /// The accounts with code in the genesis state, which aren't targets.
     in_genesis: BTreeSet<Address>,
@@ -619,10 +622,10 @@ enum Keep {
 }
 
 impl Search {
-    /// Keeps `state` unless a kept state is the same up to its variables' names, or the
-    /// limit is reached. Which constraints the comparison drops depends only on whether
-    /// the witness satisfies them all with the real hash functions, never on a solver,
-    /// whose time limit could make the states kept differ from run to run.
+    /// Keeps `state` unless a kept state is the same up to its variables' names, it is proved
+    /// unchanged from its parent, or the limit is reached. Which constraints the comparison drops
+    /// depends only on whether the witness satisfies them all with the real hash functions, never
+    /// on a solver, whose time limit could make the states kept differ from run to run.
     fn keep(&mut self, pool: &mut ExprPool, state: State, at: At, step: Option<Rc<Step>>) -> Keep {
         let kept = self.keep_state(pool, state, at, step);
         if let Some(parent) = at.parent {
@@ -663,8 +666,8 @@ impl Search {
         if let Some(seen) = self.same(&identity, at.depth) {
             return Keep::Seen(seen);
         }
-        // A call that changed nothing it can be proved to have changed leaves only states
-        // the parent holds, as a state equal to a kept one does.
+        // A call proved to have changed nothing leaves only states the parent holds, as a
+        // state equal to a kept one does.
         if let Some(parent) = at.parent
             && let Some(node) = self.nodes.get(parent)
             && let parent_clocked = node.state.with_free_clock(pool, &self.clock)
@@ -1569,10 +1572,10 @@ fn start(
     Ok(search)
 }
 
-/// Adds level `depth` to the search: every target call from every state at `depth - 1`
-/// not yet extended, or from the node `only` alone.
-/// Builds the states at `depth` from those one shallower, one target call at a time. After
-/// each call's paths, `batch` is told, and building stops when it answers false. With
+/// Adds level `depth` to the search: every target call, one at a time, from every state at
+/// `depth - 1` not yet extended, from those a hunt's round chooses, or from the node `only`
+/// alone. After each call's paths, and under early exit also while a call is explored,
+/// `batch` is told, and building stops when it answers false or a hunt's round is over. With
 /// `defer`, a failing call the witness doesn't show is left to the solver for later.
 /// `Ok(Ok(false))` when that left calls unmade, so the depth is partly built.
 fn extend(
@@ -2922,7 +2925,7 @@ fn judge_check(
 }
 
 /// One invariant's verdict from what was found at its depth or shallower, and the limits
-/// other than loops it held within. For a FAIL or REPLAY MISMATCH whose model a rival
+/// other than loops it held within. For a FAIL or MISMATCH whose model a rival
 /// gave, that rival goes in `model_from`.
 fn verdict<'a>(
     findings: impl Iterator<Item = &'a Finding>,
@@ -4151,15 +4154,6 @@ pub(super) fn plan(
     Ok(harness::Plan::new(&targets, &filters))
 }
 
-/// Whether `state`'s constraints read a fork's unfetched slots, and if so whether an input
-/// reaches it on the chain's storage. The inputs of its witness, with each such read given
-/// the slot's value on the fork at the key they give, become its witness when they satisfy
-/// its constraints. A witness or a solver's model is free to
-/// make those values up: on INUMI, `transferFrom` from any address with an allowance it
-/// doesn't have left 101 states after one call, 23 with real values, and searching from the
-/// made-up ones ran past 5 minutes at depth 2, where hevm stops such paths. So a state with
-/// no such witness is dropped, and the search reports `Limit::ForkStorage`; one with it
-/// needs no solver to be known reachable.
 /// The attackers `profit()` sums the balances of: the sender pool less the test contract and
 /// the addresses setUp labelled, which may be the protocol's own actors, such as an owner.
 fn profit_attackers(filters: &Filters) -> Vec<Address> {
@@ -4171,8 +4165,8 @@ fn profit_attackers(filters: &Filters) -> Vec<Address> {
 
 /// The attackers' balances on a start state and on a state reached from it, and the
 /// condition that the second sum is above the first by more than a threshold, with every
-/// call of the sequence sent by an attacker. A gain the owner or the test contract hands
-/// out is theirs to give: only the attackers act.
+/// call of the sequence sent by an attacker and none waiting a delay. A gain the owner or the test
+/// contract hands out is theirs to give: only the attackers act.
 struct Gain {
     starts: Vec<ExprId>,
     ends: Vec<ExprId>,
@@ -4226,8 +4220,8 @@ impl Gain {
         })
     }
 
-    /// The gain under `model`, which may be negative: the attackers' end sum less their
-    /// start sum.
+    /// The attackers' start sum and end sum under `model`; the gain, the second less the
+    /// first, may be negative.
     fn under(&self, pool: &ExprPool, model: &Model) -> (U512, U512) {
         let sum = |words: &[ExprId]| {
             words
@@ -4275,7 +4269,7 @@ fn halves_sum(pool: &mut ExprPool, words: &[ExprId], extra: U256) -> (ExprId, Ex
 ///
 /// Under `--profit-max` it goes on, the states whose witnesses gain most first, each asked
 /// to beat `best`, the best gain so far, which a FAIL replaces. `true` once a gain takes
-/// all the native value the other accounts held: no sequence can take more.
+/// all the native value the other contracts held ([`ceiling`]): no sequence can take more.
 fn check_profit(
     pool: &mut ExprPool,
     context: &Context<'_>,
@@ -4456,8 +4450,8 @@ fn ceiling(
     Some(held)
 }
 
-/// A state's calls for judging its gain: the steps, how many contracts each had made, and
-/// the path standing for the state.
+/// A state's calls for judging its gain: the steps, how many results of svm cheats there were
+/// after each ([`Search::made_after`]), and the path standing for the state.
 type ProfitCalls<'a> = (&'a [&'a Step], &'a [usize], &'a Path);
 
 /// Judges whether some input to `calls` gains the attackers more than `threshold`, by the
@@ -4602,6 +4596,15 @@ fn maximize(
     Ok((best, Some(low)))
 }
 
+/// Whether `state`'s constraints read a fork's unfetched slots, and if so whether an input
+/// reaches it on the chain's storage. The inputs of its witness, with each such read given
+/// the slot's value on the fork at the key they give, become its witness when they satisfy
+/// its constraints. A witness or a solver's model is free to
+/// make those values up: on INUMI, `transferFrom` from any address with an allowance it
+/// doesn't have left 101 states after one call, 23 with real values, and searching from the
+/// made-up ones ran past 5 minutes at depth 2, where hevm stops such paths. So a state with
+/// no such witness is dropped, and the search reports `Limit::ForkStorage`; one with it
+/// needs no solver to be known reachable.
 fn fork_reach(pool: &mut ExprPool, options: &Options, state: &mut State) -> ForkReach {
     // Only a fork makes such reads; without one, conjoining and walking every constraint
     // of every state would be spent for nothing.

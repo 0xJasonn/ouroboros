@@ -1,4 +1,4 @@
-//! Where the words a run's branches decide on came from (path-coverage-plan.md, part 2): a
+//! Where the words a run's branches decide on came from: a
 //! recorder that shadows each frame's stack, memory, calldata and return data with tags, and
 //! records each `JUMPI`'s condition as one. A tag names a calldata word, the caller or another
 //! value of the environment, a storage read and its key (a mapping's entry when the key is a
@@ -256,7 +256,7 @@ impl Origins {
             .find(|cond| cond.pc == pc && code(cond.code))
     }
 
-    /// `tag` as text, such as `not(load(0x…, hash(calldata[4], 0x2)))`.
+    /// `tag` as text, such as `not(load(0x…, hash(calldata[4], const)))`.
     pub fn describe(&self, tag: Tag) -> String {
         // Deep enough for a nested mapping's entry under a comparison.
         self.text(tag, 8)

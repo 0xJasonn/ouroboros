@@ -1,6 +1,7 @@
 //! Foundry's cheatcodes and halmos's svm, run by the engine: a call to either address does
-//! what the cheat says instead of running code. A selector the engine doesn't know leaves
-//! the path stuck, so a run that needs it is never reported as complete.
+//! what the cheat says instead of running code. A selector that is no cheat in forge's `Vm`
+//! reverts, as in forge; a cheat neither the engine nor the [`Host`] runs, or a selector svm
+//! doesn't have, leaves the path stuck, so a run that needs it is never reported as complete.
 
 pub mod table;
 
@@ -167,8 +168,7 @@ fn string_arg(pool: &mut ExprPool, args: &[Byte], index: usize) -> Result<String
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// `CheatcodeError(message)`, as forge reverts a failed cheat.
-/// [`cheat_args_overrun`] for arguments that may be symbolic: false where an offset or
+/// [`table::cheat_args_overrun`] for arguments that may be symbolic: false where an offset or
 /// length it reads is.
 fn args_overrun(selector: [u8; 4], args: &[Byte]) -> bool {
     let Some(params) = params_of(selector) else {
@@ -185,6 +185,7 @@ fn args_overrun(selector: [u8; 4], args: &[Byte]) -> bool {
     layout::decode(params, args.len(), &word) == Err(Stop::Overrun)
 }
 
+/// `CheatcodeError(message)`, as forge reverts a failed cheat.
 pub(super) fn cheatcode_error(message: &str) -> Vec<Byte> {
     table::cheatcode_error(message)
         .into_iter()
@@ -954,7 +955,7 @@ impl Machine {
             Cheat::GetNonce => {
                 // As `load`: an address that is no account's has nonce zero.
                 let address = arg(pool, args, 0);
-                let nonce = match self.resolve(pool, address, Lookup::Code)? {
+                let nonce = match self.resolve(pool, address, Lookup::Nonce)? {
                     Ok(Resolved::Account(account)) => self.world.nonce(account),
                     Ok(Resolved::Fresh(_)) => 0,
                     Err(cond) => return Ok(Next::Split { cond }),
@@ -973,7 +974,7 @@ impl Machine {
                         selector,
                     })
                 })?;
-                let account = match self.resolve(pool, address, Lookup::Code)? {
+                let account = match self.resolve(pool, address, Lookup::Nonce)? {
                     Ok(Resolved::Account(account)) => account,
                     Ok(Resolved::Fresh(address)) => {
                         let id = self.world.next_id();
@@ -992,7 +993,7 @@ impl Machine {
             Cheat::ResetNonce => {
                 // As `getNonce`: an address that is no account's keeps nonce zero.
                 let address = arg(pool, args, 0);
-                let account = match self.resolve(pool, address, Lookup::Code)? {
+                let account = match self.resolve(pool, address, Lookup::Nonce)? {
                     Ok(Resolved::Account(account)) => Some(account),
                     Ok(Resolved::Fresh(_)) => None,
                     Err(cond) => return Ok(Next::Split { cond }),
@@ -1007,8 +1008,7 @@ impl Machine {
                 }
             }
             Cheat::Etch => {
-                // As `store`, but a symbolic address may also be a precompile, which forge
-                // refuses.
+                // As `store`: a symbolic address may also be a precompile, which forge refuses.
                 let address = arg(pool, args, 0);
                 let account = match self.resolve(pool, address, Lookup::Call)? {
                     Ok(Resolved::Account(account)) => account,
@@ -1368,7 +1368,8 @@ impl Machine {
         Ok(())
     }
 
-    /// A Foundry cheat only the host runs, which takes concrete arguments.
+    /// A Foundry cheat only the host runs, which takes concrete arguments, but for `envOr`'s
+    /// default ([`Self::env_or_symbolic`]).
     fn host_cheat(
         &mut self,
         pool: &mut ExprPool,
@@ -1433,7 +1434,6 @@ impl Machine {
         }
     }
 
-    /// A fresh variable `width` bits wide, as a word with the bits above it zero.
     /// Kontrol's `kevm.fresh*` cheat `fresh`, whose value is named by its last argument if
     /// `named`, as Kontrol names it otherwise.
     fn kevm_fresh(
@@ -1547,6 +1547,7 @@ impl Machine {
         *(self.tx.inputs.borrow_mut().entry(key)).or_insert_with(|| pool.fresh_var(name, sort))
     }
 
+    /// A fresh variable `width` bits wide, as a word with the bits above it zero.
     fn fresh_extended(&mut self, pool: &mut ExprPool, name: &str, width: Width) -> ExprId {
         let var = self.fresh_input(pool, name, Sort::BitVec(width));
         self.created.push_back(Created::Var(var));
@@ -1673,11 +1674,11 @@ impl Machine {
         args: &[Byte],
     ) -> Result<Result<(Address, Address), ExprId>, Exit> {
         let (first, second) = (arg(pool, args, 0), arg(pool, args, 1));
-        let first = match self.resolve(pool, first, Lookup::Code)? {
+        let first = match self.resolve(pool, first, Lookup::Nonce)? {
             Ok(first) => first,
             Err(cond) => return Ok(Err(cond)),
         };
-        let second = match self.resolve(pool, second, Lookup::Code)? {
+        let second = match self.resolve(pool, second, Lookup::Nonce)? {
             Ok(second) => second,
             Err(cond) => return Ok(Err(cond)),
         };

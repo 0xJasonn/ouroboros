@@ -1,9 +1,9 @@
 //! forge's state snapshots, `vm.snapshotState` and the cheats that revert to and delete
 //! them, and halmos's `svm.snapshotStorage`.
 //!
-//! A state snapshot is the world, the block and the hashes `setBlockhash` set, as forge keeps
-//! them (the hashes in its database). Reverting to one restores storage, balances, code,
-//! nonces, transient storage, the block and those hashes, and keeps logs,
+//! A state snapshot is the world, the block and the hashes `setBlockhash` and `blobhashes` set,
+//! as forge keeps them (the block hashes in its database). Reverting to one restores storage,
+//! balances, code, nonces, transient storage, the block and those hashes, and keeps logs,
 //! pranks and the calls in progress. Snapshots live outside the world, as forge keeps them in
 //! its backend rather than its journal: one taken in a call that fails stays, and IDs never
 //! go back.
@@ -12,9 +12,9 @@
 //! of a state equal to one the path still holds gets that one's ID, and any other the next,
 //! counting from 0 across `setUp` and the test. halmos-helpers prunes a call that changed
 //! nothing with `assume(snapshotState() != snapshotState())` around it, which forge's IDs,
-//! always new, never prune. Equal is [`World::same_contents`] and the same block. Each take
-//! holds its ID, and a delete lets one go; a revert restores the newest take of the ID,
-//! which can differ from an older one in nonces and warm slots only.
+//! always new, never prune. Equal is [`World::same_contents`], the same block and the same set
+//! hashes. Each take holds its ID, and a delete lets one go; a revert restores the newest take
+//! of the ID, which can differ from an older one in nonces and warm slots only.
 //!
 //! A revert from any frame but the transaction's own is stuck: forge swaps its whole journal
 //! then, which the engine's per-frame checkpoints don't model.

@@ -38,8 +38,8 @@ impl Pairs {
         self.pairs.clear();
     }
 
-    /// The lookup in `address`'s storage that `key` is an entry of: its hash is `key` or up to
-    /// [`MAX_FIELD`] before it.
+    /// The lookup in `address`'s storage that `key` is an entry of: its hash is `key` or less
+    /// than [`MAX_FIELD`] before it.
     pub fn of(&self, address: Address, key: U256) -> Option<&Pair> {
         self.before(key).find(|pair| pair.address == address)
     }

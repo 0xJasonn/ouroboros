@@ -745,7 +745,7 @@ fn copies_pad_with_zeros() {
     expected[..2].copy_from_slice(&[0xc2, 0xc3]);
     assert_eq!(word, U256::from_be_bytes(expected));
 
-    // PUSH1 4 PUSH1 3 PUSH0 CODECOPY PUSH0 MLOAD, then the return sequence: the copied
+    // PUSH1 4 PUSH1 5 PUSH0 CODECOPY PUSH0 MLOAD, then the return sequence: the copied
     // bytes are the copy's own CODECOPY PUSH0 MLOAD PUSH0.
     let word = returned_word_in(&[0x60, 0x04, 0x60, 0x05, 0x5f, 0x39, 0x5f, 0x51], &env);
     let mut expected = [0u8; 32];
@@ -1023,7 +1023,7 @@ fn an_unbounded_symbolic_offset_forks_at_the_memory_limit() {
 
 #[test]
 fn reads_past_many_unrelated_stores_stay_cheap() {
-    // One store at a symbolic offset, then 4000 times: PUSH2 i PUSH2 32i MSTORE, and
+    // One store at a symbolic offset, then 4000 times: PUSH2 i PUSH2 32(i % 1000) MSTORE, and
     // PUSH2 0x8000 MLOAD POP, a read no store covers. Each read must jump past the
     // concrete stores instead of walking all of them, or this takes minutes.
     let mut code = with_small_symbols(&[&[0x60, 0x07], &[], &[0x52]]);
@@ -1377,7 +1377,7 @@ fn stuck_in(code: &[u8], env: &Env) -> StuckReason {
 #[test]
 fn calls_and_copies_of_symbolic_size_run_on() {
     let symbolic = with_accounts(Env::default(), &[(CALLEE, &[0x00])]);
-    // PUSH0 PUSH0 PUSH0 CALLDATASIZE PUSH0 PUSH20 callee GAS STATICCALL: the arguments
+    // PUSH0 PUSH0 CALLDATASIZE PUSH0 PUSH20 callee GAS STATICCALL: the arguments
     // are as long as the calldata.
     let mut sized = vec![0x5f, 0x5f, 0x36, 0x5f, 0x73];
     sized.extend_from_slice(CALLEE.as_slice());
@@ -1388,9 +1388,9 @@ fn calls_and_copies_of_symbolic_size_run_on() {
         outcomes(explore_with(&sized, &symbolic, &unsplit())),
         [Outcome::Halted(Halt::Stop)]
     );
-    // PUSH0 CALLDATASIZE PUSH0 PUSH0 PUSH20 callee GAS STATICCALL: an output of the
+    // CALLDATASIZE PUSH0 PUSH0 PUSH0 PUSH20 callee GAS STATICCALL: an output of the
     // calldata's size, copied as the shorter of it and the callee's empty return data.
-    let mut out_sized = vec![0x5f, 0x36, 0x5f, 0x5f, 0x73];
+    let mut out_sized = vec![0x36, 0x5f, 0x5f, 0x5f, 0x73];
     out_sized.extend_from_slice(CALLEE.as_slice());
     out_sized.extend([0x5a, 0xfa]);
     assert_eq!(
@@ -1626,7 +1626,7 @@ fn a_static_call_can_change_nothing() {
     let store = [0x60, 0x01, 0x5f, 0x55];
     let tstore = [0x60, 0x01, 0x5f, 0x5d];
     let log = [0x5f, 0x5f, 0xa0];
-    // A call with value fails inside a static call before the engine is stuck on it.
+    // A call with value fails inside a static call too.
     let send = call(0xf1, OTHER, 1, 0, 0);
     for callee in [&store[..], &tstore, &log, &send] {
         let env = with_accounts(concrete_env(), &[(CALLEE, callee), (OTHER, &store)]);

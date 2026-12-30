@@ -761,8 +761,9 @@ impl<'a> Section<'a> {
                     let [first, _] = taken;
                     taken = [i32::MIN, first];
                 }
-                // The result goes where the write-back would move it, if that slot is free:
-                // `free` checks it holds no item, so a stale hint costs a move, never a value.
+                // The result goes where the write-back would move it, if that slot is free
+                // or its value dead: `result_slot` checks, so a stale hint costs a move, never
+                // a value.
                 let d = if pushes == 1 {
                     let after = self.stack.top() + 1;
                     let d = self.result_slot(step, after)?;

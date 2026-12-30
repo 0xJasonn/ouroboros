@@ -1545,7 +1545,7 @@ fn a_mul_div_rounded_up_and_back_gains_less_than_the_divisor() {
     assert_eq!(answer, Lifted::Unsat, "{work:?}");
 }
 
-/// The distribution holds only for a sum that doesn't wrap: `2·(x + 1)` is 0, not `2·x + 2`,
+/// The distribution holds only for a sum that doesn't wrap: `d·(x + 1)` is 0, not `d·x + d`,
 /// at the largest `x`, so the query stays satisfiable.
 #[test]
 fn a_product_of_a_wrapped_sum_is_not_distributed() {

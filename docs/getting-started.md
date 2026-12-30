@@ -288,6 +288,8 @@ has a bug.
 - The [FAQ](faq.md) answers the common questions in a few lines each.
 - [`examples/`](../examples/README.md) has this token and more: overflow exploits, halmos
   sandbox puzzles, and Origin's OUSD, each with its expected verdict.
+- [Experimental features](experimental.md) finds unchecked wraps, the largest value a function
+  returns and the way code rounds.
 - The [user manual](../crates/forge/README.md) covers every option, cheatcode and verdict.
 - [EVM semantics and known limitations](../crates/forge/README.md#evm-semantics-and-known-limitations)
   lists what the model assumes. A `PASS` relies on it.

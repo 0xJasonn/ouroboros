@@ -192,7 +192,7 @@ enum Undo {
         account: usize,
         old: U256,
     },
-    /// Code a create deployed to an account that may have existed before it, holding wei.
+    /// The code of an account changed: by a create, a cheat, a delegation or `SELFDESTRUCT`.
     Code {
         account: usize,
         old: Rc<Code>,
@@ -329,8 +329,8 @@ pub(crate) struct SStore {
 /// Everything a transaction changes.
 #[derive(Clone, Debug, Default)]
 pub struct World {
-    /// Set up between transactions; a transaction changes them only through the journal, and
-    /// their storage only through `World::commit`.
+    /// Set up between transactions. A transaction changes them through the journal, but for the
+    /// slots `World::seed_slot` sets, and `World::commit` removes the slots it left at zero.
     pub accounts: IndexMap<Address, Account, FxBuildHasher>,
     /// EIP-1153 storage; emptied at the start of each transaction. Looked up, never iterated.
     transient: FxHashMap<(Address, U256), U256>,
@@ -832,7 +832,7 @@ impl World {
     }
 
     /// Slot `key` of the account at index `account`, warm, and whether it was cold; a slot
-    /// the account doesn't have enters its storage at zero.
+    /// the account doesn't have enters its storage with the fork's value, or zero without one.
     fn slot(&mut self, account: usize, key: U256) -> (Option<&mut Slot>, bool) {
         let Some((address, owner)) = self.accounts.get_index_mut(account) else {
             return (None, true);

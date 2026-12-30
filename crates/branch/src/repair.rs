@@ -4,7 +4,8 @@
 //!
 //! Candidates come from the conjuncts the model falsifies, in a fixed order: values that
 //! make a compared term hit its target, worked back to a variable through invertible
-//! operators (a product only by an odd factor, which has an inverse); then the constants
+//! operators (a product only by an odd factor, which has an inverse); values that bring a
+//! compared term into the range that flips its comparison; then the constants
 //! of those conjuncts (and their neighbours) for each variable; then a few standard values
 //! for each (1, 2, powers of two, the signed extremes, all ones); then flipped Bool
 //! variables. A candidate is kept if it makes more conjuncts hold. When none does alone,
@@ -135,7 +136,8 @@ struct Trial<'a> {
     model: Model,
     values: Values,
     undo: Vec<Undo>,
-    /// Nodes forgotten so far, each evaluated again if it is read.
+    /// Nodes forgotten so far, each evaluated again if it is read, with signatures and stores
+    /// weighted by their cost.
     work: usize,
 }
 
@@ -484,9 +486,9 @@ fn improves(
     (broken < fixed).then_some(now)
 }
 
-/// Makes `first`, then for each equality that fails after it, a change of a variable not
-/// changed before that solves it, in conjunct order: one level of follow-up changes. False
-/// if none of them can be solved that way.
+/// Makes `first`, then for each equality that fails after it, a change that solves it, of a
+/// variable not changed before or an unknown function's entry, in conjunct order: one level of
+/// follow-up changes. False if none of them can be solved that way.
 fn followed(trial: &mut Trial<'_>, conjuncts: &[ExprId], first: Change) -> bool {
     let pool = trial.pool;
     let mut changed = Vec::new();
@@ -630,7 +632,8 @@ impl Candidates<'_> {
     }
 }
 
-/// Makes each side of a comparison hit the other side's value, or just miss it.
+/// Makes each side of a comparison hit the other side's value, or just miss it, or take 0 or
+/// its largest value.
 fn hit_targets(
     pool: &ExprPool,
     evaluator: &mut Evaluator<'_>,
@@ -1409,7 +1412,7 @@ fn odd_inverse(k: U256) -> Option<U256> {
     Some(x)
 }
 
-/// How many nodes [`sweep`] may evaluate in all, a few milliseconds' work.
+/// How many nodes each of [`sweep`]'s budgets allows, a few milliseconds' work.
 const SWEEP_NODES: usize = 1 << 22;
 
 /// A model that satisfies every conjunct, found by moving one variable at a time, the
@@ -1425,8 +1428,8 @@ const SWEEP_NODES: usize = 1 << 22;
 /// Then, between each two neighbouring points whose conjuncts' truths differ, each
 /// conjunct that flips is bisected on its own truth down to two adjacent values: a strict
 /// comparison's `c + 1`, and the edge of a checked operation's guard, which no constant
-/// names, where a nonlinear term crosses its bound. Both values are tried. Bisection finds one flip per pair of points, wherever
-/// the conjunct flips more often between them.
+/// names, where a nonlinear term crosses its bound. Both values are tried. Bisection finds one
+/// flip per pair of points, wherever the conjunct flips more often between them.
 ///
 /// Before that bisection, the points no constant names: where a divisor changes sign or a
 /// product starts to wrap ([`Singular`]). Between neighbouring points where one does, it is
@@ -1437,14 +1440,14 @@ const SWEEP_NODES: usize = 1 << 22;
 /// an edge first. Only for a variable where some signed division's divisor changes sign between
 /// the constants: a product's wrap alone is what checked arithmetic guards, and an unsigned
 /// divisor has no sign. Read as signed, any input an unsigned division divides by changes it
-/// somewhere, which cost Uniswap's `mulDiv` checks 80% of their time for no model. A model found here gives the
-/// path a witness at its branch, so the path runs before the unwitnessed ones (the engine's
-/// `defer_unwitnessed`): only at the final query would the path come too late. The points
-/// near the edges and the bands each have a budget of [`SWEEP_NODES`]; the conjuncts'
-/// bisection has what the constants left of theirs.
+/// somewhere, which cost Uniswap's `mulDiv` checks 80% of their time for no model. A model
+/// found here gives the path a witness at its branch, so the path runs before the unwitnessed
+/// ones (the engine's `defer_unwitnessed`): only at the final query would the path come too
+/// late. The points near the edges and the bands each have a budget of [`SWEEP_NODES`] for
+/// each variable; the constants and the conjuncts' bisection share one across all of them.
 ///
 /// `None` where the conjuncts apply an unknown function, whose table a change would have
-/// to carry ([`Trial::carry`]), or once [`SWEEP_NODES`] are spent. It never proves anything
+/// to carry ([`Trial::carry`]), or once that shared budget is spent. It never proves anything
 /// unsatisfiable.
 pub(crate) fn sweep(pool: &ExprPool, conjuncts: &[ExprId], witness: &Model) -> Option<Model> {
     let conjuncts = flatten(pool, conjuncts);

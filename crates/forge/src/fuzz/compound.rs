@@ -35,8 +35,8 @@ use super::{Context, Step, calldata};
 use crate::replay::{self, Call};
 
 /// The most calls a sequence that compounds has. A price that grows by half a round takes 120
-/// rounds from a wei to a thousand ether, more than [`super::climb::LONGEST`] allows; no other
-/// search makes a sequence this long.
+/// rounds from a wei to a thousand ether, at two calls a round more than
+/// [`super::climb::LONGEST`] allows; no other search makes a sequence this long.
 pub(super) const LONGEST_COMPOUND: usize = 512;
 
 /// An amount to find in a call's dividends: a prime no pool's numbers are likely a multiple of.
@@ -162,9 +162,10 @@ fn roundings(quotients: &[(U256, U256)], amount: U256) -> Vec<(U256, U256)> {
         .collect()
 }
 
-/// Whether the last [`ROUNDS`] of `gains`, each a round's, make at least a quarter more than as
-/// many before them did: a gain of the same each round, or one that grows by the same, falls
-/// behind that, and a price that grows in proportion doesn't.
+/// Whether the last [`ROUNDS`] rounds gain over a quarter more than as many before them did,
+/// `values` being the value after each, or there are too few to tell: a gain of the same each
+/// round, or one that grows by the same, falls behind that, and a price that grows in proportion
+/// doesn't.
 fn compounds(values: &[I256]) -> bool {
     let at = |back: usize| Some(*values.get(values.len().checked_sub(1 + back)?)?);
     let (Some(now), Some(before), Some(first)) = (at(0), at(ROUNDS), at(2 * ROUNDS)) else {
@@ -414,7 +415,8 @@ impl<'s, 'c, 'i, 'a> Compound<'s, 'c, 'i, 'a> {
     }
 
     /// The best sequence that starts with `before`, the calls that led to the loaded state: from
-    /// there, and from after each call that takes a divisor down. `lead` is offered them all.
+    /// after each call that takes a divisor down and, one time in four, from there. `lead` is
+    /// offered them all.
     fn search(&mut self, before: &[Step], lead: &mut Lead) -> Option<Found> {
         let from = self.tree.loaded();
         // How many units round well differs by pool: a price of three halves is stuck at two, one

@@ -8,8 +8,8 @@ publish.workspace = true
 
 [dependencies]
 alloy-primitives = { version = "1.8.1", default-features = false }
-# The blocks a fuzz campaign's calls ran, for its line coverage (`cover.rs`); already in the
-# lockfile through ouroboros-forge.
+# Sets of instructions, pcs and blocks: the analysis (`code.rs`, `fast.rs`) and a campaign's
+# coverage (`cover.rs`, `track.rs`); already in the lockfile through ouroboros-forge.
 fixedbitset = "0.5.9"
 # The World's maps: insertion-ordered, with a fixed hasher, so runs repeat (`clippy.toml`).
 indexmap = "2.15.0"
@@ -39,7 +39,9 @@ k256 = { version = "0.13.4", default-features = false, features = ["ecdsa"] }
 proptest = "1.12.0"
 # `optional_eip3607`: the fuzz-corpus replay deploys from an address that has code, as hevm allows.
 revm = { version = "43.0.3", features = ["optional_eip3607"] }
-# Reads the JSON geth's and evmone's t8n tools write (`tests/t8n.rs`); already in the lockfile through revm.
+# Reads the JSON geth's and evmone's t8n tools write (`tests/t8n.rs`), mainnet blocks
+# (`tests/mainnet.rs`) and the fuzz corpora (`tests/cfg_contexts.rs`); already in the lockfile
+# through revm.
 serde_json = "1.0.157"
 
 [[bench]]

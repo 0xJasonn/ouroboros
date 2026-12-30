@@ -7,8 +7,8 @@ Guidance for AI coding agents working in this repository.
 ouroboros is a symbolic execution engine for the EVM that runs a Foundry project's `check_` and
 `invariant_` tests, halmos-style, plus a concrete interpreter that fuzzes and replays
 counterexamples. The repository is a Cargo workspace: crates live under `crates/`, Solidity
-fixtures under `crates/forge/tests/fixtures/`, and differential crates under `fuzz/`: the
-evm2 one in the workspace, the evm-smith one outside it (its license).
+fixtures under `crates/forge/tests/fixtures/`, and two crates under `fuzz/`: the evm2
+benchmarks in the workspace, the evm-smith differential tests outside it (its license).
 Plans, logs and benchmark results live outside the repository, in the directory
 `$OUROBOROS_WORK` names.
 
@@ -49,7 +49,8 @@ as separate steps under a free-space watchdog, and end each step with
 - `crates/concrete`: the concrete interpreter: exact gas, fuzzing, counterexample replay
 - `crates/fork`: a chain's state at one block over JSON-RPC, shared by both interpreters and
   kept in memory and on disk
-- `fuzz/`: differential crates against evm2 and generated programs
+- `fuzz/`: `evm2-bench`, speed against evm2 and revm and the execution spec tests' runner, and
+  `evm-smith-diff`, differential tests on generated programs
 
 For work under `crates/evm`, `crates/expr`, `crates/branch`, `crates/arith` or `crates/smt`, read
 `crates/evm/AGENTS.md` first: it holds the engine's invariants (halts as data, stuck paths,
@@ -110,7 +111,8 @@ performance. Plain, factual words. End with the `Co-Authored-By` line.
 
 ## Notes
 
-- Development is local: no remote, pushes, PRs or published crates. Shipping is a local commit.
+- Shipping is a local commit. The remote, `github` (github.com/0xJasonn/ouroboros), is public:
+  push or open a PR only when the user asks. No crate is published.
 - `~/ouroboros` has `main` checked out, which trails the work in the `wt` worktrees
   (`~/ouroboros.<branch>`). Before reading code, run
   `git for-each-ref --sort=-committerdate refs/heads` and read the newest branch's worktree,

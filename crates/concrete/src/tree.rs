@@ -26,8 +26,8 @@ impl State {
     /// The state the tree began from.
     pub const ROOT: Self = Self(0);
 
-    /// Its index among the tree's states, in the order they were kept, for data a fuzzer
-    /// keeps beside the tree.
+    /// Its index among the tree's states, for data a fuzzer keeps beside the tree. A state
+    /// kept later may take the index of one the tree dropped.
     pub fn index(self) -> usize {
         self.0
     }

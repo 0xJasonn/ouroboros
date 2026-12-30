@@ -5,7 +5,7 @@ import {Cheats} from "./Cheats.sol";
 
 // Invariant tests. Each test contract's comment gives the runner's verdicts, and forge
 // 1.8.5's where they differ. forge runs every invariant 500 calls deep; the runner runs
-// `--invariant-depth` (2 by default).
+// `--invariant-depth` (2 by default), and prints a PASS only up to that depth as BOUNDED.
 
 struct FuzzSelector {
     address addr;

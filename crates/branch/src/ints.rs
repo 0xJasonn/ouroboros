@@ -9,7 +9,7 @@
 //! evaluation.
 //!
 //! The translation talks to its back end through [`Backend`], in the order it builds the
-//! encoding: `ouroboros_arith::Solver` today (stage 2B, [`crate::lift`]).
+//! encoding: `ouroboros_arith::Solver` (stage 2B, [`crate::lift`]) or Z3 ([`crate::nia`]).
 
 mod signed;
 
@@ -30,8 +30,8 @@ use crate::Bounds;
 /// Shift amounts with at most this many possible values become a case per value.
 const SHIFT_VALUES: usize = 64;
 
-/// Divisions by a variable whose ordered pairs get monotonicity axioms; each pair is checked
-/// against every model that gets a product wrong, so they are capped.
+/// Divisions, by a variable or by a constant, whose ordered pairs get monotonicity axioms; each
+/// pair is checked against every model that gets a product wrong, so they are capped.
 const PAIRED_DIVISIONS: usize = 16;
 
 /// Ordered pairs of products sharing a factor that get monotonicity axioms (see
@@ -39,7 +39,7 @@ const PAIRED_DIVISIONS: usize = 16;
 const PAIRED_PRODUCTS: usize = 64;
 
 /// Runs of ones a constant mask may have for `&`, `|` and `^` to be lifted exactly; each costs
-/// up to two remainders. Masks with more keep the bounds.
+/// up to two remainders. With more, `&` and `|` keep only bounds, and `^` is a free word.
 const MASK_RUNS: usize = 8;
 
 /// What the translation needs from a solver: variables, literals for linear constraints, clauses,
@@ -65,7 +65,6 @@ pub(crate) trait Backend {
 
     fn add_clause(&mut self, lits: &[Lit]);
 
-    /// `p = x·y`.
     /// `x rel constant` as a literal.
     fn bound(&mut self, x: usize, rel: Rel, constant: Rat) -> Lit {
         self.atom(&Constraint {
@@ -75,6 +74,7 @@ pub(crate) trait Backend {
         })
     }
 
+    /// `p = x·y`.
     fn product(&mut self, p: usize, x: usize, y: usize);
 
     /// A valid clause of constraints, for the back end to add when a model breaks it.
@@ -552,7 +552,7 @@ impl<'a, B: Backend> Lifter<'a, B> {
             Some(d) => self.divmod(dividend, &rat(d), upper),
             None => {
                 // y = 0 → r = 0; otherwise x = y·q + r with r < y, with y·q a product. The
-                // Z3 encoding has the bounds only, which leaves r free below min(x, y).
+                // encoding of `cuts` has the bounds only, which leaves r free below min(x, y).
                 // x < y → r = x is linear and spares the product lemmas.
                 let q = self.var(&Rat::ZERO, upper);
                 let r = self.var(&Rat::ZERO, upper);
@@ -751,8 +751,8 @@ impl<'a, B: Backend> Lifter<'a, B> {
     }
 
     /// A variable for `x · y`, bounded by the factors' bounds, which the solver keeps equal to
-    /// the product for the first [`PRODUCTS`] of a query. The clauses for a zero factor are
-    /// implied, but cheap to state up front.
+    /// the product for the first [`Backend::PRODUCTS`] of a query. The clauses for a zero factor
+    /// are implied, but cheap to state up front.
     ///
     /// A side's constant factor comes out first, `x·(c·z) = c·(x·z)`, so a product pinned to a
     /// value `c` doesn't divide fails the solver's GCD test at once: SyntheticManyBranch's

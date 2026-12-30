@@ -255,7 +255,7 @@ contract Lock {
 }
 
 /// The same lock behind what a sequence's call can be sent and wait: the pair is the value
-/// sent and an argument, and it pays only a day after.
+/// sent and an argument, and it pays only an hour after.
 contract TimedLock {
     int256 public paid;
     int256 owed;

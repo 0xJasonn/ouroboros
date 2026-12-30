@@ -695,7 +695,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(1024))]
 
     /// Generated programs on each fork: its instructions and their gas. The call and create
-    /// generators use PUSH0 and RETURNDATASIZE, so only
+    /// generators use PUSH0 and RETURNDATASIZE, so
     /// [`what_each_fork_changed_matches_evm2_and_the_engine`] runs calls and creates there.
     #[test]
     fn each_fork_matches_evm2_and_the_engine(
@@ -1933,7 +1933,7 @@ fn what_each_fork_changed_matches_evm2_and_the_engine() {
         (create(0xf0, &[0x60, 0x01, 0x60, 0x00, 0xf3]), 0, vec![]),
         (create(0xf5, &[0x60, 0x01, 0x60, 0x00, 0xf3]), 0, vec![]),
     ];
-    // Each instruction added after Frontier, with operands.
+    // Each instruction Homestead to Istanbul added, with operands (CREATE2 is above).
     for op in [
         0x1b, 0x1c, 0x1d, 0x3d, 0x3e, 0x3f, 0x46, 0x47, 0xf4, 0xfa, 0xfd,
     ] {

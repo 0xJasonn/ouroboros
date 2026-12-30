@@ -1,7 +1,8 @@
-//! forge's `vm.addr`, `vm.sign` and `vm.signCompact`, and the `ecrecover` precompile. A
-//! key or signature the path doesn't decide is valid or not splits the call first
-//! ([`Machine::validity_split`]), so each runs with its outcome known: a key outside `[1, n)` reverts as forge does, and a
-//! signature the precompile rejects returns no data.
+//! forge's `vm.addr`, `vm.sign` and `vm.signCompact`, its cheats that sign and attach EIP-7702
+//! delegations, and the `ecrecover` precompile. A key or signature the path doesn't decide is
+//! valid or not splits the call first ([`Machine::validity_split`]), so each runs with its
+//! outcome known: a key outside `[1, n)` reverts as forge does, and a signature the precompile
+//! rejects returns no data.
 
 use std::rc::Rc;
 

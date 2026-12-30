@@ -148,9 +148,7 @@ impl State {
     /// compares as never written. `reachable` says that the witness, or another model,
     /// satisfies every constraint with the real hash functions, so those constraints can
     /// be dropped; otherwise they stay.
-    /// The result has no witness and nothing created, which comparing doesn't read. A
-    /// state whose code has symbolic bytes, which renaming can't rewrite, keeps its
-    /// variables and every constraint.
+    /// The result has no witness and nothing created, which comparing doesn't read.
     pub fn identity(&self, pool: &mut ExprPool, reachable: bool) -> Result<Self, SortError> {
         let mut identity = Self {
             world: self.world.canonical(),
@@ -239,7 +237,8 @@ impl State {
     /// Whether every concrete state this one holds is one `parent` holds too, by SmarTrim's
     /// NoModify rule (Song, Han and So, FSE 2026), for a state that transactions from
     /// `parent` left, whose constraints therefore imply the parent's: it holds the same of
-    /// everything but storage and balances, and the branch checker
+    /// everything but storage, balances and the nonces no code can read ([`World::usable_nonces`]),
+    /// and the branch checker
     /// proves within `budget` that no slot or balance either wrote can read differently
     /// under its constraints. Such a state adds nothing to a search that has the parent,
     /// which has as many transactions left or more. `false` when that isn't proved.
@@ -398,8 +397,8 @@ impl State {
 
     /// This state with each expression it holds outside its constraints replaced by `f`'s
     /// image of it: the world, the block, the state snapshots, the arbitrary-storage
-    /// values, a pending prank's accounts, the mocks, the set block hashes, the blob hashes and the records. A field added to [`State`] that holds
-    /// expressions belongs here.
+    /// values, a pending prank's accounts, the mocks, the set block hashes, the blob hashes and
+    /// the records. A field added to [`State`] that holds expressions belongs here.
     fn map_parts(&self, f: &mut impl FnMut(ExprId) -> ExprId) -> Self {
         Self {
             world: self.world.map_exprs(f),

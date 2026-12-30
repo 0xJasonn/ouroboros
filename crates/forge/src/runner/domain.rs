@@ -9,8 +9,11 @@
 //! with the reason, as the values it would have allowed or refused are unknown. Echidna's
 //! constraint discovery counts such paths as successes. A domain is [`Label::Exact`] once one
 //! query shows no point of the product of its boxes leaves the path; else a hint, which
-//! ignores relations between inputs. The work budget is a count of paths and queries, not a
-//! time, so a request answers the same way on every run.
+//! ignores relations between inputs. The work budget counts paths, machines and queries, and
+//! limits the time too, so a request the time cuts may answer differently on another run.
+//!
+//! A request with a [`Goal`] instead stops at the first path that gets there, which may end
+//! another way.
 
 use std::time::{Duration, Instant};
 
@@ -21,7 +24,7 @@ use ouroboros_concrete::Novelty;
 use ouroboros_evm::abi::{ArgValue, Scalar};
 use ouroboros_evm::{
     Byte, Calldata, Config, Env, Halt, InitialStorage, Input, Opcode, Outcome, Path, Program,
-    State, To, TxInput, Word, explore_tx_until,
+    State, To, TxInput, Word, explore_tx_until, without_metadata,
 };
 use ouroboros_expr::{
     BinOp, ExprId, ExprPool, Interpretation, Model, Node, Sort, Value, VarId, Width, eval,
@@ -84,15 +87,14 @@ pub struct Request<'a> {
     pub max_value: U256,
     pub budget: Budget,
     /// A scalar argument a storage key is made of, such as the reserve a `between` clamp picks
-    /// keying every mapping read, is fixed at its value here once a path shows one: a
+    /// keying every mapping read, is fixed ([`Keyed`] says at what) once a path shows one: a
     /// symbolic key aliases every slot it may hit, which took Aave's Spoke handlers past their
-    /// time, where with the reserve fixed they answered in milliseconds (input-domains design,
-    /// 16). The other arguments stay symbolic, so a domain is one argument's range at the
+    /// time, where with the reserve fixed they answered in milliseconds. The other arguments stay symbolic, so a domain is one argument's range at the
     /// others' values, and its box of a fixed argument is that one value.
     pub args: Option<&'a [ArgValue<U256>]>,
     /// The sender and value of the call the request was asked at. With them, and `args`,
     /// the request keeps only the call's numbers symbolic: the sender is this one, each
-    /// top-level argument that isn't an integer is fixed at its value in `args` (an address
+    /// top-level scalar that isn't an integer is fixed at its value in `args` (an address
     /// only if it is in the address pool: else it stays a pool member or a fresh one, as in
     /// a raw handler the fuzzer's own address is rarely the account the call needs, such as
     /// Aave's `onBehalfOf`, which must be the actor), and a payable
@@ -108,9 +110,9 @@ pub struct Request<'a> {
     /// `updateDynamicReserveConfig`, whose two clamped ids key every read, that was the first
     /// of two explorations of each request.
     pub keyed: &'a [Keyed],
-    /// For a gap request, the branch to reach: the exploration stops at the first path that
-    /// runs it, which is the answer's one domain, whatever its outcome, as a gap may end in a
-    /// revert.
+    /// What to reach, if anything: the exploration stops at the first path that gets there,
+    /// which is the answer's one domain. For a gap's branch its outcome doesn't matter, as a
+    /// gap may end in a revert.
     pub goal: Option<&'a Goal>,
 }
 
@@ -125,10 +127,10 @@ pub enum Goal {
         jumped: bool,
     },
     /// Anything the campaign's coverage lacks, as told before solving: a relevant side no
-    /// kept path takes, or a write to a slot with a concrete key no kept call changed, on a
-    /// path that returns or fails an assertion. The campaign keeps no state a reverting call
-    /// made, so a side only such a path takes is no answer: in a Chimera harness most new
-    /// sides are a handler's failed `require`.
+    /// kept path takes, on a path that returns or fails an assertion, or a write to a slot
+    /// with a concrete key no kept call changed, on one that returns. The campaign keeps no
+    /// state a reverting call made, so a side only such a path takes is no answer: in a
+    /// Chimera harness most new sides are a handler's failed `require`.
     Novel(Novelty),
 }
 
@@ -144,16 +146,21 @@ impl Goal {
                 pc,
                 jumped,
             } => access.branches.iter().any(|branch| {
-                branch.jumped == *jumped && branch.pc.get() == *pc && accounts.contains(&branch.code)
+                branch.jumped == *jumped
+                    && branch.pc.get() == *pc
+                    && accounts.contains(&branch.code)
             }),
             Self::Novel(novelty) => {
-                matches!(
+                let ended = matches!(
                     path.outcome,
                     Outcome::Halted(Halt::Stop | Halt::Return(_)) | Outcome::AssertionFailed { .. }
-                ) && access
-                    .branches
-                    .iter()
-                    .any(|branch| novelty.side(branch.code, branch.pc.get(), branch.jumped))
+                );
+                // Only a path that returns lists writes, so they need no check of how it ended.
+                (ended
+                    && access
+                        .branches
+                        .iter()
+                        .any(|branch| novelty.side(branch.code, branch.pc.get(), branch.jumped)))
                     || access.writes.iter().any(|write| {
                             matches!(write.key, Word::Concrete(key) if novelty.slot(write.account, key))
                         })
@@ -208,10 +215,9 @@ pub struct Answer {
     /// answer, which the campaign doesn't ask again for when it is empty.
     pub exhausted: bool,
     /// Whether every input the request covers reverts or runs the path of one of `found`:
-    /// nothing cut it, every path that returned has a witness, no fork's sides went on as
-    /// one path, and its arguments have one shape, not a sample of lengths. Only then does
-    /// a path no witness runs have no input from this state (input-domains design, section
-    /// 13: refuted).
+    /// nothing cut it, every path that returned has a witness, no input was fixed at a value,
+    /// and its arguments have one shape, not a sample of lengths. Only then does
+    /// a path no witness runs have no input from this state.
     pub complete: bool,
     /// Whether a novelty request's answer is a path that changes storage, none being novel.
     pub fallback: bool,
@@ -255,7 +261,7 @@ pub enum Ending {
     /// `unsat`, or its queries ran out.
     Unsolved,
     /// Nothing ran out, but the exploration doesn't show that no call reaches the goal: a
-    /// path stuck, an argument fixed at a value, lengths sampled, or merged diamonds.
+    /// path stuck, an input fixed at a value, or lengths sampled.
     Partial,
 }
 
@@ -301,7 +307,7 @@ pub struct Spent {
     pub sides: u64,
     /// Machines followed.
     pub machines: usize,
-    /// Arguments fixed at the request's values because a storage key was made of them.
+    /// Arguments fixed because a storage key was made of them.
     pub fixed: usize,
     /// Paths explored, those that returned and those stuck.
     pub paths: usize,
@@ -582,7 +588,7 @@ pub fn request(
             }
             (_, hit) => hit,
         };
-        // A gap request answers with the path that reached its goal, if one did, alone.
+        // A goal request answers with the path that reached its goal, if one did, alone.
         let paths = match (request.goal, hit) {
             (None, _) => exploration.paths,
             (Some(_), Some(at)) if at < exploration.paths.len() => {
@@ -658,26 +664,18 @@ pub fn request(
 }
 
 /// Whether `code` may see its caller: it reads `CALLER` or `ORIGIN`, or runs other code in
-/// its own frame, where `CALLER` is its caller still. The compiler's metadata at the end, a
-/// CBOR map whose length the last two bytes give, isn't code and is left out.
+/// its own frame, where `CALLER` is its caller still. The compiler's metadata isn't code and is
+/// left out.
 fn reads_sender(code: &[u8]) -> bool {
-    let code = match code {
-        [.., high, low] => {
-            let trailer = usize::from(u16::from_be_bytes([*high, *low])) + 2;
-            code.len()
-                .checked_sub(trailer)
-                .filter(|&end| matches!(code.get(end), Some(0xa1..=0xa4)))
-                .and_then(|end| code.get(..end))
-                .unwrap_or(code)
-        }
-        _ => code,
-    };
-    Program::decode(code).instrs().iter().any(|instr| {
-        matches!(
-            instr.op,
-            Opcode::Caller | Opcode::Origin | Opcode::DelegateCall | Opcode::CallCode
-        )
-    })
+    Program::decode(without_metadata(code))
+        .instrs()
+        .iter()
+        .any(|instr| {
+            matches!(
+                instr.op,
+                Opcode::Caller | Opcode::Origin | Opcode::DelegateCall | Opcode::CallCode
+            )
+        })
 }
 
 /// The top-level scalar arguments of `args` a request asked at a call fixes at their

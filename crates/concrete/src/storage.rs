@@ -22,8 +22,8 @@ pub(crate) struct Symbolic {
     accounts: BTreeMap<Address, (ArrayValue, BTreeSet<U256>)>,
     /// The slots already given their path value, as the account's storage before the run.
     initialized: BTreeSet<(Address, U256)>,
-    /// The depth of the frame each enable belongs to, once the frame that ran it returned to
-    /// its caller. The engine can't undo an enable in a call that fails
+    /// The depth of the frame each enable belongs to: the one that ran it, then, once that
+    /// returned, its caller. The engine can't undo an enable in a call that fails
     /// (`StuckReason::EnableReverted`), so no path goes through one.
     enabled_at: Vec<usize>,
 }
@@ -58,7 +58,8 @@ pub(crate) struct StorageCheats {
     pub(crate) symbolic: Symbolic,
     arbitrary: BTreeMap<Address, Arbitrary>,
     /// The accounts `copyStorage` copied a marked account's storage to: the source, and the
-    /// slots `vm.store` set at the copy, which keep their values.
+    /// slots `vm.store` set at the source before the copy or at the copy since, which keep
+    /// their values.
     copies: BTreeMap<Address, (Address, BTreeSet<U256>)>,
     /// How many marks there have been, which numbers each one.
     marks: u32,

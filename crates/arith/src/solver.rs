@@ -37,7 +37,7 @@ const CELL_LEMMAS: usize = 8;
 /// [`Arith::cells`]).
 const CELL_ROUNDS: u64 = 4;
 
-/// The [`Solver::by_sat_var`] entry of a SAT variable that is no atom's.
+/// The [`Arith::by_sat_var`] entry of a SAT variable that is no atom's.
 const NO_ATOM: u32 = u32::MAX;
 
 /// Work limits for a solver, counted over all its solves. Each counts work, never time, so an
@@ -50,8 +50,8 @@ pub struct Limits {
     pub pivots: u64,
     /// Branch-and-bound splits on fractional integer variables.
     pub branches: u64,
-    /// Rounds of theory lemmas: bounds the rows imply, and refinements of products the model
-    /// got wrong.
+    /// Rounds of theory lemmas: bounds the rows or products imply, and lemmas about products.
+    /// Rounds of cell lemmas, of only axioms and of only narrow product bounds don't count.
     pub lemmas: u64,
     /// Big-number arithmetic, in 64-bit words of the operands ([`crate::rat_work`]).
     pub arith: u64,
@@ -72,10 +72,11 @@ pub enum Answer {
     /// A value for every variable, integral where the variable is an integer, that satisfies
     /// the clauses.
     Sat(Vec<Rat>),
-    /// Every theory conflict on the way had a checked Farkas certificate.
+    /// Every conflict among the rows or equations on the way had a checked certificate, Farkas
+    /// or GCD. Two contradicting bounds on one variable need none.
     Unsat,
-    /// A limit ran out, or a theory conflict failed its certificate check (an engine bug, so
-    /// the answer is withheld rather than trusted).
+    /// A limit ran out, or a theory conflict or lemma failed its check (an engine bug, so the
+    /// answer is withheld rather than trusted).
     Unknown,
 }
 
@@ -414,7 +415,7 @@ impl Solver {
 }
 
 /// A constraint in normal form: `subject rel constant`, where the subject is one of the caller's
-/// variables or a slack for a sum, and `terms` is the subject over the caller's variables.
+/// variables or a slack for a sum.
 struct Normal {
     subject: Var,
     integer: bool,
@@ -902,7 +903,7 @@ impl Arith {
     /// variables. Only bounds worth asserting count, by the rule rows use. Whether any was added.
     ///
     /// A round counts toward the lemma limit only if some new bound leaves its variable a range
-    /// of more than 256 values. Narrower ranges hold finitely many bounds, so those rounds end
+    /// wider than 256. Narrower ranges hold finitely many bounds, so those rounds end
     /// on their own; counted, the case search of OpenZeppelin's InvMod17 steps through factors
     /// below 17 ran past the limit, where creep across a 256-bit range is what the limit is for.
     fn propagate_products(&mut self, acts: &mut TheoryArg<'_>) -> bool {
@@ -956,9 +957,9 @@ impl Arith {
     /// once per product, factor and value; whether there was one. Z3's nonlinear solver
     /// linearizes monomials with fixed variables the same way. Without it only a wrong model
     /// pins a product, and a Solady sqrt query, with `181 << s` fixed at 181, branched through
-    /// the shifted product's values one bisection at a time. The fractional path runs this last
-    /// before branching: earlier, the new rows sent 24 Sat queries of F23 and Quotient past
-    /// the lemma limit, and on the integral path it lost 2 more.
+    /// the shifted product's values one bisection at a time. The fractional path runs this after
+    /// the bounds' propagation: earlier, the new rows sent 24 Sat queries of F23 and Quotient
+    /// past the lemma limit, and on the integral path it lost 2 more.
     fn linearize(&mut self, acts: &mut TheoryArg<'_>) -> bool {
         let mut added = false;
         for k in 0..self.products.len() {
@@ -991,7 +992,7 @@ impl Arith {
     }
 
     /// `x = a → p = a·y` for `p = x·y`; whether it was added (an atom that normalizes to a
-    /// constant, as `p = 1·x` when `p` is `x`, needs no lemma).
+    /// constant, as `p = 1·y` when `p` is `y`, needs no lemma).
     fn pin(&mut self, p: usize, x: usize, y: usize, a: &Rat, acts: &mut TheoryArg<'_>) -> bool {
         let atoms = [
             Constraint {
@@ -1321,7 +1322,7 @@ impl Arith {
     }
 
     /// The literal for `c`, with atoms made on fresh SAT variables from `acts`. `None` when no
-    /// variable is left, which the product lemmas never produce: `p` keeps coefficient 1.
+    /// variable is left, as when a product is its own factor (see [`Arith::pin`]).
     fn lemma_atom(&mut self, c: &Constraint, acts: &mut TheoryArg<'_>) -> Option<Lit> {
         let normal = self.normalize(c)?;
         let (index, positive) = self.atom_for(&normal, || acts.new_var_default());
@@ -1981,8 +1982,8 @@ impl Arith {
             return false;
         };
         let (low, high) = poly::integer_cell(q, x0);
-        // The cell is checked again: no root in it, and the constraint fails at its ends. A
-        // cell that fails would be an engine bug; withhold the answer.
+        // The cell is checked again: the constraint fails at its ends, and, when it has both, no
+        // root is in it. A cell that fails would be an engine bug; withhold the answer.
         let (fails_at_ends, free) = match (&low, &high) {
             // No integer between `x0` and a root on either side: nothing to evaluate.
             (Some(l), Some(h)) if l > h => (true, true),

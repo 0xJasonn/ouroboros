@@ -54,8 +54,6 @@ pub(crate) struct Block {
     pub(crate) chain_id: u64,
 }
 
-/// What the cheats need of the world a replay runs: its accounts, storage and block, read
-/// and changed through the backend's journal, so a revert undoes the change.
 /// What a backend's [`World`] hands the cheats to keep: types without the lifetimes of the
 /// backend's borrows, so the cheats can outlive each hook's view of the world.
 pub(crate) trait Backend {
@@ -66,6 +64,8 @@ pub(crate) trait Backend {
     type Isolated;
 }
 
+/// What the cheats need of the world a replay runs: its accounts, storage and block, read
+/// and changed through the backend's journal, so a revert undoes the change.
 pub(crate) trait World {
     type Backend: Backend;
 
@@ -183,11 +183,12 @@ pub(crate) struct Cheats<'a, B: Backend> {
     /// The path's generated values, by account, slot and epoch. Wherever the backend
     /// generates one, the path did, as its trigger could hold there.
     generated: BTreeMap<(Address, U256, u32), U256>,
-    /// `expectRevert`, `expectEmit`, `expectCall` and `assumeNoRevert`. As in forge, no
-    /// revert undoes them.
+    /// `expectRevert`, `expectEmit`, `expectCall`, `expectCreate` and `assumeNoRevert`. As in
+    /// forge, no revert undoes them.
     pub(crate) expectations: Expectations,
     pub(crate) mocks: Mocks,
-    /// `registerSloadHook` and `registerSstoreHook`. As in forge, no revert undoes them.
+    /// `registerSloadHook`, `registerSstoreHook` and `registerMappingSstoreHook`. As in forge,
+    /// no revert undoes them.
     pub(crate) hooks: Hooks,
     /// `recordLogs` and `record`. As in forge, no revert undoes them.
     pub(crate) records: Records,

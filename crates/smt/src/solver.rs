@@ -46,7 +46,8 @@ pub enum SolverError {
 /// A solver final queries can be raced on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SolverKind {
-    /// The configured solver: every race runs it, and its model is the one reported.
+    /// The configured solver: every race runs it, and its model is the one reported unless
+    /// the first `sat` decides ([`Solver::with_race_fastest`]) or it reaches its limit.
     Bitwuzla,
     /// cvc5 with bit-vectors solved as integers (`--solve-bv-as-int=iand`).
     Cvc5,
@@ -183,14 +184,15 @@ pub struct Checked {
 
 /// Final queries run as external processes, one per solver and query. With workers,
 /// queries announced with [`Self::prefetch`] are solved ahead, several at once, and
-/// [`Self::check`] takes their answers in whatever order it asks for them, so what it
-/// returns is the same as without workers.
+/// [`Self::check`] takes their answers in whatever order it asks for them, so without
+/// rivals what it returns is the same as without workers.
 ///
 /// With workers and rivals, each query is raced: the solver that has done best on the
 /// test's queries of its class starts first, the others join if it hasn't answered
-/// within a learned delay, and the first `unsat` decides. A rival's `sat` waits for
-/// Bitwuzla's model, which is the one reported unless Bitwuzla reaches its limit; two
-/// solvers that disagree make the answer unknown.
+/// within 0.25 s, or at once on a nonlinear query, and the first `unsat` decides. A rival's
+/// `sat` waits for Bitwuzla's model, which is the one reported unless Bitwuzla reaches its
+/// limit, and two solvers that disagree make the answer unknown; under
+/// [`Self::with_race_fastest`] the first `sat` decides too.
 #[derive(Debug, Clone)]
 pub struct Solver {
     program: PathBuf,
@@ -1055,9 +1057,8 @@ fn read_model(pool: &ExprPool, requests: &[ExprId], output: &str) -> Result<Mode
     Ok(model)
 }
 
-/// The tokens of a subtree, with list boundaries, in order. Iterative, like the parser.
 /// Whether two terms are the same, up to how their bitvector literals are written: cvc5
-/// echoes a requested `(_ bv5 8)` as `#b00000101`.
+/// echoes a requested `(_ bv5 8)` as `#b00000101`. Iterative, like the parser.
 fn same_term(left: &Arena, left_root: usize, right: &Arena, right_root: usize) -> bool {
     let mut pairs = vec![(left_root, right_root)];
     while let Some((l, r)) = pairs.pop() {

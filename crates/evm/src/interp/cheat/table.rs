@@ -406,7 +406,7 @@ pub(in crate::interp) fn params_of(selector: [u8; 4]) -> Option<&'static [Param]
     HEVM_PARAMS.get(&selector).map(Vec::as_slice)
 }
 
-/// A cheat, by what it does; overloads that differ only in an ignored message share one.
+/// A cheat, by what it does; overloads that differ only in a message or a name share one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cheat {
     Assume,
@@ -474,7 +474,7 @@ pub enum Cheat {
     CreateSized {
         signed: bool,
     },
-    /// A `create*(name)` returning one value of `kind`.
+    /// A `create*(name)` returning one value, of the kind [`Fresh`] says.
     Create(Fresh),
     /// `createBytes(size, name)` or `createString(size, name)`.
     CreateBytes,
@@ -527,7 +527,7 @@ pub enum Cheat {
     StateSnapshot(StateSnapshot),
     /// svm's `snapshotStorage(address)`.
     SnapshotStorage,
-    /// A block cheat besides `warp` and `roll`.
+    /// A block cheat without a variant of its own.
     Block(BlockCheat),
     /// `expectRevert` or `expectPartialRevert`, with a reverter argument if the flag is set.
     ExpectRevert(Reason, bool),
@@ -644,13 +644,28 @@ fn selector(signature: &str) -> [u8; 4] {
     selector
 }
 
-/// Whether the cheat `selector` calls creates or pranks, for [`Program::nonce_uses`].
+/// Whether the cheat `selector` calls creates, pranks or reads a nonce, for
+/// [`Program::nonce_uses`](crate::program::Program::nonce_uses). `setNonce` reads the nonce it
+/// refuses to lower, and the delegation cheats the authority's. `etch` and `mockFunction` read
+/// none, but have an account run code that may create.
 pub(in crate::interp) fn nonce_use(selector: [u8; 4]) -> NonceUses {
     let cheat = HEVM.get(&selector);
     NonceUses {
         creates: matches!(cheat, Some(Cheat::DeployCode { .. })),
         pranks: matches!(cheat, Some(Cheat::Prank { .. })),
-        reads: matches!(cheat, Some(Cheat::GetNonce)),
+        delegates: false,
+        hashes: false,
+        reads: matches!(
+            cheat,
+            Some(
+                Cheat::GetNonce
+                    | Cheat::SetNonce { checked: true }
+                    | Cheat::SignDelegation { .. }
+                    | Cheat::AttachDelegation { .. }
+                    | Cheat::Etch
+                    | Cheat::MockFunction
+            )
+        ),
     }
 }
 
@@ -681,7 +696,7 @@ static ASSERT_SIGNATURES: LazyLock<FxHashMap<[u8; 4], String>> = LazyLock::new(|
 /// `crates/cheatcodes/assets/cheatcodes.json`, regenerated with `jq -r
 /// '.cheatcodes[].func.signature' cheatcodes.json | sort`). A call to the cheat address
 /// with any other selector reverts in forge, so it is a revert here too, not a cheat the
-/// engine can't run.
+/// engine can't run, unless it is one of Kontrol's that [`HEVM`] holds.
 static FORGE_CHEATS: LazyLock<FxHashMap<[u8; 4], &str>> = LazyLock::new(|| {
     include_str!("../forge_cheats.txt")
         .lines()
@@ -704,7 +719,8 @@ static HEVM_PARAMS: LazyLock<FxHashMap<[u8; 4], Vec<Param>>> = LazyLock::new(|| 
 });
 
 /// Whether the arguments of the cheat at `selector` overrun, as forge decodes them, which
-/// reverts the call with [`OVERRUN`](crate::layout::OVERRUN). False for a selector the engine doesn't run.
+/// reverts the call with [`OVERRUN`](crate::layout::OVERRUN). False for a selector the engine
+/// doesn't run.
 pub fn cheat_args_overrun(selector: [u8; 4], args: &[u8]) -> bool {
     let Some(params) = HEVM_PARAMS.get(&selector) else {
         return false;
@@ -716,7 +732,7 @@ pub fn cheat_args_overrun(selector: [u8; 4], args: &[u8]) -> bool {
     layout::decode(params, args.len(), &word) == Err(Stop::Overrun)
 }
 
-/// The cheats forge's `Vm` runs here, by signature.
+/// The cheats at the cheat address the engine runs, forge's and Kontrol's, by signature.
 fn hevm_entries() -> Vec<(String, Cheat)> {
     let mut entries: Vec<(String, Cheat)> = [
         ("assume(bool)", Cheat::Assume),

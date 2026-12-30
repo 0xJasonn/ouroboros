@@ -18,8 +18,8 @@
 //! Both sides hash with alloy's process-wide Keccak cache (`keccak-cache-global`, which the
 //! workspace turns on for every crate), so compare with the memo columns of needlefish's tables.
 //!
-//! The concrete interpreter has no Istanbul, so the suites evm2 runs at Istanbul run at
-//! Berlin on both sides, and their post-state, which is Istanbul's, isn't checked.
+//! The suites evm2 runs at Istanbul run at Berlin on both sides (`fork`), and their post-state,
+//! which is Istanbul's, isn't checked.
 
 #![allow(
     clippy::unwrap_used,
@@ -515,8 +515,8 @@ fn cases(dir: &Path, name: &str, file: &str, spec: SpecId, suite: bool) -> Vec<C
         .collect()
 }
 
-/// One process's line for a bench: its name, cases timed, cases in all, the three means in
-/// microseconds, and what disagreed.
+/// One process's line for each bench: its name, cases timed, cases in all, the three means in
+/// microseconds, each summed over the cases, and what disagreed.
 fn child(dir: &Path, filter: &str, target: Duration) {
     for &(name, file, spec, suite) in BENCHES {
         if !name.contains(filter) {

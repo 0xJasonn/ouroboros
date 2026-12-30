@@ -202,7 +202,7 @@ pub struct ExprPool {
     /// Each constant's value, by [`ConstId`], and the ID of each value.
     consts: Vec<U256>,
     const_ids: FxHashMap<U256, ConstId>,
-    /// Every application's arguments, one run each, and the handle of each list.
+    /// Every application's arguments, one run each.
     args: Vec<ExprId>,
     /// Each run in `args`, hashed and compared through `args`, so a list is stored once.
     arg_runs: HashTable<Args>,
@@ -214,7 +214,8 @@ pub struct ExprPool {
     arguments: FxHashSet<ExprId>,
     /// The inputs of the hashes [`ExprPool::keccak_bytes`] computed, the empty input's,
     /// and those of the slot numbers below [`KNOWN_SLOTS`], which solc folds into
-    /// literals for dynamic arrays, and of [`PROXY_SLOTS`]. Ordered, so a hash plus an offset finds its hash.
+    /// literals for dynamic arrays, and of [`PROXY_SLOTS`]. Ordered, so a hash plus an offset
+    /// finds its hash.
     preimages: BTreeMap<U256, Vec<u8>>,
     /// Each hash in `preimages` by its low 160 bits, the address a contract derives from
     /// it, which is all that may reach a query once `setUp` has stored it.
@@ -230,7 +231,7 @@ pub struct ExprPool {
     /// Each address [`ExprPool::created_address`] made, with its hash, in the order made.
     created: Vec<(ExprId, ExprId)>,
     created_hash: FxHashMap<ExprId, ExprId>,
-    /// What [`ExprPool::precompile`] computed from concrete bytes, by precompile, part and
+    /// What the pool's precompiles computed from concrete bytes, by precompile, part and
     /// input, so final queries can give an application at an equal input the same value.
     precompiled: BTreeMap<(u16, precompile::Part, Vec<u8>), U256>,
     /// Whether a hash of an input that isn't concrete may equal a constant no known input
@@ -374,7 +375,7 @@ fn submasks(mask: U256, limit: usize) -> Option<Vec<U256>> {
 /// How far down [`ExprPool::zero_in`] looks: enough for solc's masked merges.
 const KNOWN_ZERO_DEPTH: u8 = 4;
 
-/// How many levels of choices [`Pool::unmasked`] looks through.
+/// How many levels of choices [`ExprPool::unmasked`] looks through.
 const UNMASK_DEPTH: u8 = 4;
 
 /// How far down [`ExprPool::known_bits`] looks: enough for solc's short `bytes` length,
@@ -643,7 +644,7 @@ impl ExprPool {
     }
 
     /// The children whose sets [`ExprPool::values_of`] needs: none for a remainder by a
-    /// small constant or a mask with few bits, whose values don't depend on the operand.
+    /// constant or a mask with one, whose set is read from the constant alone.
     fn value_children(&self, id: ExprId) -> Vec<ExprId> {
         match *self.node(id) {
             Node::Bin(BinOp::Mod, _, b) if self.const_value(b).is_some() => Vec::new(),
@@ -1259,8 +1260,8 @@ impl ExprPool {
             .flatten()
     }
 
-    /// What [`ExprPool::precompile`] computed from concrete bytes: each precompile, part
-    /// and input, with the value.
+    /// What the pool's precompiles computed from concrete bytes: each precompile, part and
+    /// input, with the value.
     pub fn precompiled(&self) -> impl Iterator<Item = (u16, precompile::Part, &[u8], U256)> {
         self.precompiled
             .iter()
@@ -1272,7 +1273,8 @@ impl ExprPool {
         self.preimages.get(&hash).map(Vec::as_slice)
     }
 
-    /// The known hashes of inputs of `len` bytes the program hashed, ascending.
+    /// The known hashes of inputs of `len` bytes, seeded ones included, ascending, but not
+    /// those only [`ExprPool::guess_keccak`] computed.
     pub fn keccaks_of_len(&self, len: usize) -> impl Iterator<Item = U256> {
         self.preimages
             .iter()
@@ -2195,6 +2197,12 @@ impl ExprPool {
     /// - In an `OR`, a product with or quotient by `2^k` is the shift it is as bits.
     /// - The sum of two shifts by constants with no bit both may set is their `OR`.
     ///
+    /// Others let Solar's forms meet solc's:
+    /// - Two shifts the same way by constants are one by their sum.
+    /// - `(x << k) >> k` is a mask of the low bits, and so is a remainder by `2^k`.
+    /// - `t + x * ite(c, 1, 0)` is `ite(c, t + x, t)` when `t + x` folds.
+    /// - `SIGNEXTEND` drops a mask that keeps every byte it reads.
+    ///
     /// Elsewhere products with flags or powers of two, and quotients by powers of two, stay
     /// as they are: solc's overflow checks, the mulDiv lemmas and the lifter's product
     /// lemmas look for them.
@@ -2773,9 +2781,9 @@ impl ExprPool {
 
     /// `EXP` in operations the solvers take exactly, where there are some, so a model needn't
     /// fail its replay: a known exponent by repeated squaring, and a power-of-two base,
-    /// as solc's packed storage indexes by `256 ** offset`, as a shift. Any other `EXP`
-    /// stays one node, which the printer leaves uninterpreted. Exponents 0 and 1, and base
-    /// 1, are folded before this.
+    /// as solc's packed storage indexes by `256 ** offset`, as a shift. Another known base
+    /// goes to [`ExprPool::power_table`]. Any other `EXP` stays one node, which the printer
+    /// leaves uninterpreted. Exponents 0 and 1, and base 1, are folded before this.
     fn exact_power(&mut self, base: ExprId, exponent: ExprId) -> Result<Option<ExprId>, SortError> {
         if let Some(n) = self.const_value(exponent) {
             let mut power = None;
@@ -3056,9 +3064,10 @@ impl ExprPool {
     }
 
     /// An upper bound on the bit length of the bitvector `id`'s value, read from its
-    /// structure [`LENGTH_DEPTH`] levels down: a constant's length, a zero extension's argument, an
-    /// extract's width, a product's lengths added, a quotient's dividend, a remainder's
-    /// divisor, a mask's shorter side and a right shift's operand less the shift.
+    /// structure [`LENGTH_DEPTH`] levels down: a constant's length, a zero extension's argument,
+    /// an extract's width, a product's lengths added, a quotient's dividend, a remainder's
+    /// divisor, an `AND`'s shorter side, the longer side of an `OR`, an `XOR` or a choice, and a
+    /// right shift's operand less the shift.
     pub(crate) fn length_bound(&self, id: ExprId) -> u16 {
         self.length_bound_to(id, LENGTH_DEPTH)
     }
@@ -3768,8 +3777,8 @@ thread_local! {
 
 /// Each listed node's position in its list, in a table by node ID: a lookup is an index,
 /// where a map from IDs would hash. The table spans the pool and lives per thread, like
-/// `Visited`'s, outside the pool, which threads share; only the listed nodes' entries are set, and dropping
-/// clears just those.
+/// `Visited`'s, outside the pool, which threads share; only the listed nodes' entries are set,
+/// and dropping clears just those.
 pub struct Positions<'a> {
     table: Vec<u32>,
     ids: &'a [ExprId],

@@ -972,10 +972,8 @@ fn assemble_mem(items: &[MemItem]) -> Vec<u8> {
     code
 }
 
-/// A model in which the calldata variables hold `calldata`, over every variable the
-/// paths mention.
-/// Assigns the calldata variables from `calldata` and the initial storage variable from
-/// `storage`.
+/// A model of every variable in `roots`: the calldata variables hold `calldata`, and the
+/// initial storage variable holds `storage`.
 fn inputs_model(
     pool: &ExprPool,
     roots: &[ExprId],
@@ -1044,7 +1042,7 @@ proptest! {
     }
 
     /// A constructor whose arguments are symbolic calldata: it returns its code size, a
-    /// copy of its code from `offset`, possibly past the end, and a mark if `threshold`
+    /// copy of its code from `offset`, possibly past the end, and a mark unless `threshold`
     /// exceeds its first argument word, all of which evm2 agrees with under each input.
     #[test]
     fn symbolic_constructor_arguments_match_evm2(
@@ -1340,8 +1338,8 @@ fn emit_key(code: &mut Vec<u8>, key: &Key) {
     }
 }
 
-/// The inputs of the hashes in the slot `key` names with every operand a constant, so a
-/// test can hand them to the pool as setUp's concrete execution would.
+/// The slot `key` names with every operand a constant, and the inputs of the hashes in it,
+/// so a test can hand them to the pool as setUp's concrete execution would.
 fn concrete_slot(key: &Key, value: impl Fn(&Operand) -> u16) -> (U256, Vec<Vec<u8>>) {
     let word = |value: U256| value.to_be_bytes::<32>().to_vec();
     let hash = |input: &[u8]| U256::from_be_bytes(alloy_primitives::keccak256(input).0);
@@ -1797,7 +1795,8 @@ fn initcode() -> impl Strategy<Value = Vec<u8>> {
 /// plenty. Memory past [`CREATE_MEMORY_LIMIT`] is more than this can pay for.
 const CREATE_TX_GAS: u64 = 1 << 28;
 
-/// About 12 MB is all [`CREATE_TX_GAS`] pays for, so evm2 never fails on memory first.
+/// About 12 MB is all [`CREATE_TX_GAS`] pays for, so where the engine fails on memory, evm2
+/// has run out of gas too.
 const CREATE_MEMORY_LIMIT: usize = 1 << 24;
 
 /// Where [`creator_code`] copies the initcode to.
@@ -1941,7 +1940,7 @@ proptest! {
 
     /// `BLOCKHASH` of a pushed number and of a calldata word: under a model giving
     /// `blockhash(n)` evm2's hash for the number asked, the engine returns what evm2
-    /// returns, and zero outside the window without building an expression.
+    /// returns, and for a pushed number outside the window, a concrete zero.
     #[test]
     fn block_hashes_match_evm2(
         (number, asked) in block_number().prop_flat_map(|number| (Just(number), requested(number))),
@@ -2062,7 +2061,7 @@ fn both_under(code: &[u8], code_size_limit: Option<usize>, hardfork: Hardfork) -
     (comparable(ours), theirs)
 }
 
-/// Each fork the engine runs.
+/// Each fork the engine runs from Berlin on.
 const FORKS: [Hardfork; 7] = [
     Hardfork::Berlin,
     Hardfork::London,
@@ -2075,7 +2074,7 @@ const FORKS: [Hardfork; 7] = [
 
 /// Each byte is an instruction in the same forks as in evm2: after seven `PUSH1 0`s, so no
 /// instruction lacks operands, it halts as `INVALID` does in both or in neither.
-/// `SELFDESTRUCT`, in every fork, is left out: the engine doesn't run it.
+/// `SELFDESTRUCT`, in every fork, is left out.
 #[test]
 fn each_forks_instructions_are_evm2s() {
     let tx = plain_tx();

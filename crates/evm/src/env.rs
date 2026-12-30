@@ -50,7 +50,8 @@ pub struct Account {
 
 /// The defaults follow `hevm symbolic`: the caller, origin, value, timestamp, coinbase,
 /// calldata and the contract's storage and balance are symbolic; other block values are Foundry's
-/// defaults, as halmos uses them.
+/// defaults, as halmos uses them, but for the gas limit, which forge makes
+/// [`GAS_LIMIT`](crate::forge_env::GAS_LIMIT).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Env {
     pub address: Address,
@@ -73,10 +74,10 @@ pub struct Env {
     pub balance: Input<U256>,
     /// The contract's nonce, which sets the address its `CREATE` makes.
     pub nonce: u64,
-    /// Every other account that exists, even without code: balances and nonces aren't
-    /// modelled, so `EXTCODEHASH` of one without code is the hash of no bytes, not zero. A
-    /// call to an address that isn't here, or to an account without code, succeeds and
-    /// returns nothing.
+    /// Every other account that exists, even without code: `EXTCODEHASH` of one without code
+    /// is the hash of no bytes, or zero if its nonce and balance are zero too. A call to an
+    /// address that isn't here, or to an account without code, succeeds and returns nothing,
+    /// unless a precompile or the cheats are there.
     pub accounts: BTreeMap<Address, Account>,
 }
 

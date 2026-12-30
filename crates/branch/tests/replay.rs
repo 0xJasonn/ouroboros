@@ -7,7 +7,9 @@
 //! answered by it, with no solver work. With `OUROBOROS_REPLAY_ENUMERATE` set, every query whose
 //! inputs are few enough bits is enumerated without that limit instead, to time that. With
 //! `OUROBOROS_REPLAY_CUTS` set, each query goes to `enumerate::refuted_by_cuts` alone. With
-//! `OUROBOROS_REPLAY_NIA` set, each query goes to each of `nia`'s racers alone, timed.
+//! `OUROBOROS_REPLAY_NIA` set, each query goes to each of `nia`'s racers alone, timed. With
+//! `OUROBOROS_REPLAY_CHEAP` set, each query goes to the branch checker with stage 2B off.
+//! `OUROBOROS_REPLAY_LEMMAS=<n>` replaces the in-house solver's limit on lemma rounds.
 //!
 //! The files are read back from the printer's output, so divisions arrive guarded and narrow
 //! products as extracts: the lifted query is equivalent but not always the same, and the shadow
@@ -176,7 +178,7 @@ impl Reader {
             .try_fold(first, |acc, &x| f(&mut self.pool, acc, x))
     }
 
-    /// The printer's 512-bit operations, which the pool can't hold: `addmod`/`mulmod` as
+    /// The printer's operations wider than a word, which the pool can't hold: `addmod`/`mulmod` as
     /// `extract(255, 0, bvurem(op(zext a, zext b), zext n))`, `mul_div` as
     /// `extract(255, 0, bvudiv(bvmul(zext a, zext b), zext d))` and `mul_high` as
     /// `extract(511, 256, bvmul(zext a, zext b))`.
@@ -536,8 +538,8 @@ impl Reader {
     }
 }
 
-/// The query's conjuncts, or the first command using something the reader doesn't (arrays,
-/// functions).
+/// The query's conjuncts, or the name of the first command using something the reader doesn't
+/// take (a stored or constant array).
 fn load(text: &str) -> Result<(ExprPool, Vec<ExprId>), String> {
     let mut reader = Reader {
         pool: ExprPool::new(),

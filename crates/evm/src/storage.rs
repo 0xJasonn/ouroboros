@@ -412,8 +412,8 @@ impl Storage {
         Some(slots.into_iter().collect())
     }
 
-    /// The keys written on this path, in the order they were first written: the map's in
-    /// ascending order, then the chain's. A key may appear twice.
+    /// The keys written on this path: the map's in ascending order, then the chain's in the
+    /// order they were written. A key may appear twice.
     pub fn written_keys(&self) -> Vec<Word> {
         let mut keys: Vec<Word> = self.slots.keys().map(|&key| Word::Concrete(key)).collect();
         keys.extend(self.chain.iter().map(|&(key, _)| key));

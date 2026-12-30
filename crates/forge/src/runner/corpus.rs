@@ -13,7 +13,7 @@
 //!   each in Medusa's corpus shape (`call` with `from`, `to`, `value`, `data` and
 //!   `dataAbiValues`, then `blockNumberDelay` and `blockTimestampDelay`), plus whether the
 //!   call reverted, as a sequence may pass through a reverted call.
-//! - `DIR/<contract>/states.json`: every kept state's id, parent, depth and file, and how many
+//! - `DIR/<contract>/states.json`: each such state's id, parent, depth and file, and how many
 //!   kept states have no witness, so no sequence.
 //!
 //! A fuzz campaign's states also say what made them (`source`: the label the campaign's

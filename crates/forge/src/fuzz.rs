@@ -7,9 +7,10 @@
 //! sender with drawn arguments and, if payable, a value, and its state is checked against
 //! every invariant not yet failed. A chain is kept only if one of its calls ran a viable
 //! path, changed a slot or made a combination of mapping entries that no kept call did, or
-//! came closer to a comparison's other outcome ([`Coverage`], `signature`). A target call that fails fails every invariant, as in forge;
-//! in Chimera mode it fails only its own function's check, as in Echidna's and Medusa's
-//! assertion mode, and a property fails when its call doesn't end as its goal says
+//! came closer to a comparison's other outcome ([`Coverage`], `signature`), or if an
+//! objective's search keeps its state (`objective`). A target call that fails fails every
+//! invariant, as in forge; in Chimera mode it fails only its own function's check, as in Echidna's
+//! and Medusa's assertion mode, and a property fails when its call doesn't end as its goal says
 //! (`replay::property_failure`), as in their property mode. A failure is reported only once the replay ([`replay::replay`]) fails the
 //! same way from a fresh deployment, then shrunk within `shrink_limit` more replays: calls
 //! dropped, arguments, values and waits simplified, each candidate replayed (`shrink`).
@@ -439,7 +440,7 @@ pub fn fuzzes(artifact: &Artifact, options: &Options) -> bool {
 /// as many: each invariant's result, in
 /// the order the ABI lists them, a FAIL's counterexample as the engine shows one. When the
 /// harness can't be built (a tag doesn't parse, the deployment, `setUp()` or the getters
-/// fail, or there is nothing to call), every invariant gets an ERROR that says why.
+/// fail, or a forge test has nothing to call), every invariant gets an ERROR that says why.
 pub fn run(artifact: &Artifact, index: &Index, options: &Options, settings: Settings) -> Run {
     let chimera = options.chimera.as_ref();
     // Only assertion mode makes a target's failed `assert` a failure.
@@ -1432,7 +1433,7 @@ fn campaign(
                 (Some(_), false) => (value, made_by),
             };
             // Or, half the time with `--domains` for a function that changes state, takes
-            // arguments and has stalled (its own calls nearly all revert), each argument inside
+            // arguments and has stalled (at least half its own calls revert), each argument inside
             // the range one of its handler's paths allows in this state, the engine asked first
             // if the handler's domains so far don't hold here (`domains`).
             let fresh = donor.is_none() || mutate;
@@ -2024,8 +2025,7 @@ fn campaign(
 /// The states chains start from: the root, and from each chain kept, the states of its calls
 /// that added coverage and its last state. A state never picked is picked first, oldest
 /// first (Crucible); then each is drawn in proportion to (1 + votes) / (1 + picks), a vote
-/// being a chain from it that was kept (`concolic-fuzzer-design.md`, "Which pool state to
-/// run from next"). Kept as columns, since a draw reads only the counts.
+/// being a chain from it that was kept, times its rarity. Kept as columns, since a draw reads only the counts.
 struct Picks<T> {
     states: Vec<T>,
     picked: Vec<u32>,
@@ -2996,7 +2996,7 @@ const VALUE_WORD_PERCENT: usize = 25;
 
 /// The percentage of fresh or changed calls that draw their arguments from an input domain
 /// of their handler with `--domains`: the rest stay undirected, so a wrong domain can't
-/// starve a path (input-domains design, 5).
+/// starve a path.
 const DOMAIN_PERCENT: usize = 50;
 
 /// How many kept chains pass between rescoring the states' rarity.
@@ -3127,8 +3127,10 @@ fn record_root<R: Recorder>(interp: &Interp<'_, R>) {
 
 /// `--diagnose`: a state the loop kept, as `tree-keep`: what made it (a fresh `call`, a
 /// `transplant` of another state's call as it was or `mutated`, a `repeat` of its parent's
-/// call, or a `wait`), its index, parent and depth, then its delta's entries by kind
-/// ([`ouroboros_concrete::Shape`]).
+/// call, a `tail` property, a `wait`, a call of `unblock`, `climb` or the symbolic worker
+/// (`symbolic`, `gap`), or one whose value or delay came from its arguments or the dictionary:
+/// `value-argument`, `value-dictionary`, `delay-dictionary`), its index, parent and depth, then its
+/// delta's entries by kind ([`ouroboros_concrete::Shape`]).
 fn record_kept(tree: &Tree, state: State, made_by: &str) {
     if !diagnose::enabled() {
         return;
@@ -3172,14 +3174,13 @@ fn state_number(state: State) -> u32 {
     u32::try_from(state.index()).unwrap_or(u32::MAX)
 }
 
-/// `--diagnose`: the frontier of what the campaign's calls ran (`path-coverage-plan.md`, part
-/// 1), over all states (scope `all`), then over the calls from the root alone (scope `0`).
+/// `--diagnose`: the frontier of what the campaign's calls ran over all states (scope `all`), then over the calls from the root alone (scope `0`).
 /// Per function a call entered, `frontier-function` with the scope, the code's index, the
 /// entry, its pruned ids and how many calls ran; then per id none ran, `frontier-gap` with
 /// the id, how it ends, and the closest call: the state it ran from, the id it ran, the pc of
 /// the `JUMPI` where they part, the side the gap needs (`jump` or `fall`) and the relevant
 /// branches they share before it, and what that `JUMPI`'s condition was made of when the
-/// call is run again from its state ([`Origins::describe`]: `path-coverage-plan.md`, part 2).
+/// call is run again from its state ([`Origins::describe`]).
 /// A gap no call came near has `-` for those, and a condition is `-` when its state was
 /// pruned or the rerun didn't run that `JUMPI` the way the call did.
 fn record_frontier(
@@ -3348,9 +3349,9 @@ fn place(made: &mut Vec<Option<Step>>, state: State, step: Option<Step>) {
 
 /// Holds `picks` to `settings.max_states` and `tree` to `settings.max_tree_bytes`, taking the
 /// weakest states out of `picks` (for bytes, only leaves) and out of `tree` with the ancestors
-/// that leaves bare ([`prune`]). `pickable` marks what `picks` holds. The symbolic worker's
-/// `held` states stay, so its sequences run from them; the `released` ones it no longer
-/// holds are pruned, each while its serial still matches.
+/// that leaves bare ([`prune`]). `pickable` marks what `picks` holds. The `held` states, those
+/// the symbolic worker, a domain request or an objective's search still needs, stay; the
+/// `released` ones no longer held are pruned, each while its serial still matches.
 fn bound(
     tree: &mut Tree,
     (picks, pickable): (&mut Picks<State>, &mut FixedBitSet),
@@ -3387,7 +3388,7 @@ fn bound(
 
 /// Evicts `state`, which no chain starts from any longer, if it is a leaf, then each ancestor
 /// that leaves a leaf no chain starts from: a state with kept descendants stays, as a step on
-/// their way, and so does one the symbolic worker `held`. Records `tree-evict`: why, and how
+/// their way, and so does one of `held` ([`bound`]). Records `tree-evict`: why, and how
 /// many states left the tree.
 fn prune(tree: &mut Tree, pickable: &FixedBitSet, held: &[State], state: State, why: &str) {
     let mut evicted = 0usize;

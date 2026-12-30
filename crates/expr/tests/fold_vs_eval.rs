@@ -335,9 +335,6 @@ fn masked_ast() -> impl Strategy<Value = W> {
         })
 }
 
-/// Masked merges shifted by a constant, then masked, merged or flipped again: the shapes
-/// whose bits can all be known, as in solc's length of a short `bytes`,
-/// `and(shr(1, or(and(data, not(0xff)), length * 2)), 0x7f)`.
 /// Products divided back by a factor, and the comparisons solc and fixed-point math make
 /// with them: `(x * c) / x`, `c == (x * c) / x`, `(x * c) / c`, `(x * y) / x`, and
 /// constants compared with an `ite` of constants. Factors are variables or slices of
@@ -402,6 +399,9 @@ fn product_ast() -> impl Strategy<Value = W> {
         })
 }
 
+/// Masked merges shifted by a constant, then masked, merged or flipped again: the shapes
+/// whose bits can all be known, as in solc's length of a short `bytes`,
+/// `and(shr(1, or(and(data, not(0xff)), length * 2)), 0x7f)`.
 fn known_ast() -> impl Strategy<Value = W> {
     let bx = |w: W| Box::new(w);
     (
@@ -1120,7 +1120,7 @@ proptest! {
         prop_assert_eq!(eval(&pool, &model, id), Value::word(reference.word(&ast)));
     }
 
-    /// A short operand of length `n` times `2^(257 - n) - 1`, one bit short of the rest of the
+    /// A short operand of length `n` times `2^(257 - n) - 1`, one bit longer than the rest of the
     /// word: its high word is 1 whenever the operand passes about `2^(n - 1)`, so a length
     /// bound one bit too small folds a high word that isn't 0.
     #[test]

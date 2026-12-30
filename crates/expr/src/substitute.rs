@@ -15,9 +15,9 @@ impl ExprPool {
     /// Every expression reachable from `roots` with each variable in `vars` replaced by its
     /// image, rebuilt through the folding constructors: the map from each reachable
     /// expression with a variable of `vars` below it to its image. Any other expression is
-    /// its own image and may be missing from the map. Variables not in `vars` stay. Children have smaller IDs
-    /// than their parents, so one pass in ascending ID order rebuilds each node after its
-    /// children, without recursion.
+    /// its own image and may be missing from the map. Variables not in `vars` stay. Children
+    /// have smaller IDs than their parents, so one pass in ascending ID order rebuilds each
+    /// node after its children, without recursion.
     ///
     /// ```
     /// use alloy_primitives::U256;
@@ -263,7 +263,7 @@ impl ExprPool {
 
     /// A hash of each expression reachable from `roots`, by structure alone: the same from
     /// run to run whatever order the expressions were made in, since neither IDs nor
-    /// variables' names go in, and a commutative node's operands go in sorted by hash. A
+    /// variables' names go in, and a commutative node's two operands go in sorted by hash. A
     /// variable hashes as its sort, so expressions that differ only in which variables
     /// they hold can collide: fine for ordering, never for telling states apart. Children
     /// have smaller IDs than their parents, so one pass in ascending ID order hashes each
@@ -334,11 +334,11 @@ impl ExprPool {
                 }
                 Node::AddMod(..) => {
                     13u8.hash(&mut hasher);
-                    false
+                    true
                 }
                 Node::MulMod(..) => {
                     14u8.hash(&mut hasher);
-                    false
+                    true
                 }
                 Node::MulHigh(..) => {
                     22u8.hash(&mut hasher);
@@ -346,7 +346,7 @@ impl ExprPool {
                 }
                 Node::MulDiv(..) => {
                     23u8.hash(&mut hasher);
-                    false
+                    true
                 }
                 Node::Concat(..) => {
                     15u8.hash(&mut hasher);
@@ -377,8 +377,9 @@ impl ExprPool {
                     false
                 }
             };
-            if commutative {
-                children.sort_unstable();
+            // The modulus or divisor that three of them take third stays last.
+            if commutative && let Some(operands) = children.get_mut(..2) {
+                operands.sort_unstable();
             }
             children.hash(&mut hasher);
             hashes.insert(id, hasher.finish());

@@ -80,7 +80,8 @@ pub struct Domain {
     pub words: Vec<U256>,
     /// `bytes` and `string` values to favour: the literals of the code a run deploys, and
     /// calldata for the functions of code no artifact describes. A `bytes` or `string`
-    /// argument takes one a third of the time, whatever its length.
+    /// argument takes one a third of the time, whatever its length, or a sixth where
+    /// `learned_bytes` has some of its kind.
     pub strings: Vec<Vec<u8>>,
     /// Structs to favour, by type: for each static tuple type an argument has, the values
     /// calls succeeded with and events and returns showed, each once and at most
@@ -753,8 +754,8 @@ fn children(ty: &Type) -> (Option<&Type>, Vec<&Type>) {
 }
 
 /// `value`, of type `ty`, with one small change somewhere in it: a leaf tweaked or redrawn,
-/// a dynamic array grown or shrunk by one item, or `bytes` resized or one of its bytes
-/// changed. It stays a value of `ty`.
+/// a dynamic array grown or shrunk by one item, or `bytes` resized, redrawn or one of
+/// its bytes changed. It stays a value of `ty`.
 pub fn mutate(value: &mut ArgValue<U256>, ty: &Type, domain: &Domain, rng: &mut Rng) {
     let (element, members) = children(ty);
     match value {

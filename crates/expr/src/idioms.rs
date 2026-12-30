@@ -36,6 +36,8 @@ impl ExprPool {
     ///   its signed form `sdiv(a * b, a) == b` by the signed product fitting a word (through
     ///   the magnitudes' `mul_high`) or being `-1 * MIN`, and `MAX / b < a` by `b == 0 ? a != 0
     ///   : mul_high(a, b) != 0`;
+    /// - a quotient held against a constant, or a quotient by a constant against a short word,
+    ///   by comparisons without the division;
     /// - the full-precision quotient (Remco Bloemen's `mulDiv`: the 512-bit product less
     ///   `mulmod(a, b, d)`, divided by `d`'s lowest set bit, times `d`'s odd part's inverse
     ///   by Newton's method) by `d == 0 ? q[d := 0] : mul_div(a, b, d)` ([`Node::MulDiv`]).
@@ -70,8 +72,9 @@ impl Normal<'_> {
     }
 
     /// The laws on a node that isn't a sum or an equation between words, over children in
-    /// normal form: the quotient bound `MAX / b < a`, the high word of a quotient times its
-    /// divisor, and a product's quotient by one of its factors.
+    /// normal form: the quotient bound `MAX / b < a`, an order between a quotient and a constant
+    /// or a short word, the high word of a quotient times its divisor, and a product's quotient
+    /// by one of its factors.
     pub(crate) fn atom_laws(&mut self, id: ExprId) -> Result<ExprId, SortError> {
         match *self.pool.node(id) {
             Node::Bin(BinOp::Div, n, d) => {

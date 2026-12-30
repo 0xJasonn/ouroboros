@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
-// Handlers whose guards give each kind of input domain (input-domains design, section 9):
+// Handlers whose guards give each kind of input domain:
 // a range, a value left out, a signed range, a wrapped range, known bits, a guard in a
 // callee, branches that all return, and two inputs a relation ties; and guards on state:
 // a slot, a mapping entry the sender keys, the clock and a balance, for the footprints;

@@ -252,7 +252,7 @@ impl<'p> Normal<'p> {
     }
 
     /// `poly` as a word: the sum of its added terms less its subtracted ones, coefficients
-    /// above `2^255` read as subtractions.
+    /// from `2^255` up read as subtractions.
     pub(crate) fn build(&mut self, poly: &Poly) -> ExprId {
         if poly.terms.is_empty() {
             return self.pool.word(poly.constant);

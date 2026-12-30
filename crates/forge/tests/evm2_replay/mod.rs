@@ -528,7 +528,7 @@ impl Inspector<BaseEvmTypes> for Replay<'_> {
             }
             None => {}
         }
-        // The transaction's own frame runs at depth 1.
+        // The calls and creates of the transaction's own frame run at depth 1.
         if cheats.isolate && depth == 1 {
             let mut world = Live { evm, unsupported };
             if message.code_address == DEPLOYER {

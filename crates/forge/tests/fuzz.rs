@@ -175,7 +175,7 @@ fn the_fuzzer_breaks_invariants_from_setup_and_after_calls_and_keeps_the_rest() 
 }
 
 /// Every fixture contract with invariants fuzzes to verdicts the replay agrees with: no
-/// REPLAY MISMATCH, and an error only where the setup or a cheat stops the concrete side.
+/// MISMATCH, and an error only where the setup or a cheat stops the concrete side.
 #[test]
 fn every_fixture_failure_the_fuzzer_finds_replays() {
     let (mut fails, mut held, mut raised) = (0, 0, 0);
@@ -2872,7 +2872,7 @@ fn the_symbolic_worker_solves_a_shared_gate_again_from_each_new_storage() {
     }
 }
 
-/// Each `DomainGuards` handler's domains from the setUp state (input-domains design, 9):
+/// Each `DomainGuards` handler's domains from the setUp state:
 /// every one of the 256 inputs that succeeds ran the paths of a domain whose box holds it,
 /// every input in an Exact domain's box runs that domain's paths, and the domains have the
 /// shapes the guards give.

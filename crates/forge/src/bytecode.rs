@@ -1,5 +1,6 @@
 //! Recovering a callable ABI from a contract's deployed bytecode with evmole, for a
-//! `--target` run against an unverified contract, where Etherscan has no source.
+//! `--target` run against an unverified contract, where Etherscan has no source, or for a
+//! contract a test names as a target whose code no artifact matches.
 //!
 //! evmole knows each function's 4-byte selector and argument types from the dispatcher, but
 //! not its name. A recovered function is named `fn@<selector>`, whose canonical signature

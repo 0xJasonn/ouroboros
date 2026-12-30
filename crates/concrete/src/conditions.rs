@@ -32,10 +32,11 @@ const MAX_PC: u32 = 1 << 20;
 const MAX_STEPS: u64 = 64;
 
 /// The outcome of the comparison `kind` of `a` and `b`, and its distance to the other one
-/// ([`Relation::distance`], as the symbolic engine's invariant search measures it): `|a - b|`
-/// for an unequal `EQ`, 1 for an equal one; for `a < b`, `b - a` when it holds and
-/// `a - b + 1` (at most the largest word) when it doesn't; signed ones compare as unsigned
-/// with the sign bits flipped. `None` for a `SUB`, which has no outcome.
+/// ([`Relation::distance`], as the symbolic engine's invariant search measures it): for
+/// an unequal `EQ`, `a - b` or `b - a` wrapping, the shorter way round, and 1 for an equal
+/// one; for `a < b`, `b - a` when it holds and `a - b + 1` (at most the
+/// largest word) when it doesn't; signed ones compare as unsigned with the sign bits
+/// flipped. `None` for a `SUB`, which has no outcome.
 pub fn distance(kind: Cmp, a: U256, b: U256) -> Option<(bool, U256)> {
     match kind {
         Cmp::Eq => Some(Relation::Eq.distance(a, b)),

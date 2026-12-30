@@ -13,21 +13,25 @@
 //!   one chance in six, however many functions there are. Only the step gone on from is asked
 //!   about, as most paths of a long call are ones no input reaches;
 //! - the long ones, a fifth, search the first call for as long as an attack inside one
-//!   transaction may take, then every state it left briefly: Climber's takes the vault in one
-//!   call, after 107,000 steps, and what the vault holds in a second, after a few hundred. One
-//!   runs at a time, beside at least two workers on the other series;
+//!   transaction may take, then up to 64 of the states it left, briefly: Climber's takes the
+//!   vault in one call, after 107,000 steps, and what the vault holds in a second, after a few
+//!   hundred. One runs at a time, beside at least two workers on the other series, and with fewer
+//!   than three workers none does, which leaves its part to the others;
 //! - the deep ones, a fifth, try every short sequence they have room for, one call deeper each
 //!   and with twice the work, so nobody has to know how many calls a bug takes.
 //!
 //! Each round but the long ones also has its own time, or a single one whose queries are all hard
 //! would take the others' share before it can be weighed against them. It doubles with the series'
-//! rounds, but for the growing ones, which are samples: many orders of short calls find more than a few of
-//! long ones.
+//! rounds, but for the growing ones, where it doubles every eighth, as they are samples: many
+//! orders of short calls find more than a few of long ones.
 //!
 //! Workers, each on a thread with expressions and solvers of its own, take rounds from one
 //! schedule ([`Hunt`]) and count the steps they follow together, so two growing rounds at once go
 //! different ways. A worker's round also ends once it holds its part of the memory, and the
 //! first failure ends every worker's.
+//!
+//! A check test has one round ([`check`]), on one thread and with no limit but the time, which
+//! searches by dives ([`Config::hunt_dives`]).
 //!
 //! A hunt finds nothing a replay doesn't confirm, and never proves: what it left out is
 //! [`Limit::Hunt`], and its verdict without a failure is [`Verdict::NotFound`].
@@ -43,7 +47,7 @@ use rustc_hash::FxHashMap;
 
 use super::{Limit, Options, TestResult, Verdict, limits_text};
 
-/// How often a call's paths are taken up in a series' first round.
+/// How often a call's paths are taken up in the first heavy or deep round.
 const FIRST_WORK: u64 = 256;
 
 /// How often the first call's are in a long round, twice as often each round after.
@@ -66,11 +70,11 @@ const LONG_MEMORY: u64 = 2;
 /// from half their time or all of it.
 const LONG_WORKERS: usize = 3;
 
-/// How many states a depth extends in a series' first round. Each round after extends twice
+/// How many states a depth extends in the first heavy or deep round. Each round after extends twice
 /// as many, and starts choosing from others than the last.
 const FIRST_STATES: usize = 8;
 
-/// How long a series' first round may take.
+/// How long the first heavy or deep round may take.
 const FIRST_TIME: Duration = Duration::from_secs(15);
 
 /// How many growing rounds do the same work, each in another order, before it doubles.
@@ -102,8 +106,8 @@ const GROWING_QUERY_MS: u64 = 20_000;
 /// How many calls past `--invariant-depth` a growing round's sequences go.
 const LONGER: usize = 6;
 
-/// How long a query may take in a series' first round, in milliseconds, doubled each round
-/// after. A state whose query runs out is kept, so a hard query costs a round little and hides
+/// How long a query may take in the first heavy or deep round, in milliseconds, doubled each
+/// round after. A state whose query runs out is kept, so a hard query costs a round little and hides
 /// nothing.
 const FIRST_QUERY_MS: u64 = 1_000;
 
@@ -136,7 +140,7 @@ impl Offered {
 /// What a round of a hunt may do.
 #[derive(Clone, Debug)]
 pub struct Round {
-    /// When it ends, checked between paths: at the hunt's end at the latest.
+    /// When it ends, checked each time a path is taken up: at the hunt's end at the latest.
     ends: Instant,
     /// When the hunt does.
     deadline: Instant,
@@ -162,6 +166,8 @@ pub struct Round {
     /// where one call has the time: they cost the checker its exact stage, and in the other
     /// rounds they kept Damn Vulnerable DeFi's Puppet from being found.
     unwitnessed: bool,
+    /// Whether it searches by dives ([`Config::hunt_dives`]), as a check test does.
+    dives: bool,
     /// Whether each sequence goes on with a function it hasn't called yet.
     pub(super) grows: bool,
 }
@@ -184,6 +190,7 @@ impl Round {
             deeper: 0,
             grows: false,
             unwitnessed: false,
+            dives: false,
         }
     }
 
@@ -208,6 +215,7 @@ impl Round {
             deeper: LONGER,
             grows: true,
             unwitnessed: false,
+            dives: false,
         }
     }
 
@@ -286,6 +294,7 @@ impl Round {
             config: Config {
                 hunt: Some(self.work),
                 hunt_unwitnessed: self.unwitnessed,
+                hunt_dives: self.dives,
                 ..options.config
             },
             invariant_depth: options.invariant_depth.saturating_add(self.deeper),
@@ -323,7 +332,9 @@ impl Series {
     }
 }
 
-/// `options` for a check test, which one exploration searches until the time is up.
+/// `options` for a check test: one round until the time is up, for all its explorations. There
+/// is one for each combination of argument lengths and state `setUp` left, one after another, so
+/// one whose paths don't run out leaves the next no time.
 pub(super) fn check(options: &Options) -> Options {
     let Some(time) = options.hunt else {
         return options.clone();
@@ -341,7 +352,8 @@ pub(super) fn check(options: &Options) -> Options {
         query: u64::try_from(time.as_millis()).unwrap_or(u64::MAX),
         deeper: 0,
         grows: false,
-        unwitnessed: true,
+        unwitnessed: false,
+        dives: true,
     };
     round.applied(Options {
         round: Some(round.clone()),
@@ -580,7 +592,8 @@ fn seriousness(verdict: &Verdict) -> u8 {
     }
 }
 
-/// What a hunt says where a proof would say PASS, BOUNDED or STUCK.
+/// What a hunt says where a proof would say PASS, BOUNDED, STUCK, REVERT_ALL or VACUOUS, or
+/// UNKNOWN because the time was up.
 pub(super) fn not_found(verdict: Verdict, rounds: u32) -> Verdict {
     let left = match &verdict {
         Verdict::Pass { .. } => String::from("it left nothing out that it knows of"),

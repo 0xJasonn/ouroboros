@@ -1,6 +1,6 @@
 //! The precompiles as evm2 runs them, the interpreter forge runs, at Osaka for the runner and
-//! its replay, so a witness computes what the replay will. Gas isn't modelled: each runs
-//! with all the gas a call can carry.
+//! its replay, so a witness computes what the replay will. The engine doesn't model gas: [`run`]
+//! and [`cost`] give each all the gas a call can carry, and [`call`] the gas it is given.
 
 use alloy_primitives::{Address, B256, U256};
 use evm2::interpreter::GasTracker;

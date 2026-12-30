@@ -25,8 +25,8 @@ contract InvConcreteFirst {
 }
 
 /// FAIL after four steps: breadth first at depth 4, with every mix of calls built at each
-/// shallower depth; with `--concrete-first`, also at depth 4, having extended one concrete
-/// state per depth.
+/// shallower depth; with `--concrete-first`, at depth 5, after a poke, having extended one
+/// concrete state per depth.
 /// @custom:halmos --invariant-depth 5 --early-exit
 contract InvConcreteFirstTest {
     InvConcreteFirst internal target;

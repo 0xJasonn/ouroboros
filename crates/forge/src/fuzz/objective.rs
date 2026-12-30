@@ -7,8 +7,9 @@
 //!   it needs to know what the calls are worth: withdraw everything, swap it to one token
 //!   and return the balance.
 //! - A state is kept for the largest fall or rise its call's function has caused after the
-//!   function before it, not for its value: an attack pays before it collects, so ranking
-//!   states by value would drop its first half (ripfuzz's value deltas).
+//!   function before it, or for the best value yet, never by its value's rank: an attack pays
+//!   before it collects, so ranking states by value would drop its first half (ripfuzz's value
+//!   deltas).
 //! - The best sequences, one for each order of functions, are climbed ([`super::climb`]):
 //!   their amounts, repeats and calls changed while that raises the value.
 //! - Some chains start from a state on the way to the best one.
@@ -56,8 +57,8 @@ const MAX_ELITES: usize = 64;
 /// runs at most the whole sequence, so this is about how many trials it has.
 const TRIALS: u64 = 48;
 
-/// The most calls one climb takes, so a long sequence doesn't keep the campaign from the
-/// rest.
+/// The most calls one climb takes, besides two runs of its sequence, so a long one doesn't
+/// keep the campaign from the rest.
 const MOST_CLIMB: u64 = 600;
 
 /// The calls shrinking the best sequence makes beyond one pass that drops the calls it doesn't
@@ -66,7 +67,7 @@ const MOST_CLIMB: u64 = 600;
 const SHRINK_CALLS: u64 = 5000;
 
 /// How much further than any before a fall or a rise must go for its state to be kept:
-/// by this part of it, or each slightly larger amount would keep one.
+/// by this part of it, as a power of two, or each slightly larger amount would keep one.
 const FURTHER: usize = 4;
 
 /// The part of a value, as a power of two, below which a rise is no sign of more.

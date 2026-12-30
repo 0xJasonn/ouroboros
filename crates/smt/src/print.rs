@@ -28,16 +28,16 @@ pub struct Script {
 /// The kinds of operation in a query that decide which solver is fastest on it. Integer
 /// blasting (cvc5) proves sums with overflow checks fast, and is slow on products and
 /// bitwise operations of two unknowns, where Bitwuzla is fast. An operation with a
-/// constant operand doesn't count: nearly every query masks addresses and shifts
-/// selectors by constants.
+/// constant operand doesn't count, except a constant divided by an unknown: nearly every
+/// query masks addresses and shifts selectors by constants.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct QueryClass {
-    /// Multiplication, division or remainder of two unknowns, or modulo an unknown.
+    /// Multiplication of two unknowns, or division, remainder or modulo by an unknown.
     pub nonlinear: bool,
     /// AND, OR, XOR, a shift or BYTE of two unknowns.
     pub bitwise: bool,
     pub arrays: bool,
-    /// Uninterpreted functions: Keccak, abstracted `EXP`.
+    /// Uninterpreted functions, such as Keccak and abstracted `EXP`.
     pub functions: bool,
 }
 
@@ -49,12 +49,13 @@ impl Script {
 
     /// The query with every product and quotient at full width, for Yices, if that
     /// differs from [`Self::text`], where those whose bounds fit in fewer bits are
-    /// narrowed: Bitwuzla and cvc5 are faster on that, Yices slower.
+    /// narrowed: Bitwuzla and cvc5 are faster on that, Yices slower. An overflow check is a
+    /// product here and a `bvumulo` there, which Yices doesn't have.
     pub fn wide_text(&self) -> Option<&str> {
         self.wide.as_deref()
     }
 
-    /// The query with every product, quotient and remainder of two unknowns an
+    /// The query with every `MUL`, `DIV`, `SDIV`, `MOD` and `SMOD` of two unknowns an
     /// uninterpreted function, if it has any: an `unsat` holds for the real query, and a
     /// model is one of the real query only if the real assertion holds under it. On 92 of
     /// Morpho's nonlinear reachability queries, the race took 211.9 s on the real text, and
@@ -100,7 +101,8 @@ impl Script {
 }
 
 /// Symbolic exponents have no bounded exact encoding, so `EXP` is an uninterpreted
-/// function: an Unsat answer still holds, and a spurious Sat fails the concrete replay.
+/// function: an Unsat answer still holds, and a spurious Sat's model fails the query under
+/// our evaluator ([`crate::Verdict::SatAbstracted`]).
 const EXP: &str = "evm_exp";
 
 /// The prefix of the uninterpreted functions [`Script::abstracted_text`] puts in place of
@@ -485,7 +487,8 @@ fn width(pool: &ExprPool, id: ExprId) -> Width {
 /// How a product, or a quotient or remainder, whose bound fits in fewer bits than its
 /// width is printed. On 89 factorization queries, each solver alone, narrowing took
 /// Bitwuzla from 19.9 s to 5.7 s and cvc5 from 114 s to 7.1 s, but Yices from 0.8 s to
-/// 3.1 s, so each solver gets the encoding it is faster on.
+/// 3.1 s, so each solver gets the encoding it is faster on. An overflow check,
+/// `MulHigh(x, y) == 0`, is a predicate under [`Self::Narrow`] alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Encoding {
     /// At the bits the bound needs, zero-extended back to the width.

@@ -1,7 +1,8 @@
 //! A handler's input domains from the setUp state (`runner::domain`), and what a call of it
 //! does there: whether it succeeds and the id of the paths it ran, on the concrete
-//! interpreter, each call undone. What the paths report and the tests that check the domains
-//! against every input read.
+//! interpreter, each call undone. The paths report ([`super::paths`]) and the tests
+//! that check the domains against every input read them. A campaign's side of `--domains` is here too: the engine's
+//! thread (`Helper`), the domains found (`Book`) and the draws from them.
 //!
 //! A domain holds in every state that agrees with the one it came from on its path's
 //! [`Footprint`]: the state its conditions on inputs read. Taken from one run, the footprint
@@ -664,7 +665,7 @@ pub(super) struct Job {
     caller: Option<(Address, U256)>,
     /// The arguments known to key storage ([`domain::Request::keyed`]).
     keyed: Vec<domain::Keyed>,
-    /// The branch a gap request aims at ([`domain::Request::goal`]).
+    /// What a symbolic worker's request aims at ([`domain::Request::goal`]).
     goal: Option<domain::Goal>,
 }
 
@@ -918,7 +919,7 @@ pub(super) fn witness(
 
 /// Adds to `book` the domains of `done`, the answer for `target` (callee `at`) in the loaded
 /// state of `tree`, the one it was asked in, whose witness, rerun, succeeds: each with its
-/// path's pieces and its footprint (design, 3d). A witness that fails is a modelling bug,
+/// path's pieces and its footprint. A witness that fails is a modelling bug,
 /// left out and logged. Returns the interpreter, back in the loaded state, and how many
 /// domains it added.
 pub(super) fn absorb<'a>(
@@ -1075,7 +1076,7 @@ pub(super) fn absorb<'a>(
 
 /// The domains a campaign has learned, by callee, grouped by footprint: one lookup per group
 /// hashes the footprint's values in the loaded state, and an entry with that hash holds
-/// there (design, 4).
+/// there.
 pub(super) struct Book {
     groups: Vec<Vec<Group>>,
     pub(super) stats: Stats,
@@ -1092,8 +1093,7 @@ pub(super) struct Book {
     pub(super) stages: Stages,
 }
 
-/// What the requests showed of the paths of the handlers asked about, for `paths.json`
-/// (input-domains design, section 13).
+/// What the requests showed of the paths of the handlers asked about, for `paths.json`.
 #[derive(Debug, Default)]
 pub(super) struct Stages {
     /// The ids a witness's replay ran, as `(code, function, id)` in
@@ -1172,7 +1172,8 @@ impl Stalls {
         }
     }
 
-    /// Whether callee `at`'s last [`WINDOW`] undirected fresh calls reverted, all but a few.
+    /// Whether at least [`STALLED`] of callee `at`'s last [`WINDOW`] undirected fresh calls
+    /// reverted.
     pub(super) fn stalled(&self, at: usize) -> bool {
         self.seen.get(at) == Some(&WINDOW)
             && self
@@ -1510,7 +1511,7 @@ fn shown(pieces: &[Abs]) -> String {
 }
 
 /// Which of `entries` to draw from: one whose path has a piece no kept call ran, else the
-/// one whose rarest piece kept calls ran least, ties to the first (design, 5).
+/// one whose rarest piece kept calls ran least, ties to the first.
 pub(super) fn pick<'e>(entries: &[&'e Entry], coverage: &Coverage) -> Option<&'e Entry> {
     entries.iter().copied().min_by_key(|entry| {
         entry
@@ -1529,8 +1530,7 @@ pub(super) fn pick<'e>(entries: &[&'e Entry], coverage: &Coverage) -> Option<&'e
 /// reach beyond the guard, such as the end of a harness's clamp. `given` in another shape
 /// than the witness's is replaced whole. Each leaf drawn lies inside its box with its known
 /// bits, from an Exact box by [`inside`]'s mix; from a Hint box, its witness's value changed
-/// inside the box, or a value just past it, which tests whether the box is too narrow
-/// (design, 5).
+/// inside the box, or a value just past it, which tests whether the box is too narrow.
 pub(super) fn sample(
     found: &Found,
     given: &[ArgValue<U256>],
@@ -1622,8 +1622,9 @@ pub(super) fn caller(
     (sender, drawn.unwrap_or_else(|| value.min(most)))
 }
 
-/// A value of `piece`, by the Exact mix: 35% at or just inside a guard's end, where
-/// off-by-one and rounding bugs sit; 5% at a type's end; 30% a word of `words` inside it;
+/// A value of `piece`, by the Exact mix: 35% at or just inside a guard's end, or at twice a
+/// low one or half a high one, where off-by-one and rounding bugs sit; 5% at either end (40%
+/// when neither is a guard's); 30% a word of `words` inside it;
 /// 25% `own`, the value the draw replaces, clamped into it as a harness's `between` does,
 /// so a small value lands just past the bound it missed; 5% uniform. A uniform draw over a
 /// box with one open end is astronomically large (on Aave a `targetHealthFactor` of about
@@ -2254,8 +2255,8 @@ mod tests {
         assert!(huge < 400, "{huge} of 2000 astronomically large");
     }
 
-    /// A callee is stalled once nearly all of its last window of undirected calls reverted,
-    /// and stops being so once enough of them succeed.
+    /// A callee is stalled once its window of undirected calls is full and at least half of
+    /// them reverted, and stops being so once enough of them succeed.
     #[test]
     fn a_callee_stalls_when_its_own_calls_keep_reverting() {
         let mut stalls = Stalls::new(2);

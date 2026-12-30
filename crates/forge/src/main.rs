@@ -1482,8 +1482,9 @@ fn run() -> Result<bool, String> {
     if !env_read.is_empty() {
         let _ = writeln!(
             std::io::stderr(),
-            "warning: --diagnose wrote no state or branch files once the tests read the \
-             environment variables {}, whose values they could hold",
+            "warning: --diagnose wrote no state, branch or query files, and no events that name \
+             slots or values, once the tests read the environment variables {}, whose values \
+             they could hold",
             env_read.join(", ")
         );
     }

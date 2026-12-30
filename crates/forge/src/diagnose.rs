@@ -125,10 +125,10 @@
 //! Environment variables hold secrets, and a value a test reads from one can reach a state's
 //! storage or a path's constraints, as itself or through a value derived from it. So once
 //! any `vm.env*` cheat has returned a variable's value, no more `states/`, `branches/`
-//! or `queries/` files are written; a file written before can't hold it. `events.tsv` goes on:
-//! it is mostly counts and hashes, but `access` names slots, and `domains-found`, `compound`
-//! and `raise` give values, which such a value could reach. [`finish`] names the variables, never
-//! their values.
+//! or `queries/` files are written; a file written before can't hold it. `events.tsv` goes on
+//! with the kinds of `VALUE_FREE` alone, whose fields such a value can't reach: `access`
+//! names slots, for one, and `raise` gives values. [`finish`] names the variables, never their
+//! values.
 
 use std::cell::Cell;
 use std::collections::BTreeSet;
@@ -140,6 +140,41 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
 use ouroboros_smt::{QueryClass, Script, Solver};
+
+/// The kinds of event made of names, places, counts, hashes, times and fixed words alone, still
+/// written once a test has read the environment. A new kind is left out until listed here.
+const VALUE_FREE: [&str; 30] = [
+    "branch",
+    "call",
+    "candidate",
+    "check",
+    "cost",
+    "decide",
+    "domains",
+    "domains-ask",
+    "enumerate",
+    "flow",
+    "frontier-function",
+    "in-house",
+    "kept",
+    "nia",
+    "prefetch",
+    "race",
+    "reach",
+    "slices",
+    "state",
+    "symbolic-ask",
+    "symbolic-descend",
+    "symbolic-gap",
+    "tree-chain",
+    "tree-discard",
+    "tree-evict",
+    "tree-forget",
+    "tree-keep",
+    "tree-load",
+    "tree-rescore",
+    "tree-root",
+];
 
 struct Sink {
     dir: PathBuf,
@@ -198,13 +233,14 @@ pub(crate) fn enabled() -> bool {
     SINK.get().is_some() && !MUTED.get()
 }
 
-/// Writes one line: `kind`, then `fields`, tab-separated.
+/// Writes one line: `kind`, then `fields`, tab-separated. Once a test has read the
+/// environment, only for a kind of [`VALUE_FREE`].
 pub(crate) fn event(kind: &str, fields: &[&dyn Display]) {
     let Some(sink) = SINK.get().filter(|_| !MUTED.get()) else {
         return;
     };
     let mut sink = lock(sink);
-    if sink.error.is_some() {
+    if sink.error.is_some() || (!sink.env_read.is_empty() && !VALUE_FREE.contains(&kind)) {
         return;
     }
     let mut line = format!("{}\t{kind}", sink.start.elapsed().as_millis());
@@ -291,7 +327,7 @@ fn cost_line(depth: &dyn Display, parent: &dyn Display, target: &dyn Display) {
 }
 
 /// Notes that a test read the value of the environment variable `name`: no state, branch or
-/// query file is written from then on.
+/// query file is written from then on, nor any event outside [`VALUE_FREE`].
 pub(crate) fn env_read(name: &str) {
     let Some(sink) = SINK.get() else {
         return;
@@ -397,7 +433,7 @@ pub fn races(solver: &Solver) {
 }
 
 /// Flushes the record, and gives the environment variables whose values tests read, after
-/// which no state, branch or query file was written.
+/// which no state, branch or query file was written, nor any event outside `VALUE_FREE`.
 ///
 /// # Errors
 ///

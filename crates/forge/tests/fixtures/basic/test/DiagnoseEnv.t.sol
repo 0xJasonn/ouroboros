@@ -16,16 +16,34 @@ contract Box {
     }
 }
 
+/// Writes the slot whose number is `slot`.
+contract Slotted {
+    uint256 internal immutable slot;
+
+    constructor(uint256 slot_) {
+        slot = slot_;
+    }
+
+    function fill() external {
+        uint256 at = slot;
+        assembly {
+            sstore(at, 1)
+        }
+    }
+}
+
 /// setUp keeps an environment variable's value in storage, where a state file under
-/// `--diagnose` would print it.
+/// `--diagnose` would print it, and as a slot's number, which an `access` event would name.
 /// @custom:halmos --invariant-depth 1
 contract DiagnoseEnvTest is Cheats {
     uint256 internal key;
     Box internal box;
+    Slotted internal slotted;
 
     function setUp() public {
         key = vm.envUint("OUROBOROS_TEST_FAKE_KEY");
         box = new Box();
+        slotted = new Slotted(key);
     }
 
     function invariant_key_kept() public view {

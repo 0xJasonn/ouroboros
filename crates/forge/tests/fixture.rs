@@ -5926,8 +5926,8 @@ fn diagnose_writes_no_query_files_once_a_test_reads_the_environment() {
     assert_eq!(code, Some(0), "{stdout}{stderr}");
     assert!(
         stderr.contains(
-            "--diagnose wrote no state or branch files once the tests read the environment \
-             variables OUROBOROS_TEST_FAKE_KEY"
+            "--diagnose wrote no state, branch or query files, and no events that name slots or \
+             values, once the tests read the environment variables OUROBOROS_TEST_FAKE_KEY"
         ),
         "{stderr}"
     );
@@ -5943,7 +5943,7 @@ fn diagnose_writes_no_query_files_once_a_test_reads_the_environment() {
             }
         }
     }
-    // The search still left events, but no file the value could be in.
+    // The search still left events, but no file or event the value could be in.
     assert_eq!(files, [record.join("events.tsv")]);
     let events = std::fs::read_to_string(record.join("events.tsv")).unwrap();
     for kind in ["\tstate\t", "\tbranch\t"] {

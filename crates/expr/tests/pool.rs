@@ -1608,6 +1608,39 @@ fn structure_hashes_follow_structure_not_ids_or_names() {
     assert_ne!(hashes[&narrow], word);
 }
 
+/// `ADDMOD`, `MULMOD` and a full product's quotient put their first two operands in ID order.
+#[test]
+fn structure_hashes_ignore_the_order_a_modular_operations_operands_were_made_in() {
+    let hashes = |variable_first: bool, swap_modulus: bool| {
+        let mut pool = ExprPool::new();
+        let mut made = [None; 2];
+        for at in if variable_first { [0, 1] } else { [1, 0] } {
+            made[at] = Some(if at == 0 {
+                pool.var("x", WORD).unwrap()
+            } else {
+                let y = pool.var("y", WORD).unwrap();
+                pool.bv_not(y).unwrap()
+            });
+        }
+        let [x, not_y] = made.map(Option::unwrap);
+        let n = pool.word(w(1_000_003));
+        let (b, n) = if swap_modulus { (n, not_y) } else { (not_y, n) };
+        let terms = [
+            pool.addmod(x, b, n).unwrap(),
+            pool.mulmod(x, b, n).unwrap(),
+            pool.mul_div(x, b, n).unwrap(),
+        ];
+        let hashes = pool.structure_hashes(&terms);
+        terms.map(|term| hashes[&term])
+    };
+    let expected = hashes(true, false);
+    assert_eq!(hashes(false, false), expected);
+    // The modulus isn't one of the two.
+    for (swapped, hash) in hashes(true, true).into_iter().zip(expected) {
+        assert_ne!(swapped, hash);
+    }
+}
+
 #[test]
 fn equal_xors_cancel_their_shared_operand() {
     let mut pool = ExprPool::new();

@@ -5946,12 +5946,40 @@ fn diagnose_writes_no_query_files_once_a_test_reads_the_environment() {
     // The search still left events, but no file or event the value could be in.
     assert_eq!(files, [record.join("events.tsv")]);
     let events = std::fs::read_to_string(record.join("events.tsv")).unwrap();
-    for kind in ["\tstate\t", "\tbranch\t"] {
+    for kind in ["\tstate\t", "\tprefetch\t"] {
         assert!(events.lines().any(|line| line.contains(kind)), "{events}");
     }
     for shown in [value.to_string(), format!("{value:x}")] {
         assert!(!events.contains(&shown));
         assert!(!stdout.contains(&shown) && !stderr.contains(&shown));
+    }
+}
+
+/// A value can also name the artifact a path is stuck on, or be the address of code that forks,
+/// which `call` and `branch` events would show.
+#[test]
+fn diagnose_names_no_artifact_or_account_the_environment_gave() {
+    let value: u128 = 0x5eed_c0de_7a1e_5eed_c0de_7a1e_5eed_c0de;
+    let record = tmp_dir().join("diagnose_env_names_record");
+    if record.exists() {
+        std::fs::remove_dir_all(&record).unwrap();
+    }
+    let (code, stdout, stderr) = ouroboros_with_env(
+        "diagnose_env_names_cli",
+        &[
+            "--contract",
+            "DiagnoseEnvNamesTest",
+            "--diagnose",
+            record.to_str().unwrap(),
+        ],
+        &[("OUROBOROS_TEST_FAKE_KEY", &value.to_string())],
+    );
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(stdout.contains("MissingArtifact"), "{stdout}{stderr}");
+    let events = std::fs::read_to_string(record.join("events.tsv")).unwrap();
+    assert!(events.contains("\tstate\t"), "{events}");
+    for shown in [value.to_string(), format!("{value:x}")] {
+        assert!(!events.to_lowercase().contains(&shown), "{events}");
     }
 }
 

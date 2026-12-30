@@ -64,8 +64,8 @@
 //!     variable: its hash and purpose, conjuncts, groups, the groups the path's witness
 //!     satisfies with the real hash functions and their conjuncts, nodes in all and in
 //!     those groups, and how many of those groups apply a function.
-//!   - `tree-root`, `tree-load`, `tree-keep`, `tree-discard`, `tree-forget`, `tree-chain`
-//!     and `tree-evict`: a fuzz campaign's tree of states, by counts alone, to size and
+//!   - `tree-root`, `tree-load`, `tree-keep`, `tree-discard`, `tree-forget`, `tree-chain`,
+//!     `tree-evict` and `tree-rescore`: a fuzz campaign's tree of states, by counts alone, to size and
 //!     benchmark it. The root's accounts, nonzero
 //!     slots and code bytes; each load's from, to, deltas undone and applied; each kept
 //!     state's maker (as `record_kept` in `fuzz.rs` lists them), index (an
@@ -73,8 +73,9 @@
 //!     accounts they are in, balances, nonces, codes, created accounts and their slots);
 //!     each discard and forget by reason; each chain's verdict: kept, states that added
 //!     coverage, states it made, the tree's size, the states to pick and the tree's bytes;
-//!     and each state taken out of the states to pick, by why (`picks` or `bytes`), or no
-//!     longer held (`released`), with how many states that evicted from the tree.
+//!     each state taken out of the states to pick, by why (`picks` or `bytes`), or no
+//!     longer held (`released`), with how many states that evicted from the tree; and each
+//!     rescoring's chains so far and states to pick.
 //!   - `frontier-function` and `frontier-gap`: at a campaign's end, the paths its calls
 //!     didn't take, as `record_frontier` in `fuzz.rs` describes.
 //!   - `compound`: a fuzz campaign's search for a block of calls whose gains compound: the
@@ -126,8 +127,10 @@
 //! storage or a path's constraints, as itself or through a value derived from it. So once
 //! any `vm.env*` cheat has returned a variable's value, no more `states/`, `branches/`
 //! or `queries/` files are written; a file written before can't hold it. `events.tsv` goes on
-//! with the kinds of `VALUE_FREE` alone, whose fields such a value can't reach: `access`
-//! names slots, for one, and `raise` gives values. [`finish`] names the variables, never their
+//! with the kinds of `VALUE_FREE` alone, whose fields don't show such a value: `access` names
+//! slots, for one, `raise` gives values, and `call`, `branch` and `flow` name accounts, whose
+//! addresses may be one, or an artifact a path was stuck on. A query's hash stays, against which
+//! a guess at a value could be checked. [`finish`] names the variables, never their
 //! values.
 
 use std::cell::Cell;
@@ -141,11 +144,9 @@ use std::time::Instant;
 
 use ouroboros_smt::{QueryClass, Script, Solver};
 
-/// The kinds of event made of names, places, counts, hashes, times and fixed words alone, still
-/// written once a test has read the environment. A new kind is left out until listed here.
-const VALUE_FREE: [&str; 30] = [
-    "branch",
-    "call",
+/// The kinds of event made of names from the code, counts, hashes, times and fixed words alone,
+/// still written once a test has read the environment. A new kind is left out until listed here.
+const VALUE_FREE: [&str; 27] = [
     "candidate",
     "check",
     "cost",
@@ -153,7 +154,6 @@ const VALUE_FREE: [&str; 30] = [
     "domains",
     "domains-ask",
     "enumerate",
-    "flow",
     "frontier-function",
     "in-house",
     "kept",

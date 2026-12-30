@@ -51,6 +51,41 @@ contract DiagnoseEnvTest is Cheats {
     }
 }
 
+/// `deploy` is stuck on an artifact an environment variable names, and `echo` forks in the code of
+/// an account at an address one gives.
+contract Named is Cheats {
+    address internal immutable at;
+    uint256 public last;
+
+    constructor(address at_) {
+        at = at_;
+    }
+
+    function deploy() external {
+        vm.deployCode(vm.envString("OUROBOROS_TEST_FAKE_KEY"));
+    }
+
+    function echo(uint256 value) external {
+        // PUSH0 CALLDATALOAD PUSH1 5 JUMPI STOP JUMPDEST STOP
+        (bool ok,) = at.call(abi.encode(value));
+        last = ok ? value : 0;
+    }
+}
+
+/// STUCK in `deploy`, whose reason, and the place of the fork in `echo`, hold the variable's value.
+/// @custom:halmos --invariant-depth 1
+contract DiagnoseEnvNamesTest is Cheats {
+    Named internal named;
+
+    function setUp() public {
+        address at = address(uint160(vm.envUint("OUROBOROS_TEST_FAKE_KEY")));
+        vm.etch(at, hex"5f35600557005b00");
+        named = new Named(at);
+    }
+
+    function invariant_true() public pure {}
+}
+
 /// `stash` creates from initcode at a symbolic offset, and the path is stuck. `check`
 /// reverts, fails or leaves the state as it was, and `mark` makes a new state.
 contract Digest {

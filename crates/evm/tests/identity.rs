@@ -216,6 +216,38 @@ fn states_with_other_variables_have_one_shape_only_up_to_renaming() {
     );
 }
 
+/// A nonce tells states apart where code can read it: a proxy's, which a create in code it
+/// delegates to reads, but not one no create can come from.
+#[test]
+fn a_delegating_accounts_nonce_counts_where_code_can_create() {
+    const PROXY: Address = address!("0x00000000000000000000000000000000000000dd");
+    // PUSH0 PUSH0 PUSH0 PUSH0 PUSH1 TARGET GAS DELEGATECALL STOP
+    const DELEGATES: &[u8] = &[0x5f, 0x5f, 0x5f, 0x5f, 0x60, 0xcc, 0x5a, 0xf4, 0x00];
+    // PUSH0 PUSH0 PUSH0 CREATE STOP
+    const CREATES: &[u8] = &[0x5f, 0x5f, 0x5f, 0xf0, 0x00];
+    let same = |target: &[u8], proxy: &[u8]| {
+        let mut pool = ExprPool::new();
+        let mut before = start(&mut pool, target);
+        before.set_code(PROXY, proxy);
+        let [first, second] = [1, 2].map(|nonce| {
+            let mut state = before.clone();
+            state.set_nonce(PROXY, nonce);
+            state.identity(&mut pool, true).unwrap()
+        });
+        first.same_as(&second)
+    };
+    assert!(!same(CREATES, DELEGATES));
+    assert!(same(GUARD, DELEGATES), "no code can create");
+    assert!(same(CREATES, GUARD), "the account can't delegate");
+    // STOP, then metadata of one string key, whose value holds a DELEGATECALL's byte.
+    let mut metadata = vec![0x00];
+    metadata.extend(b"\xa1\x64solc\x43\xf4\xf4\xf4\x00\x0a");
+    assert!(same(CREATES, &metadata), "metadata isn't code");
+    // The same bytes with no length that leads to a map are code.
+    metadata.push(0x00);
+    assert!(!same(CREATES, &metadata));
+}
+
 /// Merging keeps exactly the concrete states of the siblings: each one's witness satisfies
 /// the merged constraints, which are the common ones and one disjunction of the rest.
 #[test]

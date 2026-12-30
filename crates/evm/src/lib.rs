@@ -55,7 +55,7 @@ pub use layout::OVERRUN;
 pub use memory::{Byte, MemSize, ReturnData, View};
 pub use opcode::{Depth, Opcode};
 pub use paths::{Edges, MAX_PATHS, NumberedPath, Numbering, PathEnd, Step};
-pub use program::{Instr, Pc, Program};
+pub use program::{Instr, Pc, Program, without_metadata};
 pub use relevance::{Relevance, is_target};
 pub use storage::{
     InitialStorage, MAX_BASE_ENTRIES, SlotLimit, Storage, fork_slots, fork_slots_account,

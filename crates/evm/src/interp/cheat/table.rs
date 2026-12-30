@@ -645,13 +645,26 @@ fn selector(signature: &str) -> [u8; 4] {
 }
 
 /// Whether the cheat `selector` calls creates, pranks or reads a nonce, for
-/// [`Program::nonce_uses`](crate::program::Program::nonce_uses).
+/// [`Program::nonce_uses`](crate::program::Program::nonce_uses). `setNonce` reads the nonce it
+/// refuses to lower, and the delegation cheats the authority's. `etch` and `mockFunction` read
+/// none, but have an account run code that may create.
 pub(in crate::interp) fn nonce_use(selector: [u8; 4]) -> NonceUses {
     let cheat = HEVM.get(&selector);
     NonceUses {
         creates: matches!(cheat, Some(Cheat::DeployCode { .. })),
         pranks: matches!(cheat, Some(Cheat::Prank { .. })),
-        reads: matches!(cheat, Some(Cheat::GetNonce)),
+        delegates: false,
+        reads: matches!(
+            cheat,
+            Some(
+                Cheat::GetNonce
+                    | Cheat::SetNonce { checked: true }
+                    | Cheat::SignDelegation { .. }
+                    | Cheat::AttachDelegation { .. }
+                    | Cheat::Etch
+                    | Cheat::MockFunction
+            )
+        ),
     }
 }
 

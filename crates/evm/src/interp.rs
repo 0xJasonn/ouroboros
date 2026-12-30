@@ -2174,10 +2174,11 @@ impl World {
         }
     }
 
-    /// The nonces that can change what code does. Only a create, as its sender's, and
-    /// `vm.getNonce` read a nonce, so an account's counts if its own code can create, or
-    /// every account's if some code can both prank and create, which picks any account as
-    /// the sender, or can call `getNonce`.
+    /// The nonces that can change what code does. Only a create, as its sender's, and some
+    /// cheats (`cheat::nonce_use`) read a nonce, so an account's counts if its own code can
+    /// create, or can delegate where any code can create, as a proxy's. Every account's counts
+    /// if some code can both prank and create, which picks any account as the sender, or can
+    /// call one of those cheats.
     fn usable_nonces(&self) -> OrdMap<Address, u64> {
         let uses = |program: &Program| program.nonce_uses(cheat::nonce_use);
         let any_sender = self.code.values().any(|program| {
@@ -2187,12 +2188,14 @@ impl World {
         if any_sender {
             return self.nonces.clone();
         }
+        let any_creates = self.code.values().any(|program| uses(program).creates);
         self.nonces
             .iter()
             .filter(|&(address, _)| {
-                self.code
-                    .get(address)
-                    .is_some_and(|program| uses(program).creates)
+                self.code.get(address).is_some_and(|program| {
+                    let uses = uses(program);
+                    uses.creates || (uses.delegates && any_creates)
+                })
             })
             .map(|(&address, &nonce)| (address, nonce))
             .collect()

@@ -24,7 +24,7 @@ use ouroboros_concrete::Novelty;
 use ouroboros_evm::abi::{ArgValue, Scalar};
 use ouroboros_evm::{
     Byte, Calldata, Config, Env, Halt, InitialStorage, Input, Opcode, Outcome, Path, Program,
-    State, To, TxInput, Word, explore_tx_until,
+    State, To, TxInput, Word, explore_tx_until, without_metadata,
 };
 use ouroboros_expr::{
     BinOp, ExprId, ExprPool, Interpretation, Model, Node, Sort, Value, VarId, Width, eval,
@@ -661,26 +661,18 @@ pub fn request(
 }
 
 /// Whether `code` may see its caller: it reads `CALLER` or `ORIGIN`, or runs other code in
-/// its own frame, where `CALLER` is its caller still. The compiler's metadata at the end, a
-/// CBOR map whose length the last two bytes give, isn't code and is left out.
+/// its own frame, where `CALLER` is its caller still. The compiler's metadata isn't code and is
+/// left out.
 fn reads_sender(code: &[u8]) -> bool {
-    let code = match code {
-        [.., high, low] => {
-            let trailer = usize::from(u16::from_be_bytes([*high, *low])) + 2;
-            code.len()
-                .checked_sub(trailer)
-                .filter(|&end| matches!(code.get(end), Some(0xa1..=0xa4)))
-                .and_then(|end| code.get(..end))
-                .unwrap_or(code)
-        }
-        _ => code,
-    };
-    Program::decode(code).instrs().iter().any(|instr| {
-        matches!(
-            instr.op,
-            Opcode::Caller | Opcode::Origin | Opcode::DelegateCall | Opcode::CallCode
-        )
-    })
+    Program::decode(without_metadata(code))
+        .instrs()
+        .iter()
+        .any(|instr| {
+            matches!(
+                instr.op,
+                Opcode::Caller | Opcode::Origin | Opcode::DelegateCall | Opcode::CallCode
+            )
+        })
 }
 
 /// The top-level scalar arguments of `args` a request asked at a call fixes at their

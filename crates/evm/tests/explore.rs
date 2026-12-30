@@ -230,6 +230,12 @@ fn a_side_left_to_stage_2b_waits_behind_one_with_a_witness() {
 /// paths still waiting.
 #[test]
 fn a_hunt_follows_a_path_without_a_witness_while_others_wait() {
+    for by_dives in [false, true] {
+        follows_a_path_without_a_witness(by_dives);
+    }
+}
+
+fn follows_a_path_without_a_witness(by_dives: bool) {
     let loop_at = 8 * 12 + 1;
     let mut code = Vec::new();
     for word in 0..8u8 {
@@ -261,7 +267,8 @@ fn a_hunt_follows_a_path_without_a_witness_while_others_wait() {
             ..Budget::default()
         },
         hunt: Some(60),
-        hunt_unwitnessed: true,
+        hunt_unwitnessed: !by_dives,
+        hunt_dives: by_dives,
         loop_bound: None,
         ..Config::default()
     };
@@ -272,6 +279,50 @@ fn a_hunt_follows_a_path_without_a_witness_while_others_wait() {
         "{:?}",
         exploration.paths
     );
+}
+
+/// Each path of six forks, two of them on what the checker can't decide, returns the sides it took:
+/// a hunt by dives with room for all of them ends the paths a proof does, each once.
+#[test]
+fn a_hunt_by_dives_with_room_for_all_paths_ends_each_once() {
+    // PUSH0, the sides so far
+    let mut code = vec![0x5f];
+    for word in 0..6u8 {
+        // PUSH1 1 SHL PUSH1 32·word CALLDATALOAD
+        code.extend([0x60, 0x01, 0x1b, 0x60, 32 * word, 0x35]);
+        if word % 3 == 1 {
+            // DUP1 MUL PUSH1 2 EQ
+            code.extend([0x80, 0x02, 0x60, 0x02, 0x14]);
+        }
+        // PUSH1 next JUMPI PUSH1 1 ADD, and at next: JUMPDEST
+        let next = u8::try_from(code.len()).unwrap() + 6;
+        code.extend([0x60, next, 0x57, 0x60, 0x01, 0x01, 0x5b]);
+    }
+    // PUSH0 MSTORE PUSH1 32 PUSH0 RETURN
+    code.extend([0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3]);
+    let ended = |hunt: Option<u64>| {
+        let config = Config {
+            branch_budget: Budget {
+                exact: false,
+                ..Budget::default()
+            },
+            hunt,
+            hunt_dives: hunt.is_some(),
+            merge_diamonds: false,
+            ..Config::default()
+        };
+        let exploration = explore_with(&mut ExprPool::new(), &code, &config);
+        assert_eq!(exploration.dropped, 0);
+        let mut ended: Vec<String> = (outcomes(&exploration).iter())
+            .map(|outcome| format!("{outcome:?}"))
+            .collect();
+        ended.sort();
+        ended
+    };
+    let all = ended(None);
+    assert_eq!(all.len(), 64);
+    assert!(all.windows(2).all(|pair| pair[0] != pair[1]), "{all:?}");
+    assert_eq!(ended(Some(10_000)), all);
 }
 
 /// The side that runs first loops over the calldata and forks at each word, both ways on into the

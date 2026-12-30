@@ -163,7 +163,7 @@ pub struct Config {
     pub hunt_unwitnessed: bool,
     /// Whether a hunt searches by dives instead: several newest-first searches at once, the first
     /// as a proof would go and the others from forks they left, which take turns that end with a
-    /// path or once they cost enough. While both kinds wait, one turn in four goes to the paths
+    /// path, once they cost enough or once the search has no path left. While both kinds wait, one turn in four goes to the paths
     /// that `defer_unwitnessed` keeps waiting, the longest first. A call that forks for minutes
     /// before a path ends then doesn't keep the rest waiting, but it isn't better everywhere:
     /// used in an invariant hunt's long rounds, it lost the attack on Damn Vulnerable DeFi's
@@ -1429,10 +1429,11 @@ pub fn explore_tx_until(
             valued = now;
         }
         // A hunt follows a path until one ends before another function or group has its turn, or
-        // in a dive until it has cost enough: some calls fork for minutes before a path ends.
+        // in a dive until it has cost enough or has none left: some calls fork for minutes before
+        // a path ends.
         let started = hunt.ended != paths.len() + hunt.lost
             || lane.group.is_empty()
-            || (dives && hunt.turn >= HUNT_TURN);
+            || (dives && hunt.turn_over(&lane.group));
         if dives && started {
             hunt.end_turn(&mut lane.group, hunt.ended != paths.len() + hunt.lost);
         }
@@ -1477,6 +1478,7 @@ pub fn explore_tx_until(
             continue;
         }
         if dives {
+            hunt.ran = true;
             machine.segment = hunt.follow(machine.segment);
         }
         lane.queue.spend(
@@ -3578,7 +3580,7 @@ struct Hunt {
     /// How many times a path was taken up.
     taken: u64,
     /// The paths ended or lost when the one followed was started: it goes on until there are
-    /// more, or in a dive until the turn has cost [`HUNT_TURN`].
+    /// more, or in a dive until [`Hunt::turn_over`].
     ended: usize,
     /// Paths found to have no input, which end without being listed.
     lost: usize,
@@ -3587,8 +3589,9 @@ struct Hunt {
     parked: bool,
     /// How often a path was started at each `JUMPI`'s sides, but for those that `parked` tells.
     from: FxHashMap<(Address, usize), u32>,
-    /// What the turn under way has cost.
+    /// What the turn under way has cost, and whether a path ran in it.
     turn: u64,
+    ran: bool,
     /// The dive being followed, and the last number given to one. A group's first keeps the
     /// number its paths came with.
     dive: u32,
@@ -3597,8 +3600,8 @@ struct Hunt {
     segments: Vec<Segment>,
 }
 
-/// What a turn may cost in a hunt by dives, if no path ends first, before another dive, group or
-/// function has its own.
+/// What a turn may cost in a hunt by dives, if no path ends and the dive doesn't run out of them
+/// first, before another dive, group or function has its own.
 const HUNT_TURN: u64 = LANE_TURN;
 
 /// How many of a group's turns go to its parked paths while others wait, in a hunt by dives:
@@ -3660,7 +3663,14 @@ impl Hunt {
         segment
     }
 
-    /// Counts the turn that ended, because a path did or for what it cost. A parked path's
+    /// Whether the dive's turn is over though no path has ended: it has cost enough, or the paths
+    /// that ran left none waiting, as when each went to another group. One parked before it ran
+    /// is no turn.
+    fn turn_over(&self, group: &Group) -> bool {
+        self.turn >= HUNT_TURN || (self.ran && group.pending.newest_of(self.dive).is_none())
+    }
+
+    /// Counts the turn that ended, because a path did or by [`Hunt::turn_over`]. A parked path's
     /// dive has the parked paths' turns until a path ends, itself or a side it left. From then
     /// on it is a dive like any other, whose paths without a witness are parked again: when such
     /// a dive was searched to its last path, one that led nowhere kept the rest parked.
@@ -3690,6 +3700,7 @@ impl Hunt {
     /// half as many, and so on. Parked paths have a share of their own, one dive at a time.
     fn dive(&mut self, group: &mut Group) -> Option<Machine> {
         self.turn = 0;
+        self.ran = false;
         let live: FxHashSet<u32> = (group.pending.waiting.iter())
             .map(|waiting| waiting.machine.dive)
             .collect();
@@ -3705,12 +3716,16 @@ impl Hunt {
                 parked: false,
             });
         }
+        // The paths a parked path's dive left are its own: another would park them again, behind
+        // the rest.
+        let held = (group.dives.iter().find(|dive| dive.parked)).map(|dive| dive.id);
         let can = |group: &Group, parked: bool| {
             group.dives.iter().any(|dive| dive.parked == parked)
                 || if parked {
                     !group.parked.is_empty()
                 } else {
-                    !group.pending.is_empty()
+                    let mut waiting = group.pending.waiting.iter();
+                    waiting.any(|waiting| Some(waiting.machine.dive) != held)
                 }
         };
         let owed = group.parked_turns * (PARKED_SHARE - 1) < group.other_turns;
@@ -3732,7 +3747,7 @@ impl Hunt {
         let mut machine = if self.parked {
             group.parked.remove(0)
         } else {
-            let index = self.pick(&group.pending)?;
+            let index = self.pick(&group.pending, held)?;
             group.pending.remove_oldest(index)?
         };
         machine.dive = self.dive;
@@ -3745,14 +3760,17 @@ impl Hunt {
         Some(machine)
     }
 
-    /// Which of `pending` a dive starts at: from the first fork on, a path waiting right there,
+    /// Which of `pending`, but for the dive `held`'s, a dive starts at: from the first fork on, a path waiting right there,
     /// or else down the side after which the fewest dives were begun, the oldest first among
     /// equals. As in KLEE's random-path search, what a side gets doesn't grow with how many paths
     /// wait on it, so a loop that forks for long doesn't keep the rest waiting. The side is
     /// chosen by count, not at random, so the order repeats.
-    fn pick(&self, pending: &Pending) -> Option<usize> {
+    fn pick(&self, pending: &Pending, held: Option<u32>) -> Option<usize> {
         let mut below: FxHashMap<u32, Vec<Below>> = FxHashMap::default();
         for (index, waiting) in pending.waiting.iter().enumerate() {
+            if Some(waiting.machine.dive) == held {
+                continue;
+            }
             let mut at = waiting.machine.segment;
             let mut child = Below::Waiting(index);
             loop {
@@ -8173,6 +8191,85 @@ fn as_written(op: BinOp, a: Word, b: Word) -> (BinOp, Word, Word) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A path at the start of a `STOP`, left waiting by `dive`.
+    fn path_of(dive: u32) -> Machine {
+        let mut pool = ExprPool::new();
+        let env = Env::default();
+        let state = State::new(&mut pool, &Program::decode(&[0x00]), &env);
+        let tx = TxInput::new(&env);
+        let machine = start(&mut pool, &state, &tx, &Config::default(), None);
+        let mut machine = machine.unwrap_or_else(|path| panic!("{path:?}"));
+        machine.dive = dive;
+        machine
+    }
+
+    #[test]
+    fn a_dives_turn_is_over_once_its_paths_ran_out_or_it_cost_enough() {
+        let mut hunt = Hunt::default();
+        let mut group = Group::default();
+        group.pending.push(path_of(0));
+        assert!(hunt.dive(&mut group).is_some());
+        assert!(!hunt.turn_over(&group), "parked before it ran");
+        hunt.ran = true;
+        assert!(hunt.turn_over(&group));
+        group.pending.push(path_of(hunt.dive));
+        assert!(!hunt.turn_over(&group), "it left a path");
+        hunt.spend(HUNT_TURN);
+        assert!(hunt.turn_over(&group));
+    }
+
+    #[test]
+    fn parked_paths_have_one_turn_in_four_though_none_ends() {
+        let mut hunt = Hunt::default();
+        let mut group = Group::default();
+        for _ in 0..40 {
+            group.pending.push(path_of(0));
+            group.parked.push(path_of(0));
+        }
+        // The first dive's turns aren't counted before it is listed.
+        let mut parked = 0;
+        for _ in 0..40 {
+            assert!(hunt.dive(&mut group).is_some());
+            parked += usize::from(hunt.parked);
+            hunt.end_turn(&mut group, false);
+        }
+        assert!((9..=11).contains(&parked), "{parked}");
+    }
+
+    #[test]
+    fn another_dive_leaves_a_parked_dives_paths_alone() {
+        let mut hunt = Hunt {
+            dive: 1,
+            begun: 1,
+            ..Hunt::default()
+        };
+        let parked = Dive {
+            id: 1,
+            turns: 1,
+            parked: true,
+        };
+        let mut group = Group {
+            dives: vec![parked],
+            parked_turns: 1,
+            ..Group::default()
+        };
+        for dive in [1, 1, 0] {
+            group.pending.push(path_of(dive));
+        }
+        let left = |group: &Group| -> Vec<u32> {
+            let waiting = group.pending.waiting.iter();
+            waiting.map(|waiting| waiting.machine.dive).collect()
+        };
+        // The parked paths aren't owed a turn, so a new dive begins, at the only path not theirs.
+        assert!(hunt.dive(&mut group).is_some());
+        assert!(!hunt.parked);
+        assert_eq!(left(&group), [1, 1]);
+        // With nothing else left, their dive goes on.
+        assert!(hunt.dive(&mut group).is_some());
+        assert!(hunt.parked);
+        assert_eq!((hunt.dive, left(&group)), (1, vec![1]));
+    }
 
     #[test]
     fn a_side_reverts_ahead_through_writes_and_pushed_jumps() {

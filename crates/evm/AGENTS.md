@@ -88,11 +88,12 @@ reason in its commit.
   again. Each costs the exact stage, so only `--hunt`'s long rounds do it.
 - **A hunt of one check searches by dives** (`Config::hunt_dives`). Going newest first, one call
   that forks for minutes before a path ends keeps every other side waiting. So several newest-first
-  searches (`Dive`) take turns, which end with a path or at `HUNT_TURN`; a new one starts at the
-  waiting path reached from the root by taking, at each fork, the side where fewest began. Parked
-  paths get one turn in `PARKED_SHARE`. A turn's cost counts expressions built and nodes
-  evaluated, never time, so the order repeats. Invariant hunts don't
-  use them: in the long rounds they lost Damn Vulnerable DeFi's Climber, why is not yet known.
+  searches (`Dive`) take turns, which end with a path, at `HUNT_TURN` or when the search has no
+  path left; a new one starts at the waiting path reached from the root by taking, at each fork,
+  the side where fewest began. Parked paths get one turn in `PARKED_SHARE`, and what such a search
+  leaves waiting is left to it. A turn's cost counts expressions built and nodes evaluated, never
+  time; still, an expression a solver's answer had built first is free, so the order can vary
+  between runs. Invariant hunts don't use them: in the long rounds they lost Damn Vulnerable DeFi's Climber, why is not yet known.
 - **A picked call is built when its path runs** (`Pick`). A pick can leave thousands of paths
   waiting, so a waiting path holds which call it took, not that call's calldata or frame, and the
   paths of one pick share one state (`Waiting`) in the order they would have waited in.
